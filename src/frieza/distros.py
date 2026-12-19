@@ -136,6 +136,16 @@ def build_prereqs_command(distro: DistroInfo) -> str:
     return "# Install gcc, make, dkms, matching kernel headers, git, and pciutils with your package manager"
 
 
+def _parse_mkinitcpio_tokens(body: str) -> list[str]:
+    """Extract module tokens from single- or multi-line MODULES=(...) stripping # comments."""
+    tokens: list[str] = []
+    for line in body.splitlines():
+        clean = line.split("#", 1)[0].strip()
+        if clean:
+            tokens.extend(clean.split())
+    return tokens
+
+
 def patch_mkinitcpio_modules(conf_text: str, module: str = "gpu_unlock") -> str:
     """Insert `module` strictly before any nvidia KMS modules in MODULES=(...)."""
     pattern = re.compile(r"^(\s*MODULES=\()([^)]*)(\).*)$", re.MULTILINE)
@@ -144,7 +154,7 @@ def patch_mkinitcpio_modules(conf_text: str, module: str = "gpu_unlock") -> str:
         addition = f"MODULES=({module})\n"
         return conf_text.rstrip() + "\n" + addition if conf_text.strip() else addition
 
-    existing = [tok for tok in m.group(2).split() if tok != module]
+    existing = [tok for tok in _parse_mkinitcpio_tokens(m.group(2)) if tok != module]
     first_nvidia = next((i for i, tok in enumerate(existing) if tok in NVIDIA_KMS_MODULES), None)
     if first_nvidia is None:
         updated = existing + [module]
@@ -159,7 +169,7 @@ def remove_mkinitcpio_module(conf_text: str, module: str = "gpu_unlock") -> str:
     m = pattern.search(conf_text)
     if not m:
         return conf_text
-    filtered = [tok for tok in m.group(2).split() if tok != module]
+    filtered = [tok for tok in _parse_mkinitcpio_tokens(m.group(2)) if tok != module]
     new_line = f"{m.group(1)}{' '.join(filtered)}{m.group(3)}"
     return conf_text[: m.start()] + new_line + conf_text[m.end() :]
 
@@ -217,14 +227,20 @@ def plan_gpu_unlock_initramfs(
             tool="dracut",
             description="Fedora/RHEL dracut drop-in for gpu_unlock",
             config_path="/etc/dracut.conf.d/99-gpu-unlock.conf",
-            new_content='add_drivers+=" gpu_unlock "\n',
-            commands=("sudo dracut --regenerate-all --force",),
-            verify_commands=("dkms status", "lsinitrd | grep -i gpu_unlock"),
-            revert_commands=(
-                "sudo rm -f /etc/dracut.conf.d/99-gpu-unlock.conf",
+            new_content='force_drivers+=" gpu_unlock "\n',
+            commands=(
+                'echo "softdep nvidia pre: gpu_unlock" | sudo tee /etc/modprobe.d/99-gpu-unlock-order.conf',
                 "sudo dracut --regenerate-all --force",
             ),
-            notes=("Verify Secure Boot / MOK signing before rebooting if Secure Boot is enabled.",),
+            verify_commands=("dkms status", "lsinitrd | grep -i gpu_unlock"),
+            revert_commands=(
+                "sudo rm -f /etc/dracut.conf.d/99-gpu-unlock.conf /etc/modprobe.d/99-gpu-unlock-order.conf",
+                "sudo dracut --regenerate-all --force",
+            ),
+            notes=(
+                "Use force_drivers plus softdep so gpu_unlock executes strictly before nvidia binds.",
+                "Verify Secure Boot / MOK signing before rebooting if Secure Boot is enabled.",
+            ),
         )
     if distro.initramfs == "declarative":
         return InitramfsPlan(

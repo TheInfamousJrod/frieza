@@ -59,8 +59,13 @@ class TestUIAndShare(unittest.TestCase):
         self.assertEqual(after["xid_count"], 0)
         # Prior boot Xids must not taint a clean 0-new-Xid soak receipt.
         noisy_probe = dict(fake_probe, xid_count=4)
-        after_soak = capture_snapshot(noisy_probe, soak_data={"new_xids": 0, "aborted": False, "duration_s": 1800})
+        after_soak = capture_snapshot(noisy_probe, soak_data={"passed": True, "new_xids": 0, "xid_verified": True, "aborted": False, "duration_s": 1800})
         self.assertEqual(after_soak["xid_count"], 0)
+        self.assertIn("soak_certified", after_soak["active_optimizations"])
+        failed_soak = capture_snapshot(noisy_probe, soak_data={"passed": False, "new_xids": 0, "aborted": False, "duration_s": 1800})
+        self.assertNotIn("soak_certified", failed_soak["active_optimizations"])
+        unreadable_xid = capture_snapshot(dict(fake_probe, xid_count=None))
+        self.assertIsNone(unreadable_xid["xid_count"])
         serialized = str(after)
         self.assertNotIn("secret-host", serialized)
         self.assertNotIn("private-user", serialized)
@@ -75,10 +80,29 @@ class TestUIAndShare(unittest.TestCase):
         self.assertIn("2.00x", svg)
         self.assertIn("507.5 tok/s", svg)
 
+        # Ensure regression renders amber instead of emerald gradient.
+        reg_before = dict(after, mem_bw_gbs=950.0, vram_peak_c=70.0)
+        reg_after = dict(after, mem_bw_gbs=880.0, vram_peak_c=90.0)
+        reg_svg = render_svg_card(compute_diff(reg_before, reg_after), title="A Very Long Card Title That Exceeds Pill Collision Bounds Here")
+        self.assertIn("#f59e0b", reg_svg)
+        self.assertIn("...", reg_svg)
+
         txt = format_share_text(diff)
         self.assertIn(REPO_URL, txt)
         self.assertNotIn("\u2014", txt)
         self.assertNotIn("\u2013", txt)
+
+    def test_ui_80col_long_header_and_ansi_wrap(self):
+        from frieza.ui import wrap_ansi
+
+        ui_c = UI(color=True, ascii_only=False, width=78)
+        card = ui_c.card("VERY LONG CARD TITLE THAT WOULD OVERFLOW BORDER", ["ok"], subtitle="extra subtitle details")
+        self.assertEqual(visible_len(card.splitlines()[0]), 78)
+        wrapped = wrap_ansi(ui_c.c("cyan", "alpha beta gamma delta epsilon zeta eta theta"), 24)
+        self.assertGreaterEqual(len(wrapped), 2)
+        for ln in wrapped:
+            self.assertLessEqual(visible_len(ln), 24)
+            self.assertIn("\x1b[0m", ln)
 
 
 if __name__ == "__main__":

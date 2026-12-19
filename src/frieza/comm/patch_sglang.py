@@ -23,7 +23,7 @@ MARKER_BEGIN = "# >>> frieza-comm"
 MARKER_END = "# <<< frieza-comm"
 
 
-def patch_sglang(sglang_dir: Path, revert: bool = False) -> dict[str, str]:
+def patch_sglang(sglang_dir: Path, revert: bool = False, dry_run: bool = False) -> dict[str, object]:
     dist_dir = sglang_dir / "srt" / "distributed"
     comm_dir = dist_dir / "device_communicators"
     ps_path = dist_dir / "parallel_state.py"
@@ -32,7 +32,17 @@ def patch_sglang(sglang_dir: Path, revert: bool = False) -> dict[str, str]:
     if not ps_path.exists():
         raise FileNotFoundError(f"Could not find {ps_path}")
 
+    cur_txt = ps_path.read_text(encoding="utf-8")
+    was_patched = MARKER_BEGIN in cur_txt
+
     if revert:
+        if was_patched and not bak_path.exists():
+            raise RuntimeError(
+                f"{ps_path} contains Frieza markers but backup {bak_path} is missing; "
+                "refusing destructive revert that would break imports."
+            )
+        if dry_run:
+            return {"status": "would_revert", "target": str(ps_path), "backup": str(bak_path), "dry_run": True}
         if bak_path.exists():
             shutil.copy2(bak_path, ps_path)
             bak_path.unlink()
@@ -42,20 +52,24 @@ def patch_sglang(sglang_dir: Path, revert: bool = False) -> dict[str, str]:
                 p.unlink()
         return {"status": "reverted", "target": str(ps_path)}
 
-    had_backup = bak_path.exists()
-    if not had_backup:
-        shutil.copy2(ps_path, bak_path)
+    if was_patched:
+        if not bak_path.exists():
+            raise RuntimeError(
+                f"{ps_path} contains Frieza markers but backup {bak_path} is missing; "
+                "reinstall SGLang or restore original file before re-patching."
+            )
+        had_backup = True
+        base_txt = bak_path.read_text(encoding="utf-8")
+    else:
+        # Either fresh install or target was upgraded by pip/git; refresh baseline.
+        had_backup = False
+        base_txt = cur_txt
 
-    try:
-        comm_dir.mkdir(parents=True, exist_ok=True)
-        for f in MODULES:
-            shutil.copy2(HERE / f, comm_dir / f)
+    txt = base_txt
 
-        txt = bak_path.read_text(encoding="utf-8")
-
-        # 1. GroupCoordinator.__init__ hook (right before self.pcie_ipc_comm)
-        anchor_init = "        self.pcie_ipc_comm: Optional[Any] = None"
-        repl_init = f"""        {MARKER_BEGIN} init
+    # 1. GroupCoordinator.__init__ hook (right before self.pcie_ipc_comm)
+    anchor_init = "        self.pcie_ipc_comm: Optional[Any] = None"
+    repl_init = f"""        {MARKER_BEGIN} init
         self.frieza_comm: Optional[Any] = None
         import os as _os_frz
         if (group_name or "").startswith("tp") and self.world_size > 1:
@@ -91,63 +105,67 @@ def patch_sglang(sglang_dir: Path, revert: bool = False) -> dict[str, str]:
                         if _frz_rank == 0:
                             logger.info(f"Frieza comm fallback active on {{group_name}}: TP2_PCIE_CE (bridgeless PCIe)")
             except Exception as _frz_e:
+                self.frieza_comm = None
                 logger.warning(f"Frieza communicator setup failed on {{group_name}}: {{_frz_e}}")
         {MARKER_END}
         self.pcie_ipc_comm: Optional[Any] = None"""
-        if anchor_init not in txt:
-            raise RuntimeError("Could not locate `self.pcie_ipc_comm: Optional[Any] = None` in parallel_state.py")
-        txt = txt.replace(anchor_init, repl_init, 1)
+    if anchor_init not in txt:
+        raise RuntimeError("Could not locate `self.pcie_ipc_comm: Optional[Any] = None` in parallel_state.py")
+    txt = txt.replace(anchor_init, repl_init, 1)
 
-        # 2. torch.compiler.is_compiling() guard inside all_reduce()
-        anchor_compile = (
-            "                self.ca_comm is None\n"
-            "                and self.qr_comm is None\n"
-            "                and self.pymscclpp_comm is None\n"
-            "                and self.torch_symm_mem_comm is None\n"
-            "                and pynccl_comm is None"
-        )
-        repl_compile = anchor_compile + "\n                and getattr(self, \"frieza_comm\", None) is None"
-        if anchor_compile not in txt:
-            raise RuntimeError("Could not locate torch.compile guard in GroupCoordinator.all_reduce")
-        txt = txt.replace(anchor_compile, repl_compile, 1)
+    # 2. torch.compiler.is_compiling() guard inside all_reduce()
+    anchor_compile = (
+        "                self.ca_comm is None\n"
+        "                and self.qr_comm is None\n"
+        "                and self.pymscclpp_comm is None\n"
+        "                and self.torch_symm_mem_comm is None\n"
+        "                and pynccl_comm is None"
+    )
+    repl_compile = anchor_compile + "\n                and getattr(self, \"frieza_comm\", None) is None"
+    if anchor_compile not in txt:
+        raise RuntimeError("Could not locate torch.compile guard in GroupCoordinator.all_reduce")
+    txt = txt.replace(anchor_compile, repl_compile, 1)
 
-        # 3. _resolve_outplace_all_reduce_method(): prioritize frieza_pair ahead of ca / pcie_ipc
-        anchor_resolve = (
-            "        if (\n"
-            "            self.ca_comm is not None\n"
-            "            and not self.ca_comm.disabled\n"
-            "            and not should_use_pymscclpp_allreduce\n"
-            "            and self.ca_comm.should_custom_ar(input_)\n"
-            "        ):"
-        )
-        repl_resolve = f"""        {MARKER_BEGIN} resolve
+    # 3. _resolve_outplace_all_reduce_method(): prioritize frieza_pair ahead of ca / pcie_ipc
+    anchor_resolve = (
+        "        if (\n"
+        "            self.ca_comm is not None\n"
+        "            and not self.ca_comm.disabled\n"
+        "            and not should_use_pymscclpp_allreduce\n"
+        "            and self.ca_comm.should_custom_ar(input_)\n"
+        "        ):"
+    )
+    repl_resolve = f"""        {MARKER_BEGIN} resolve
         _frz_c = getattr(self, "frieza_comm", None)
         if _frz_c is not None and _frz_c.eligible_ar(input_):
             return "frieza_pair"
         {MARKER_END}
 {anchor_resolve}"""
-        if anchor_resolve not in txt:
-            raise RuntimeError("Could not locate ca_comm branch in _resolve_outplace_all_reduce_method")
-        txt = txt.replace(anchor_resolve, repl_resolve, 1)
+    if anchor_resolve not in txt:
+        raise RuntimeError("Could not locate ca_comm branch in _resolve_outplace_all_reduce_method")
+    txt = txt.replace(anchor_resolve, repl_resolve, 1)
 
-        # 4. _all_reduce_out_place(): execute before assert any([...])
-        anchor_outplace = "        assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])"
-        repl_outplace = f"""        {MARKER_BEGIN} outplace
+    # 4. _all_reduce_out_place(): execute before assert any([...])
+    anchor_outplace = "        assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])"
+    repl_outplace = f"""        {MARKER_BEGIN} outplace
         if outplace_all_reduce_method == "frieza_pair":
             return self.frieza_comm.all_reduce(input_)
         {MARKER_END}
 {anchor_outplace}"""
-        if anchor_outplace not in txt:
-            raise RuntimeError("Could not locate communicator assert in _all_reduce_out_place")
-        txt = txt.replace(anchor_outplace, repl_outplace, 1)
+    if anchor_outplace not in txt:
+        raise RuntimeError("Could not locate communicator assert in _all_reduce_out_place")
+    txt = txt.replace(anchor_outplace, repl_outplace, 1)
 
-        # 5. _all_gather_into_tensor(): accelerate CUDA AllGather (Dynamo/CUDA-Graph safe)
-        anchor_ag = "    def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):"
-        repl_ag = f"""    def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
+    # 5. _all_gather_into_tensor(): accelerate CUDA AllGather (Dynamo/CUDA-Graph safe)
+    anchor_ag = "    def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):"
+    repl_ag = f"""    def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
         {MARKER_BEGIN} all_gather
         _frz_c = getattr(self, "frieza_comm", None)
         if (
             _frz_c is not None
+            and not torch.compiler.is_compiling()
+            and output.dtype == input.dtype
+            and output.numel() == self.world_size * input.numel()
             and input.is_contiguous()
             and output.is_contiguous()
             and _frz_c.eligible_ag(input)
@@ -156,21 +174,35 @@ def patch_sglang(sglang_dir: Path, revert: bool = False) -> dict[str, str]:
             output.copy_(_frz_out.reshape(output.shape))
             return
         {MARKER_END}"""
-        if anchor_ag not in txt:
-            raise RuntimeError("Could not locate _all_gather_into_tensor in parallel_state.py")
-        txt = txt.replace(anchor_ag, repl_ag, 1)
+    if anchor_ag not in txt:
+        raise RuntimeError("Could not locate _all_gather_into_tensor in parallel_state.py")
+    txt = txt.replace(anchor_ag, repl_ag, 1)
 
+    if dry_run:
+        return {"status": "would_patch", "target": str(ps_path), "backup": str(bak_path), "dry_run": True}
+
+    prev_modules = {f: (comm_dir / f).read_bytes() for f in MODULES if (comm_dir / f).exists()}
+    prev_bak = bak_path.read_bytes() if bak_path.exists() else None
+    try:
+        if not had_backup:
+            shutil.copy2(ps_path, bak_path)
+        comm_dir.mkdir(parents=True, exist_ok=True)
+        for f in MODULES:
+            shutil.copy2(HERE / f, comm_dir / f)
         ps_path.write_text(txt, encoding="utf-8")
         for p in (*(comm_dir / f for f in MODULES), ps_path):
             py_compile.compile(str(p), doraise=True)
     except Exception:
-        if bak_path.exists():
-            shutil.copy2(bak_path, ps_path)
-            if not had_backup:
-                bak_path.unlink()
+        ps_path.write_text(cur_txt, encoding="utf-8")
+        if prev_bak is not None:
+            bak_path.write_bytes(prev_bak)
+        elif bak_path.exists():
+            bak_path.unlink()
         for f in MODULES:
             p = comm_dir / f
-            if p.exists():
+            if f in prev_modules:
+                p.write_bytes(prev_modules[f])
+            elif p.exists() and not was_patched:
                 p.unlink()
         raise
 

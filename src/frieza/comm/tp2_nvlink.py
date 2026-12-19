@@ -287,8 +287,14 @@ class TP2NVLinkComm:
         self.device = device
         self.max_ar_bytes = max_ar_bytes
         self.max_ag_bytes = max_ag_bytes
-        self.enable_ar = os.environ.get("VLLM_TP2_NVL_AR", "1") == "1"
-        self.enable_ag = os.environ.get("VLLM_TP2_NVL_AG", "1") == "1"
+        def _env_flag(vllm_key: str, sglang_key: str, default: str = "1") -> bool:
+            raw = os.environ.get(vllm_key)
+            if raw is None:
+                raw = os.environ.get(sglang_key, default)
+            return raw == "1"
+
+        self.enable_ar = _env_flag("VLLM_TP2_NVL_AR", "SGLANG_TP2_NVL_AR", "1")
+        self.enable_ag = _env_flag("VLLM_TP2_NVL_AG", "SGLANG_TP2_NVL_AG", "1")
 
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         devs = [None, None]
@@ -303,7 +309,10 @@ class TP2NVLinkComm:
             ext = _ext(clear_lock=False, tag=stage_tag)
         dist.barrier(group=group)
 
-        self.has_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, peer_dev_idx))
+        local_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, peer_dev_idx))
+        p2p_flags = [False, False]
+        dist.all_gather_object(p2p_flags, local_p2p, group=group)
+        self.has_p2p = all(p2p_flags)
         if self.has_p2p:
             ext.enable_p2p(dev_idx, peer_dev_idx)
 

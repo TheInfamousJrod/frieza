@@ -9,9 +9,15 @@ import shutil
 import subprocess
 from typing import Any
 
+from frieza.thermals import is_root, resolve_user_home
+
 REPO_URL = "https://github.com/TheInfamousJrod/frieza"
 REPO_DISPLAY = "github.com/TheInfamousJrod/frieza"
 SNAPSHOT_DIR = Path.home() / ".config/frieza/snapshots"
+
+
+def snapshot_dir() -> Path:
+    return resolve_user_home() / ".config/frieza/snapshots"
 
 OPT_LABELS = {
     "tensor_unlock": "Tensor Core Unlock",
@@ -59,8 +65,17 @@ def capture_snapshot(
         for item in probe_data.get("optimizations", [])
         if item.get("status") == "ALREADY_ACTIVE"
     ]
-    if soak_data and not soak_data.get("aborted") and soak_data.get("new_xids", 0) == 0:
-        if soak_data.get("duration_s", 0) >= 1800 and "soak_certified" not in active_ids:
+    if soak_data:
+        sx = soak_data.get("new_xids")
+        if (
+            soak_data.get("passed") is True
+            and not soak_data.get("aborted")
+            and sx == 0
+            and not isinstance(sx, bool)
+            and soak_data.get("xid_verified", True) is not False
+            and float(soak_data.get("duration_s", 0)) >= 1800
+            and "soak_certified" not in active_ids
+        ):
             active_ids.append("soak_certified")
 
     bf16_tflops = None
@@ -84,18 +99,27 @@ def capture_snapshot(
         if sk_core is not None:
             core_peak_c = sk_core
 
-    xid_count = int(probe_data.get("xid_count") or 0)
-    if soak_data and soak_data.get("new_xids") is not None:
-        xid_count = int(soak_data["new_xids"])
-    elif bench_data and bench_data.get("new_xids") is not None:
-        xid_count = int(bench_data["new_xids"])
+    xid_raw = probe_data.get("xid_count")
+    if soak_data is not None:
+        xid_raw = soak_data.get("new_xids") if soak_data.get("xid_verified", True) is not False else None
+    elif bench_data is not None and "new_xids" in bench_data:
+        xid_raw = bench_data.get("new_xids")
+    xid_count: int | None = int(xid_raw) if (xid_raw is not None and not isinstance(xid_raw, bool)) else None
+
+    has_3090 = any(g.get("is_3090") for g in probe_data.get("gpus", []))
+    if has_3090:
+        gpu_model = "RTX 3090"
+    elif gpus_3090:
+        gpu_model = str(gpus_3090[0].get("name", "GPU")).replace("NVIDIA GeForce ", "")
+    else:
+        gpu_model = "GPU"
 
     return {
         "schema_version": 1,
         "label": str(label)[:40],
         "captured_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "gpu_count": len(gpus_3090),
-        "gpu_model": "RTX 3090",
+        "gpu_model": gpu_model,
         "nvlink_pairs": int(topo.get("nvlink_pairs_count", 0)),
         "p2p_ok_pairs": int(topo.get("p2p_ok_3090_pairs", 0)),
         "p2p_total_pairs": int(topo.get("p2p_total_3090_pairs", 0)),
@@ -151,9 +175,10 @@ def stock_reference_baseline(after: dict[str, Any]) -> dict[str, Any]:
 
 def save_snapshot(snap: dict[str, Any], path: str | Path | None = None) -> Path:
     if path is None:
-        SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        sdir = snapshot_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
         safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in snap.get("label", "snap"))
-        out = SNAPSHOT_DIR / f"{safe}.json"
+        out = sdir / f"{safe}.json"
     else:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -188,6 +213,21 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
                 "before_ratio": min(1.0, b / max(a, b, 1.0)),
                 "after_ratio": min(1.0, a / max(a, b, 1.0)),
                 "improved": a > b * 1.01,
+                "regressed": a < b * 0.99,
+            }
+        )
+    elif after.get("bf16_tflops"):
+        a = float(after["bf16_tflops"])
+        metrics.append(
+            {
+                "label": "BF16 Tensor Throughput",
+                "before": "n/a",
+                "after": f"{a:.1f} TFLOPS",
+                "delta": "Measured",
+                "before_ratio": 0.0,
+                "after_ratio": 1.0,
+                "improved": False,
+                "regressed": False,
             }
         )
 
@@ -203,6 +243,21 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
                 "before_ratio": min(1.0, b / max(a, b, 1.0)),
                 "after_ratio": min(1.0, a / max(a, b, 1.0)),
                 "improved": a > b * 1.005,
+                "regressed": a < b * 0.995,
+            }
+        )
+    elif after.get("mem_bw_gbs"):
+        a = float(after["mem_bw_gbs"])
+        metrics.append(
+            {
+                "label": "GDDR6X D2D Bandwidth",
+                "before": "n/a",
+                "after": f"{a:.1f} GB/s",
+                "delta": "Measured",
+                "before_ratio": 0.0,
+                "after_ratio": 1.0,
+                "improved": False,
+                "regressed": False,
             }
         )
 
@@ -218,6 +273,7 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
                 "before_ratio": min(1.0, max(0.06, b / max(a, b, 1))),
                 "after_ratio": min(1.0, max(0.06, a / max(a, b, 1))),
                 "improved": a > b,
+                "regressed": a < b,
             }
         )
 
@@ -234,6 +290,7 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
                 "before_ratio": bp / tot if tot else 0.0,
                 "after_ratio": ap / tot if tot else 0.0,
                 "improved": ap > bp,
+                "regressed": ap < bp,
             }
         )
 
@@ -249,6 +306,7 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
                 "before_ratio": min(1.0, b / 100.0),
                 "after_ratio": min(1.0, a / 100.0),
                 "improved": a < b,
+                "regressed": a > b,
             }
         )
 
@@ -265,6 +323,7 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
                 "before_ratio": min(1.0, b / max(a, b, 1.0)),
                 "after_ratio": min(1.0, a / max(a, b, 1.0)),
                 "improved": a > b,
+                "regressed": a < b,
             }
         )
     elif after.get("tok_s"):
@@ -278,7 +337,8 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
                 "delta": "Measured",
                 "before_ratio": 0.0,
                 "after_ratio": 1.0,
-                "improved": True,
+                "improved": False,
+                "regressed": False,
             }
         )
 
@@ -291,13 +351,15 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
     nvl = int(after.get("nvlink_pairs", 0))
     topo_summary = f"{nvl} NVLink4 pair{'s' if nvl != 1 else ''}" if nvl > 0 else "Bridgeless PCIe"
 
+    xid_val = after.get("xid_count")
+    xid_out: int | None = int(xid_val) if (xid_val is not None and not isinstance(xid_val, bool)) else None
     return {
         "hardware_summary": f"{gpu_n}x {after.get('gpu_model', 'RTX 3090')} | {topo_summary}",
         "before_label": before.get("label", "Before"),
         "after_label": after.get("label", "After"),
         "reference_baseline": bool(before.get("reference_baseline", False)),
         "captured_utc": after.get("captured_utc", ""),
-        "xid_count": int(after.get("xid_count", 0)),
+        "xid_count": xid_out,
         "metrics": metrics,
         "newly_unlocked": unlocked,
         "active_optimizations": all_active,
@@ -308,15 +370,21 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
 def render_svg_card(diff: dict[str, Any], title: str = "RTX 3090 Optimization Results") -> str:
     """Render a self-contained 1200x675 dark-slate SVG telemetry card with zero external assets."""
     W, H = 1200, 675
-    metrics = diff.get("metrics", [])[:5]
+    metrics = diff.get("metrics", [])[:6]
     hw = escape(str(diff.get("hardware_summary", "RTX 3090")))
     b_lbl = escape(str(diff.get("before_label", "Before")))
     a_lbl = escape(str(diff.get("after_label", "After")))
-    xids = int(diff.get("xid_count", 0))
+    raw_title = str(title)
+    if len(raw_title) > 46:
+        raw_title = raw_title[:43].rstrip() + "..."
+    xids = diff.get("xid_count")
     date_s = escape(str(diff.get("captured_utc", "")))
-    xid_color = "#22c55e" if xids == 0 else "#f87171"
-    xid_bg = "#104024" if xids == 0 else "#4c1818"
-    xid_txt = f"{xids} Xids"
+    if xids is None:
+        xid_color, xid_bg, xid_txt = "#94a3b8", "#1e293b", "Xid n/a"
+    elif int(xids) == 0:
+        xid_color, xid_bg, xid_txt = "#22c55e", "#104024", "0 Xids"
+    else:
+        xid_color, xid_bg, xid_txt = "#f87171", "#4c1818", f"{int(xids)} Xids"
 
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
@@ -336,7 +404,7 @@ def render_svg_card(diff: dict[str, Any], title: str = "RTX 3090 Optimization Re
         f'  <rect x="28" y="24" width="{W - 56}" height="5" rx="2.5" fill="#38bdf8"/>',
         # Header
         '  <text x="64" y="82" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="2">FRIEZA</text>',
-        f'  <text x="64" y="122" fill="#f1f5f9" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="34" font-weight="700">{escape(title)}</text>',
+        f'  <text x="64" y="122" fill="#f1f5f9" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="34" font-weight="700">{escape(raw_title)}</text>',
         f'  <text x="64" y="152" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">{hw}  |  {b_lbl} -&gt; {a_lbl}</text>',
         # Xid status pill
         f'  <rect x="980" y="68" width="152" height="36" rx="18" fill="{xid_bg}" stroke="{xid_color}" stroke-width="1.5"/>',
@@ -345,32 +413,40 @@ def render_svg_card(diff: dict[str, Any], title: str = "RTX 3090 Optimization Re
         '  <line x1="64" y1="176" x2="1136" y2="176" stroke="#1e293b" stroke-width="1.5"/>',
     ]
 
-    # Left column: metric comparison bars (x=64..770)
+    # Left column: metric comparison bars (x=64..770, supports up to 6 rows cleanly)
     if metrics:
-        row_y = 206
-        row_h = 74
+        row_y = 202
+        row_h = 62
         for m in metrics:
-            lbl = escape(str(m["label"]))
+            raw_lbl = str(m["label"])
+            if len(raw_lbl) > 30:
+                raw_lbl = raw_lbl[:27].rstrip() + "..."
+            lbl = escape(raw_lbl)
             bv = escape(str(m["before"]))
             av = escape(str(m["after"]))
             dv = escape(str(m["delta"]))
             br = max(0.03, min(1.0, float(m.get("before_ratio", 0.5))))
             ar = max(0.03, min(1.0, float(m.get("after_ratio", 1.0))))
             improved = bool(m.get("improved", False))
-            dc = "#22c55e" if improved else "#94a3b8"
-            db = "#104024" if improved else "#1e293b"
+            regressed = bool(m.get("regressed", False))
+            if improved:
+                dc, db, bar_fill = "#22c55e", "#104024", "url(#barAfter)"
+            elif regressed:
+                dc, db, bar_fill = "#f59e0b", "#442f0e", "#f59e0b"
+            else:
+                dc, db, bar_fill = "#38bdf8", "#0c354e", "#38bdf8"
             bar_x = 64
             bar_w = 500
             parts.extend(
                 [
-                    f'  <text x="{bar_x}" y="{row_y}" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="17" font-weight="600">{lbl}</text>',
-                    f'  <text x="{bar_x + bar_w}" y="{row_y}" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15">{bv}  -&gt;  <tspan fill="#f8fafc" font-weight="700">{av}</tspan></text>',
-                    f'  <rect x="{bar_x}" y="{row_y + 12}" width="{bar_w}" height="10" rx="5" fill="#1e293b"/>',
-                    f'  <rect x="{bar_x}" y="{row_y + 12}" width="{bar_w * br:.1f}" height="10" rx="5" fill="#64748b"/>',
-                    f'  <rect x="{bar_x}" y="{row_y + 28}" width="{bar_w}" height="12" rx="6" fill="#1e293b"/>',
-                    f'  <rect x="{bar_x}" y="{row_y + 28}" width="{bar_w * ar:.1f}" height="12" rx="6" fill="url(#barAfter)"/>',
-                    f'  <rect x="596" y="{row_y + 6}" width="130" height="34" rx="8" fill="{db}" stroke="{dc}" stroke-width="1.2"/>',
-                    f'  <text x="661" y="{row_y + 29}" text-anchor="middle" fill="{dc}" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="700">{dv}</text>',
+                    f'  <text x="{bar_x}" y="{row_y}" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="15" font-weight="600">{lbl}</text>',
+                    f'  <text x="{bar_x + bar_w}" y="{row_y}" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13.5">{bv} -&gt; <tspan fill="#f8fafc" font-weight="700">{av}</tspan></text>',
+                    f'  <rect x="{bar_x}" y="{row_y + 10}" width="{bar_w}" height="9" rx="4.5" fill="#1e293b"/>',
+                    f'  <rect x="{bar_x}" y="{row_y + 10}" width="{bar_w * br:.1f}" height="9" rx="4.5" fill="#64748b"/>',
+                    f'  <rect x="{bar_x}" y="{row_y + 23}" width="{bar_w}" height="11" rx="5.5" fill="#1e293b"/>',
+                    f'  <rect x="{bar_x}" y="{row_y + 23}" width="{bar_w * ar:.1f}" height="11" rx="5.5" fill="{bar_fill}"/>',
+                    f'  <rect x="596" y="{row_y + 3}" width="130" height="32" rx="8" fill="{db}" stroke="{dc}" stroke-width="1.2"/>',
+                    f'  <text x="661" y="{row_y + 24}" text-anchor="middle" fill="{dc}" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="14" font-weight="700">{dv}</text>',
                 ]
             )
             row_y += row_h
@@ -457,15 +533,20 @@ def export_png(svg_path: str | Path, png_path: str | Path) -> tuple[bool, str]:
 
     for browser in ("google-chrome", "chromium", "chromium-browser"):
         if shutil.which(browser):
+            cmd = [
+                browser,
+                "--headless=new",
+                "--disable-gpu",
+                "--hide-scrollbars",
+                "--force-device-scale-factor=1",
+                "--window-size=1200,675",
+                f"--screenshot={png_p}",
+                svg_p.as_uri(),
+            ]
+            if is_root():
+                cmd.insert(1, "--no-sandbox")
             r = subprocess.run(
-                [
-                    browser,
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--window-size=1200,675",
-                    f"--screenshot={png_p}",
-                    svg_p.as_uri(),
-                ],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -481,7 +562,9 @@ def format_share_text(diff: dict[str, Any]) -> str:
     lines = [f"RTX 3090 optimization results ({diff.get('hardware_summary', 'RTX 3090')}):"]
     for m in diff.get("metrics", []):
         lines.append(f"- {m['label']}: {m['before']} -> {m['after']} ({m['delta']})")
-    lines.append(f"- Stability: {diff.get('xid_count', 0)} Xids")
+    xids = diff.get("xid_count")
+    xid_s = "Xid n/a" if xids is None else f"{xids} Xids"
+    lines.append(f"- Stability: {xid_s}")
     lines.append("")
     lines.append(f"Scanned and tuned with Frieza (Apache-2.0): {REPO_URL}")
     return "\n".join(lines)

@@ -48,15 +48,76 @@ class TestProfilesAndSafety(unittest.TestCase):
 
     def test_reset_and_thermal_refusals(self):
         prof = build_profiles(p0_active=True)["balanced"]
-        rows_reset = [{"index": 0, "needs_reset": True, "core_c": 40, "junc_c": 50}]
+        rows_reset = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "needs_reset": True, "core_c": 40, "junc_c": 50}]
         ok, msg = check_preapply_safety(rows_reset, (0,), (), prof)
         self.assertFalse(ok)
         self.assertIn("requires reset", msg)
 
-        rows_hot_vram = [{"index": 0, "needs_reset": False, "core_c": 55, "junc_c": 94.0}]
+        rows_hot_vram = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "needs_reset": False, "core_c": 55, "junc_c": 94.0}]
         ok2, msg2 = check_preapply_safety(rows_hot_vram, (0,), (), prof)
         self.assertFalse(ok2)
         self.assertIn("VRAM junction", msg2)
+
+        # Missing target GPU must fail closed.
+        ok3, msg3 = check_preapply_safety([], (0,), (), prof)
+        self.assertFalse(ok3)
+        self.assertIn("missing", msg3.lower())
+
+        # Non-3090 GPU must be refused unless allow_non_3090=True.
+        rows_5090 = [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "needs_reset": False, "core_c": 40, "junc_c": 50.0}]
+        ok4, msg4 = check_preapply_safety(rows_5090, (0,), (), prof)
+        self.assertFalse(ok4)
+        self.assertIn("3090", msg4)
+        ok5, _ = check_preapply_safety(rows_5090, (0,), (), prof, allow_non_3090=True)
+        self.assertTrue(ok5)
+
+    def test_unlocked_vf_guard_and_p0_json_parsing(self):
+        import json
+        import tempfile
+        from frieza.profiles import file_enables_p0, generate_systemd_unit
+
+        with self.assertRaises(ValueError):
+            validate_spec("main", GroupSpec(310, 120, 0, 1700), False, p0_active=True)
+        warns = validate_spec("main", GroupSpec(310, 120, 0, 1700), False, p0_active=True, force_unlocked_vf=True)
+        self.assertTrue(warns)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_bad = Path(td) / "bad.rc"
+            p_bad.write_text(json.dumps({"profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 1}]}], "rules": [{"profile": "X"}]}), encoding="utf-8")
+            self.assertFalse(file_enables_p0(p_bad))
+            p_good = Path(td) / "good.rc"
+            p_good.write_text(json.dumps({"profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 0}]}], "rules": [{"profile": "X"}]}), encoding="utf-8")
+            self.assertTrue(file_enables_p0(p_good))
+            p_comment = Path(td) / "comment.rc"
+            p_comment.write_text("# 0x166c5e\n", encoding="utf-8")
+            self.assertFalse(file_enables_p0(p_comment))
+
+        with self.assertRaises(ValueError):
+            generate_systemd_unit("/usr/local/bin/frieza", "sprint", (0,), ())
+        unit = generate_systemd_unit(
+            "/usr/local/bin/frieza", "balanced", (0, 5), (1, 6),
+            main_mem=1700, worker_mem=1700, main_cap=1950, worker_cap=1830,
+        )
+        self.assertIn("--main-mem 1700", unit)
+        self.assertIn("--main-cap 1950", unit)
+        self.assertIn("--worker-cap 1830", unit)
+
+    def test_soak_receipt_binding(self):
+        import json
+        import tempfile
+        from frieza.profiles import has_valid_soak_receipt
+
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "soak_pass.json"
+            rp.write_text(
+                json.dumps({"passed": True, "duration_s": 1805.0, "new_xids": 0, "xid_verified": True, "target_gpus": [0, 5], "p0_active": True}),
+                encoding="utf-8",
+            )
+            self.assertTrue(has_valid_soak_receipt(rp, target_gpus=(0, 5), p0_active=True)[0])
+            self.assertFalse(has_valid_soak_receipt(rp, target_gpus=(0, 5, 7), p0_active=True)[0])
+            self.assertFalse(has_valid_soak_receipt(rp, target_gpus=(0, 5), p0_active=False)[0])
+            rp.write_text(json.dumps({"passed": True, "duration_s": 1805.0, "new_xids": None, "xid_verified": False}), encoding="utf-8")
+            self.assertFalse(has_valid_soak_receipt(rp)[0])
 
     def test_parse_fault_tolerant_nvidia_smi(self):
         sample = (

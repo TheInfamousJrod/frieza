@@ -10,9 +10,15 @@ from __future__ import annotations
 from collections import Counter
 import ctypes as c
 import os
+from pathlib import Path
 import re
 import subprocess
 from typing import Any
+
+try:
+    import pwd
+except ImportError:  # Windows
+    pwd = None  # type: ignore[assignment]
 
 U32, Handle = c.c_uint32, c.c_void_p
 CHANNELS = 32
@@ -43,6 +49,23 @@ class Status(c.Structure):
         ("reserved", c.c_byte * 32),
         ("values", c.c_int32 * CHANNELS),
     ]
+
+
+def is_root() -> bool:
+    """Return True when running as effective UID 0 (always False on Windows)."""
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def resolve_user_home() -> Path:
+    """Resolve the invoking user's home directory even when executed via sudo."""
+    if is_root() and pwd is not None:
+        sudo_user = os.environ.get("SUDO_USER", "").strip()
+        if sudo_user and sudo_user != "root":
+            try:
+                return Path(pwd.getpwnam(sudo_user).pw_dir)
+            except KeyError:
+                pass
+    return Path.home()
 
 
 def normalize_bdf(raw: str) -> str:
@@ -176,7 +199,7 @@ class MemoryChannels:
 
 def read_bar0_gddr6x(gddr6x_bin: str, bdf_to_idx: dict[str, int]) -> dict[int, float]:
     """Optional root-only GA102 BAR0 GDDR6X junction fallback."""
-    if os.geteuid() != 0 or not gddr6x_bin or not os.path.isfile(gddr6x_bin) or not bdf_to_idx:
+    if not is_root() or not gddr6x_bin or not os.path.isfile(gddr6x_bin) or not bdf_to_idx:
         return {}
     try:
         p = subprocess.run(
@@ -235,7 +258,7 @@ def read_xid_count() -> int | None:
             timeout=10,
             check=False,
         )
-        if r.returncode != 0:
+        if r.returncode != 0 or not r.stdout.strip():
             return None
         return sum(
             1
@@ -334,8 +357,12 @@ def query_gpus(
             if owned:
                 channels.close()
 
-    if any(r["junc_c"] is None and not r["needs_reset"] for r in rows) and gddr6x_bin:
-        missing = {r["pci_bus_id"]: r["index"] for r in rows if r["junc_c"] is None and r["pci_bus_id"] != "n/a"}
+    if any(r["junc_c"] is None and not r["needs_reset"] and "3090" in r["name"] for r in rows) and gddr6x_bin:
+        missing = {
+            r["pci_bus_id"]: r["index"]
+            for r in rows
+            if r["junc_c"] is None and not r["needs_reset"] and "3090" in r["name"] and r["pci_bus_id"] != "n/a"
+        }
         bar0 = read_bar0_gddr6x(gddr6x_bin, missing)
         for r in rows:
             if r["junc_c"] is None and r["index"] in bar0:

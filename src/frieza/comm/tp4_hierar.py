@@ -699,15 +699,37 @@ class TP4HierAllReduce:
         self.max_ag_sm_bytes = max_ag_sm_bytes
         self.max_ag_ce_bytes = max_ag_ce_bytes
 
-        self.ce_min_bytes = int(os.environ.get("VLLM_TP4_CE_MIN_BYTES", "262144"))
-        self.ag_ce_min_bytes = int(os.environ.get("VLLM_TP4_AG_CE_MIN_BYTES", "262144"))
-        self.hier_max = int(os.environ.get("VLLM_TP4_HIER_MAX_BYTES", str(max_hier_bytes)))
-        self.enable_hier = os.environ.get("VLLM_TP4_HIER", "1") == "1"
-        self.enable_hier2sm = os.environ.get("VLLM_TP4_HIER2SM", "1") == "1"
-        self.enable_ce = os.environ.get("VLLM_TP4_HIER_CE", "1") == "1"
-        self.enable_direct = os.environ.get("VLLM_TP4_DIRECT", "1") == "1"
-        self.enable_ag = os.environ.get("VLLM_TP4_AG", "1") == "1"
-        self.enable_ag_ce = os.environ.get("VLLM_TP4_AG_CE", "1") == "1"
+        def _env_int(vllm_key: str, sglang_key: str, default: int) -> int:
+            raw = os.environ.get(vllm_key)
+            if raw is None:
+                raw = os.environ.get(sglang_key)
+            return int(raw) if raw is not None else default
+
+        def _env_flag(vllm_key: str, sglang_key: str, default: str = "1") -> bool:
+            raw = os.environ.get(vllm_key)
+            if raw is None:
+                raw = os.environ.get(sglang_key, default)
+            return raw == "1"
+
+        self.hier_max = max(
+            0,
+            min(_env_int("VLLM_TP4_HIER_MAX_BYTES", "SGLANG_TP4_HIER_MAX_BYTES", max_hier_bytes), max_hier_bytes),
+        )
+        # Keep ce_min_bytes <= max_small_bytes so my_ipc_ce is never shared between _ce_seq and seq_hier_sm.
+        self.ce_min_bytes = max(
+            0,
+            min(_env_int("VLLM_TP4_CE_MIN_BYTES", "SGLANG_TP4_CE_MIN_BYTES", max_small_bytes), max_small_bytes),
+        )
+        self.ag_ce_min_bytes = max(
+            0,
+            min(_env_int("VLLM_TP4_AG_CE_MIN_BYTES", "SGLANG_TP4_AG_CE_MIN_BYTES", 262144), max_ag_sm_bytes),
+        )
+        self.enable_hier = _env_flag("VLLM_TP4_HIER", "SGLANG_TP4_HIER", "1")
+        self.enable_hier2sm = _env_flag("VLLM_TP4_HIER2SM", "SGLANG_TP4_HIER2SM", "1")
+        self.enable_ce = _env_flag("VLLM_TP4_HIER_CE", "SGLANG_TP4_HIER_CE", "1")
+        self.enable_direct = _env_flag("VLLM_TP4_DIRECT", "SGLANG_TP4_DIRECT", "1")
+        self.enable_ag = _env_flag("VLLM_TP4_AG", "SGLANG_TP4_AG", "1")
+        self.enable_ag_ce = _env_flag("VLLM_TP4_AG_CE", "SGLANG_TP4_AG_CE", "1")
 
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         devs = [None] * 4
@@ -722,7 +744,10 @@ class TP4HierAllReduce:
             ext = _ext(clear_lock=False, tag=stage_tag)
         dist.barrier(group=group)
 
-        self.has_pair_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, peer_dev_idx))
+        local_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, peer_dev_idx))
+        p2p_flags = [False] * 4
+        dist.all_gather_object(p2p_flags, local_p2p, group=group)
+        self.has_pair_p2p = all(p2p_flags)
         if self.has_pair_p2p:
             ext.enable_p2p(dev_idx, peer_dev_idx)
 
@@ -739,18 +764,25 @@ class TP4HierAllReduce:
                 with open(path, "wb") as f:
                     f.truncate(size)
             dist.barrier(group=group)
-            fd = os.open(path, os.O_RDWR)
-            mm = mmap.mmap(fd, size)
-            os.close(fd)
-            ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
-            err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
-            assert int(err) == 0, f"cudaHostRegister failed ({suffix}): {err}"
+            fd = None
+            mm = None
+            try:
+                fd = os.open(path, os.O_RDWR)
+                mm = mmap.mmap(fd, size)
+            finally:
+                if fd is not None:
+                    os.close(fd)
             dist.barrier(group=group)
             if rank == 0:
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
+            ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
+            if int(err) != 0:
+                mm.close()
+                raise RuntimeError(f"cudaHostRegister failed ({suffix}): {err}")
             return mm, ptr
 
         self.host_cap_sm = ((max_small_bytes // 2) + 4095) // 4096 * 4096
@@ -798,10 +830,10 @@ class TP4HierAllReduce:
             self.my_ipc_agce, self.pr_ipc_agce = my_base + off, pr_base + off
             self._rem_buf = torch.empty(self.host_cap_hier, dtype=torch.uint8, device=device)
 
-        self.blocks_dir = int(os.environ.get("VLLM_TP4_BLOCKS_DIR", "4"))
-        self.blocks_h2sm = int(os.environ.get("VLLM_TP4_BLOCKS_H2SM", "2"))
-        self.blocks_hier = int(os.environ.get("VLLM_TP4_BLOCKS_HIER", "32"))
-        self.blocks_ag = int(os.environ.get("VLLM_TP4_BLOCKS_AG", "8"))
+        self.blocks_dir = _env_int("VLLM_TP4_BLOCKS_DIR", "SGLANG_TP4_BLOCKS_DIR", 4)
+        self.blocks_h2sm = _env_int("VLLM_TP4_BLOCKS_H2SM", "SGLANG_TP4_BLOCKS_H2SM", 2)
+        self.blocks_hier = _env_int("VLLM_TP4_BLOCKS_HIER", "SGLANG_TP4_BLOCKS_HIER", 32)
+        self.blocks_ag = _env_int("VLLM_TP4_BLOCKS_AG", "SGLANG_TP4_BLOCKS_AG", 8)
 
     def eligible_ar(self, x: torch.Tensor) -> bool:
         if not x.is_cuda or not x.is_contiguous() or not self.has_pair_p2p:
@@ -813,6 +845,13 @@ class TP4HierAllReduce:
             return False
         if nbytes <= self.max_small_bytes and (self.enable_hier2sm or self.enable_direct):
             return True
+        capturing = False
+        try:
+            capturing = torch.cuda.is_current_stream_capturing()
+        except Exception:
+            capturing = False
+        if capturing and nbytes > self.max_small_bytes:
+            return False
         if self.enable_hier and nbytes <= self.hier_max:
             return True
         return False

@@ -55,6 +55,27 @@ class NVMLClient:
 
     def __init__(self, gpu_ids: tuple[int, ...] = (), lib_name: str = "libnvidia-ml.so.1"):
         self.lib = c.CDLL(lib_name)
+        for fn_name in (
+            "nvmlInit_v2",
+            "nvmlShutdown",
+            "nvmlDeviceGetHandleByIndex_v2",
+            "nvmlDeviceGetPowerManagementLimit",
+            "nvmlDeviceGetPowerManagementLimitConstraints",
+            "nvmlDeviceSetPowerManagementLimit",
+            "nvmlDeviceSetGpuLockedClocks",
+            "nvmlDeviceResetGpuLockedClocks",
+            "nvmlDeviceGetPerformanceState",
+            "nvmlDeviceGetPciInfo_v3",
+            "nvmlDeviceGetClockOffsets",
+            "nvmlDeviceSetClockOffsets",
+            "nvmlDeviceGetGpcClkVfOffset",
+            "nvmlDeviceSetGpcClkVfOffset",
+            "nvmlDeviceGetMemClkVfOffset",
+            "nvmlDeviceSetMemClkVfOffset",
+        ):
+            fn = getattr(self.lib, fn_name, None)
+            if fn is not None:
+                fn.restype = c.c_int
         rc = self.lib.nvmlInit_v2()
         if rc != NVML_SUCCESS:
             raise RuntimeError(f"nvmlInit_v2 failed rc={rc}")
@@ -169,7 +190,14 @@ class NVMLClient:
 
         return gpc_val, mem_val, self.read_power_limit_w(gpu_idx)
 
-    def set_offsets(self, gpu_idx: int, gpc_mhz: int, mem_mhz: int, pstate: int = NVML_PSTATE_0) -> str:
+    def set_offsets(
+        self,
+        gpu_idx: int,
+        gpc_mhz: int,
+        mem_mhz: int,
+        pstate: int = NVML_PSTATE_0,
+        also_pstate2: bool = False,
+    ) -> str:
         """Apply GPC and MEM offsets using CUDA 13.0+ nvmlDeviceSetClockOffsets when supported.
 
         Returns 'modern' or 'legacy' depending on which NVML API path succeeded.
@@ -184,15 +212,24 @@ class NVMLClient:
             rc_g = self.lib.nvmlDeviceSetClockOffsets(h, c.byref(g))
             rc_m = self.lib.nvmlDeviceSetClockOffsets(h, c.byref(m))
             if rc_g == NVML_SUCCESS and rc_m == NVML_SUCCESS:
+                if also_pstate2 and pstate != NVML_PSTATE_2:
+                    g2 = make_clock_offset(NVML_CLOCK_GRAPHICS, pstate=NVML_PSTATE_2, offset_mhz=gpc_mhz)
+                    m2 = make_clock_offset(NVML_CLOCK_MEM, pstate=NVML_PSTATE_2, offset_mhz=mem_mhz)
+                    rc_g2 = self.lib.nvmlDeviceSetClockOffsets(h, c.byref(g2))
+                    rc_m2 = self.lib.nvmlDeviceSetClockOffsets(h, c.byref(m2))
+                    if rc_g2 not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED) or rc_m2 not in (
+                        NVML_SUCCESS,
+                        NVML_ERROR_NOT_SUPPORTED,
+                    ):
+                        raise RuntimeError(
+                            f"GPU {gpu_idx}: nvmlDeviceSetClockOffsets(P2) failed (gpc_rc={rc_g2}, mem_rc={rc_m2})"
+                        )
                 return "modern"
-            if rc_g not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED) or rc_m not in (
-                NVML_SUCCESS,
-                NVML_ERROR_NOT_SUPPORTED,
-            ):
-                if not (self._has_legacy_set_gpc and self._has_legacy_set_mem):
-                    raise RuntimeError(
-                        f"GPU {gpu_idx}: nvmlDeviceSetClockOffsets failed (gpc_rc={rc_g}, mem_rc={rc_m})"
-                    )
+            # Fall back to legacy ONLY when the modern API itself is unsupported.
+            if not (rc_g == NVML_ERROR_NOT_SUPPORTED and rc_m == NVML_ERROR_NOT_SUPPORTED):
+                raise RuntimeError(
+                    f"GPU {gpu_idx}: nvmlDeviceSetClockOffsets failed (gpc_rc={rc_g}, mem_rc={rc_m})"
+                )
 
         if self._has_legacy_set_gpc and self._has_legacy_set_mem:
             rc1 = self.lib.nvmlDeviceSetGpcClkVfOffset(h, c.c_int(gpc_mhz))

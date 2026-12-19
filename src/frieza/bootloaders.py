@@ -8,6 +8,14 @@ import re
 import shutil
 import subprocess
 
+from frieza.thermals import is_root
+
+
+def _strip_sudo(cmd: tuple[str, ...]) -> tuple[str, ...]:
+    if is_root() and cmd and cmd[0] == "sudo":
+        return cmd[1:]
+    return cmd
+
 
 @dataclass(frozen=True)
 class BootloaderInfo:
@@ -57,10 +65,12 @@ def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id
         or (r / "usr/bin/limine-mkinitcpio").exists()
         or (r / "usr/bin/limine-update").exists()
     ):
-        if (r / "usr/bin/limine-mkinitcpio").exists():
-            upd = ("sudo", "limine-mkinitcpio")
-        else:
+        if (r / "usr/bin/limine-mkinitcpio").exists() or (is_live and shutil.which("limine-mkinitcpio")):
+            upd: tuple[str, ...] = ("sudo", "limine-mkinitcpio")
+        elif (r / "usr/bin/limine-update").exists() or (is_live and shutil.which("limine-update")):
             upd = ("sudo", "limine-update")
+        else:
+            upd = ()
         cfg = "/etc/kernel/cmdline" if (r / "etc/kernel/cmdline").exists() else "/etc/default/limine"
         return BootloaderInfo(
             kind="limine",
@@ -77,11 +87,10 @@ def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id
         )
     if (r / "boot/loader/loader.conf").exists():
         cfg = "/etc/kernel/cmdline" if (r / "etc/kernel/cmdline").exists() else "/boot/loader/entries"
-        upd = ("sudo", "bootctl", "update") if (r / "etc/kernel/cmdline").exists() else ()
         return BootloaderInfo(
             kind="systemd-boot",
             config_path=cfg,
-            update_command=upd,
+            update_command=(),
             has_btrfs_snapshots=has_snapper,
         )
     if distro_family == "fedora" and ((r / "usr/sbin/grubby").exists() or (is_live and shutil.which("grubby"))):
@@ -125,13 +134,57 @@ def remove_cmdline_tokens(existing: str, params_to_remove: tuple[str, ...]) -> s
 
 
 def patch_grub_default(text: str, add_params: tuple[str, ...]) -> str:
-    m = re.search(r'^(GRUB_CMDLINE_LINUX_DEFAULT=)(["\'])(.*?)(\2)\s*$', text, re.MULTILINE)
+    m = re.search(
+        r'^(GRUB_CMDLINE_LINUX_DEFAULT=)(["\'])(.*?)(\2)(\s*(?:#.*)?)$',
+        text,
+        re.MULTILINE,
+    )
     if not m:
+        if re.search(r"^GRUB_CMDLINE_LINUX_DEFAULT=", text, re.MULTILINE):
+            raise ValueError(
+                "Existing GRUB_CMDLINE_LINUX_DEFAULT= line could not be parsed cleanly (multi-line or unusual quoting); "
+                "refusing to append a duplicate overriding line."
+            )
         joined = " ".join(add_params)
         line = f'GRUB_CMDLINE_LINUX_DEFAULT="{joined}"\n'
         return text.rstrip() + "\n" + line if text.strip() else line
     merged = merge_cmdline_tokens(m.group(3), add_params)
-    new_line = f"{m.group(1)}{m.group(2)}{merged}{m.group(4)}"
+    new_line = f"{m.group(1)}{m.group(2)}{merged}{m.group(4)}{m.group(5)}"
+    return text[: m.start()] + new_line + text[m.end() :]
+
+
+def unpatch_grub_default(text: str, remove_params: tuple[str, ...]) -> str:
+    m = re.search(
+        r'^(GRUB_CMDLINE_LINUX_DEFAULT=)(["\'])(.*?)(\2)(\s*(?:#.*)?)$',
+        text,
+        re.MULTILINE,
+    )
+    if not m:
+        return text
+    cleaned = remove_cmdline_tokens(m.group(3), remove_params)
+    new_line = f"{m.group(1)}{m.group(2)}{cleaned}{m.group(4)}{m.group(5)}"
+    return text[: m.start()] + new_line + text[m.end() :]
+
+
+def patch_limine_default(text: str, add_params: tuple[str, ...]) -> str:
+    m = re.search(r'^(KERNEL_CMDLINE\[default\]\+?=\s*)(["\'])(.*?)(\2)(\s*(?:#.*)?)$', text, re.MULTILINE)
+    if not m:
+        merged = merge_cmdline_tokens("", add_params)
+        base = text.rstrip() + "\n" if text.strip() else ""
+        return base + f'KERNEL_CMDLINE[default]+=" {merged}"\n'
+    merged = merge_cmdline_tokens(m.group(3), add_params)
+    prefix = " " if m.group(1).strip().endswith("+=") and merged else ""
+    new_line = f"{m.group(1)}{m.group(2)}{prefix}{merged}{m.group(4)}{m.group(5)}"
+    return text[: m.start()] + new_line + text[m.end() :]
+
+
+def unpatch_limine_default(text: str, remove_params: tuple[str, ...]) -> str:
+    m = re.search(r'^(KERNEL_CMDLINE\[default\]\+?=\s*)(["\'])(.*?)(\2)(\s*(?:#.*)?)$', text, re.MULTILINE)
+    if not m:
+        return text
+    cleaned = remove_cmdline_tokens(m.group(3), remove_params)
+    prefix = " " if m.group(1).strip().endswith("+=") and cleaned else ""
+    new_line = f"{m.group(1)}{m.group(2)}{prefix}{cleaned}{m.group(4)}{m.group(5)}"
     return text[: m.start()] + new_line + text[m.end() :]
 
 
@@ -141,6 +194,14 @@ def patch_systemd_boot_entry(text: str, add_params: tuple[str, ...]) -> str:
         return text.rstrip() + "\noptions " + " ".join(add_params) + "\n"
     merged = merge_cmdline_tokens(m.group(2), add_params)
     return text[: m.start()] + f"{m.group(1)}{merged}" + text[m.end() :]
+
+
+def unpatch_systemd_boot_entry(text: str, remove_params: tuple[str, ...]) -> str:
+    m = re.search(r"^(\s*options\s+)(.*)$", text, re.MULTILINE)
+    if not m:
+        return text
+    cleaned = remove_cmdline_tokens(m.group(2), remove_params)
+    return text[: m.start()] + f"{m.group(1)}{cleaned}" + text[m.end() :]
 
 
 def plan_kernel_params(
@@ -181,15 +242,14 @@ def plan_kernel_params(
         if bootloader.config_path == "/etc/kernel/cmdline":
             content = merge_cmdline_tokens(existing_file_text or current_cmdline, add_params) + "\n"
         else:
-            merged = merge_cmdline_tokens("", add_params)
-            content = (existing_file_text.rstrip() + "\n" if existing_file_text.strip() else "")
-            content += f'KERNEL_CMDLINE[default]+=" {merged}"\n'
+            content = patch_limine_default(existing_file_text, add_params)
+        cmds = (" ".join(bootloader.update_command),) if bootloader.update_command else ("# Rebuild your Limine UKI/boot entries before rebooting",)
         return KernelParamPlan(
             bootloader=bootloader,
             add_params=missing,
             target_file=bootloader.config_path,
             preview_content=content,
-            commands=(" ".join(bootloader.update_command),),
+            commands=cmds,
             backup_note="Backup saved with UTC timestamp before editing.",
             notes=tuple(notes),
         )
@@ -279,11 +339,27 @@ def apply_kernel_params(
             "preview": plan.preview_content,
             "commands": " && ".join(plan.commands),
         }
+    if not is_root():
+        raise PermissionError("Modifying bootloader configuration requires root (sudo).")
 
     target = Path(plan.target_file)
     bdir = Path(backup_dir)
     bdir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    if plan.bootloader.kind == "systemd-boot" and target.is_dir():
+        confs = sorted(target.glob("*.conf"))
+        if not confs:
+            raise FileNotFoundError(f"No *.conf boot entries found inside {target}")
+        backups: list[str] = []
+        for conf in confs:
+            bpath = bdir / f"{conf.name}.{ts}.bak"
+            shutil.copy2(conf, bpath)
+            backups.append(str(bpath))
+            patched = patch_systemd_boot_entry(conf.read_text(encoding="utf-8", errors="replace"), plan.add_params)
+            conf.write_text(patched, encoding="utf-8")
+        return {"status": "applied", "target": str(target), "backup": ",".join(backups)}
+
     backup_path = ""
     if target.exists():
         bpath = bdir / f"{target.name}.{ts}.bak"
@@ -294,6 +370,89 @@ def apply_kernel_params(
     target.write_text(plan.preview_content, encoding="utf-8")
 
     if plan.bootloader.update_command:
-        subprocess.run(list(plan.bootloader.update_command), check=True)
+        subprocess.run(list(_strip_sudo(plan.bootloader.update_command)), check=True)
 
     return {"status": "applied", "target": str(target), "backup": backup_path}
+
+
+def revert_kernel_params(
+    bootloader: BootloaderInfo,
+    remove_params: tuple[str, ...],
+    dry_run: bool = True,
+    backup_dir: str | Path = "/var/backups/frieza",
+) -> dict[str, str]:
+    """Remove previously added kernel parameters cleanly (dry-run by default)."""
+    if bootloader.declarative:
+        return {
+            "status": "preview",
+            "target": bootloader.config_path,
+            "preview": f"Remove {' '.join(remove_params)} from {bootloader.config_path}",
+            "commands": " && ".join(bootloader.update_command),
+        }
+    if bootloader.kind == "grubby":
+        joined = " ".join(remove_params)
+        cmd = f'sudo grubby --update-kernel=ALL --remove-args="{joined}"'
+        return {"status": "preview", "target": bootloader.config_path, "preview": cmd + "\n", "commands": cmd}
+    if bootloader.kind == "kernelstub":
+        dels = " ".join(f'-d "{p}"' for p in remove_params)
+        cmd = f"sudo kernelstub {dels}"
+        return {"status": "preview", "target": bootloader.config_path, "preview": cmd + "\n", "commands": cmd}
+    if bootloader.kind == "unknown":
+        return {
+            "status": "manual",
+            "target": bootloader.config_path,
+            "preview": f"Remove {' '.join(remove_params)} from your bootloader config.",
+            "commands": "",
+        }
+
+    target = Path(bootloader.config_path)
+    if bootloader.kind == "grub2" and target.name == "99-frieza.cfg":
+        if dry_run:
+            return {
+                "status": "dry-run",
+                "target": str(target),
+                "preview": f"# Remove {target} and rebuild GRUB config",
+                "commands": " ".join(bootloader.update_command),
+            }
+        if not is_root():
+            raise PermissionError("Reverting bootloader configuration requires root (sudo).")
+        if target.exists():
+            target.unlink()
+        if bootloader.update_command:
+            subprocess.run(list(_strip_sudo(bootloader.update_command)), check=True)
+        return {"status": "reverted", "target": str(target)}
+
+    if dry_run:
+        return {
+            "status": "dry-run",
+            "target": str(target),
+            "preview": f"# Remove {' '.join(remove_params)} from {target}",
+            "commands": " ".join(bootloader.update_command),
+        }
+    if not is_root():
+        raise PermissionError("Reverting bootloader configuration requires root (sudo).")
+
+    bdir = Path(backup_dir)
+    bdir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if bootloader.kind == "systemd-boot" and target.is_dir():
+        for conf in sorted(target.glob("*.conf")):
+            shutil.copy2(conf, bdir / f"{conf.name}.{ts}.bak")
+            cleaned = unpatch_systemd_boot_entry(conf.read_text(encoding="utf-8", errors="replace"), remove_params)
+            conf.write_text(cleaned, encoding="utf-8")
+        return {"status": "reverted", "target": str(target)}
+
+    if not target.exists():
+        return {"status": "not_found", "target": str(target)}
+    txt = target.read_text(encoding="utf-8", errors="replace")
+    shutil.copy2(target, bdir / f"{target.name}.{ts}.bak")
+    if bootloader.kind == "grub2":
+        new_txt = unpatch_grub_default(txt, remove_params)
+    elif bootloader.kind == "limine" and target.name != "cmdline":
+        new_txt = unpatch_limine_default(txt, remove_params)
+    else:
+        new_txt = remove_cmdline_tokens(txt, remove_params) + "\n"
+    target.write_text(new_txt, encoding="utf-8")
+    if bootloader.update_command:
+        subprocess.run(list(_strip_sudo(bootloader.update_command)), check=True)
+    return {"status": "reverted", "target": str(target)}

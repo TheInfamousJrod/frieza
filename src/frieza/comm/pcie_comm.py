@@ -677,16 +677,34 @@ class PCIeCEComm:
         self.max_ag_sm_bytes = max_ag_sm_bytes
         self.max_ag_ce_bytes = max_ag_ce_bytes
 
-        default_ce_min = "262144" if world_size >= 4 else "196608"
-        default_blocks_ar = "8" if world_size >= 4 else "4"
-        self.ce_min_bytes = int(os.environ.get("VLLM_PCIE_CE_MIN_BYTES", default_ce_min))
-        self.ag_ce_min_bytes = int(os.environ.get("VLLM_PCIE_AG_CE_MIN_BYTES", "131072"))
-        self.enable_ar = os.environ.get("VLLM_PCIE_AR", "1") == "1"
-        self.enable_ar_ce = os.environ.get("VLLM_PCIE_AR_CE", "1") == "1"
-        self.enable_ag = os.environ.get("VLLM_PCIE_AG", "1") == "1"
-        self.enable_ag_ce = os.environ.get("VLLM_PCIE_AG_CE", "1") == "1"
-        self.blocks_ar_sm = int(os.environ.get("VLLM_PCIE_BLOCKS_AR_SM", default_blocks_ar))
-        self.blocks_ag_sm = int(os.environ.get("VLLM_PCIE_BLOCKS_AG_SM", "8"))
+        def _env_int(vllm_key: str, sglang_key: str, default: int) -> int:
+            raw = os.environ.get(vllm_key)
+            if raw is None:
+                raw = os.environ.get(sglang_key)
+            return int(raw) if raw is not None else default
+
+        def _env_flag(vllm_key: str, sglang_key: str, default: str = "1") -> bool:
+            raw = os.environ.get(vllm_key)
+            if raw is None:
+                raw = os.environ.get(sglang_key, default)
+            return raw == "1"
+
+        default_ce_min = 262144 if world_size >= 4 else 196608
+        default_blocks_ar = 8 if world_size >= 4 else 4
+        self.ce_min_bytes = max(
+            0,
+            min(_env_int("VLLM_PCIE_CE_MIN_BYTES", "SGLANG_PCIE_CE_MIN_BYTES", default_ce_min), max_small_bytes),
+        )
+        self.ag_ce_min_bytes = max(
+            0,
+            min(_env_int("VLLM_PCIE_AG_CE_MIN_BYTES", "SGLANG_PCIE_AG_CE_MIN_BYTES", 131072), max_ag_sm_bytes),
+        )
+        self.enable_ar = _env_flag("VLLM_PCIE_AR", "SGLANG_PCIE_AR", "1")
+        self.enable_ar_ce = _env_flag("VLLM_PCIE_AR_CE", "SGLANG_PCIE_AR_CE", "1")
+        self.enable_ag = _env_flag("VLLM_PCIE_AG", "SGLANG_PCIE_AG", "1")
+        self.enable_ag_ce = _env_flag("VLLM_PCIE_AG_CE", "SGLANG_PCIE_AG_CE", "1")
+        self.blocks_ar_sm = _env_int("VLLM_PCIE_BLOCKS_AR_SM", "SGLANG_PCIE_BLOCKS_AR_SM", default_blocks_ar)
+        self.blocks_ag_sm = _env_int("VLLM_PCIE_BLOCKS_AG_SM", "SGLANG_PCIE_BLOCKS_AG_SM", 8)
 
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         devs = [None] * world_size
@@ -714,18 +732,25 @@ class PCIeCEComm:
                 with open(path, "wb") as f:
                     f.truncate(size)
             dist.barrier(group=group)
-            fd = os.open(path, os.O_RDWR)
-            mm = mmap.mmap(fd, size)
-            os.close(fd)
-            ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
-            err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
-            assert int(err) == 0, f"cudaHostRegister failed ({suffix}): {err}"
+            fd = None
+            mm = None
+            try:
+                fd = os.open(path, os.O_RDWR)
+                mm = mmap.mmap(fd, size)
+            finally:
+                if fd is not None:
+                    os.close(fd)
             dist.barrier(group=group)
             if rank == 0:
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
+            ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
+            if int(err) != 0:
+                mm.close()
+                raise RuntimeError(f"cudaHostRegister failed ({suffix}): {err}")
             return mm, ptr, cap_aligned
 
         self._mm_ar_sm, self.ptr_ar_sm, self.cap_ar_sm = _setup_shm("ar_sm", 64, max_small_bytes)

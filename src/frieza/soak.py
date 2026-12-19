@@ -18,8 +18,9 @@ from typing import Any
 import urllib.request
 import uuid
 
-from frieza.profiles import SOAK_RECEIPT_PATH
-from frieza.thermals import MemoryChannels, query_gpus, read_xid_count
+from frieza.profiles import detect_p0_active
+from frieza.stress import map_nvml_to_torch_devices
+from frieza.thermals import MemoryChannels, query_gpus, read_xid_count, resolve_user_home
 
 VOCAB_CHUNK = (
     "distributed systems thermal equilibrium tensor parallel memory bandwidth kernel fusion "
@@ -177,10 +178,9 @@ def run_soak(
     if standalone:
         import torch  # type: ignore
 
-        n_vis = torch.cuda.device_count()
-        devs = list(gpu_ids) if gpu_ids and max(gpu_ids) < n_vis else list(range(n_vis))
-        for d in devs:
-            t = threading.Thread(target=_standalone_stress_loop, args=(d, stop_evt, stress_errs), daemon=True)
+        pairs = map_nvml_to_torch_devices(torch, gpu_ids)
+        for _nvml_idx, torch_idx in pairs:
+            t = threading.Thread(target=_standalone_stress_loop, args=(torch_idx, stop_evt, stress_errs), daemon=True)
             t.start()
             threads.append(t)
 
@@ -196,6 +196,8 @@ def run_soak(
     abort_reason: str | None = None
     core_streak: dict[int, int] = {}
     junc_streak: dict[int, int] = {}
+    missing_streak = 0
+    next_xid_check = 10.0
     samples: dict[int, list[tuple[float, dict[str, Any]]]] = {}
     total_power: list[float] = []
 
@@ -228,6 +230,15 @@ def run_soak(
                 if elapsed >= duration_s or stop_evt.is_set():
                     break
                 rows, _ = query_gpus(gpu_filter=gpu_filter, gddr6x_bin=gddr6x_bin, channels=channels)
+                seen_ids = {r["index"] for r in rows}
+                if not rows or (gpu_filter is not None and not gpu_filter.issubset(seen_ids)):
+                    missing_streak += 1
+                    if missing_streak >= 5:
+                        aborted = True
+                        abort_reason = "Telemetry lost target GPU(s) for 5 consecutive ticks."
+                        break
+                else:
+                    missing_streak = 0
                 ptot = 0.0
                 for r in rows:
                     idx = r["index"]
@@ -271,6 +282,15 @@ def run_soak(
                 total_power.append(ptot)
                 cf.flush()
 
+                if elapsed >= next_xid_check:
+                    if xids_before is not None:
+                        xids_now = read_xid_count()
+                        if xids_now is not None and xids_now > xids_before:
+                            aborted = True
+                            abort_reason = f"New kernel Xid detected mid-soak ({xids_before} -> {xids_now})"
+                            break
+                    next_xid_check += 10.0
+
                 if stress_errs:
                     aborted = True
                     abort_reason = stress_errs[0]
@@ -281,7 +301,7 @@ def run_soak(
                     t_str = " ".join(
                         f"G{r['index']}:{r['core_c']}C"
                         + (f"(V{r['junc_c']:.0f}C)" if r["junc_c"] is not None else "")
-                        + f"/{r['gr_mhz'] or 0}MHz/{pw:.0f}W"
+                        + f"/{r['gr_mhz'] or 0}MHz/{(r['power_w'] or 0.0):.0f}W"
                         for r in rows
                     )
                     print_fn(f"[{int(elapsed):4d}s/{duration_s}s] {ptot:5.0f}W | {t_str}")
@@ -297,8 +317,26 @@ def run_soak(
         t.join(timeout=5)
 
     xids_after = read_xid_count()
-    new_xids = (xids_after - xids_before) if (xids_before is not None and xids_after is not None) else 0
-    any_fail = aborted or new_xids > 0 or bool(stress_errs)
+    xid_verified = xids_before is not None and xids_after is not None
+    new_xids: int | None = (xids_after - xids_before) if xid_verified else None
+    fail_reasons: list[str] = []
+    if aborted and abort_reason:
+        fail_reasons.append(abort_reason)
+    if not xid_verified:
+        fail_reasons.append("Kernel Xid counter unreadable (journalctl restricted or empty).")
+    elif new_xids is not None and new_xids > 0:
+        fail_reasons.append(f"Detected {new_xids} new kernel Xid event(s).")
+    if stress_errs and not aborted:
+        fail_reasons.append(stress_errs[0])
+    if not samples:
+        fail_reasons.append("No GPU telemetry samples collected.")
+    for ep_name, st in ep_stats.items():
+        tot_reqs = st["reqs_ok"] + st["reqs_err"]
+        if st["reqs_ok"] == 0:
+            fail_reasons.append(f"Endpoint '{ep_name}' completed 0 successful requests.")
+        elif tot_reqs > 0 and (st["reqs_err"] / tot_reqs) >= 0.05:
+            fail_reasons.append(f"Endpoint '{ep_name}' error rate {100.0 * st['reqs_err'] / tot_reqs:.1f}% >= 5.0%.")
+    any_fail = bool(fail_reasons)
 
     gpu_summary: dict[str, Any] = {}
     for idx in sorted(samples.keys()):
@@ -334,12 +372,18 @@ def run_soak(
             "thermal_throttle_samples": therm_thr,
         }
 
+    p0_active = detect_p0_active()
+    target_list = sorted(gpu_ids) if gpu_ids else sorted(samples.keys())
     summary = {
         "timestamp_utc": ts,
         "duration_s": round(actual_s, 1),
         "standalone": standalone,
+        "target_gpus": target_list,
+        "p0_active": p0_active,
         "aborted": aborted,
         "abort_reason": abort_reason,
+        "fail_reasons": fail_reasons,
+        "xid_verified": xid_verified,
         "new_xids": new_xids,
         "passed": not any_fail,
         "combined_power_w": {
@@ -354,7 +398,8 @@ def run_soak(
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     if summary["passed"] and actual_s >= 1800:
-        SOAK_RECEIPT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SOAK_RECEIPT_PATH.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        receipt_path = resolve_user_home() / ".config/frieza/soak_pass.json"
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     return summary

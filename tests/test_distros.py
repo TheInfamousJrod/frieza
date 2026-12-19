@@ -59,7 +59,22 @@ class TestDistros(unittest.TestCase):
             self.assertEqual(info.family, "fedora")
             self.assertEqual(info.initramfs, "dracut")
             plan = plan_gpu_unlock_initramfs(info)
-            self.assertIn("gpu_unlock", plan.new_content or "")
+            self.assertIn('force_drivers+=" gpu_unlock "', plan.new_content or "")
+            self.assertTrue(any("softdep nvidia pre: gpu_unlock" in cmd for cmd in plan.commands))
+
+    def test_mkinitcpio_multiline_with_comments(self):
+        conf = (
+            "MODULES=(\n"
+            "  btrfs # root filesystem\n"
+            "  nvidia # primary KMS\n"
+            "  nvidia_modeset\n"
+            ")\n"
+        )
+        patched = patch_mkinitcpio_modules(conf, "gpu_unlock")
+        self.assertIn("MODULES=(btrfs gpu_unlock nvidia nvidia_modeset)", patched)
+        self.assertNotIn("#", patched.split(")", 1)[0])
+        reverted = remove_mkinitcpio_module(patched, "gpu_unlock")
+        self.assertIn("MODULES=(btrfs nvidia nvidia_modeset)", reverted)
 
 
 if __name__ == "__main__":

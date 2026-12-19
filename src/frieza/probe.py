@@ -10,7 +10,9 @@ from typing import Any
 
 from frieza.bootloaders import detect_bootloader
 from frieza.distros import detect_distro
-from frieza.thermals import normalize_bdf, query_gpus, read_xid_count
+from frieza.nvml import NVMLClient
+from frieza.profiles import file_enables_p0
+from frieza.thermals import is_root, normalize_bdf, query_gpus, read_xid_count, resolve_user_home
 
 RTX_3090_PCI_ID = "10de:2204"
 P0_PROFILE_TOKEN = "0x166c5e"
@@ -50,6 +52,14 @@ def _read_sysfs_pci(bdf: str) -> dict[str, Any]:
     }
 
 
+def _decode_pci_pair_hex(raw_hex: str) -> str:
+    """Decode nvidia-smi 32-bit PCI ID hex (0xDDDVVVV -> vvvv:dddd)."""
+    s = raw_hex.strip().lower().replace("0x", "")
+    if len(s) == 8 and all(ch in "0123456789abcdef" for ch in s):
+        return f"{s[4:]}:{s[:4]}"
+    return s
+
+
 def parse_nvidia_smi_q_details(text: str) -> dict[str, dict[str, Any]]:
     """Extract VBIOS, BAR1 size, and PCIe link details per GPU index from `nvidia-smi -q`."""
     details: dict[str, dict[str, Any]] = {}
@@ -58,6 +68,9 @@ def parse_nvidia_smi_q_details(text: str) -> dict[str, dict[str, Any]]:
     section = ""
     for raw in text.splitlines():
         line = raw.strip()
+        if not line:
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
         if raw.startswith("GPU ") and ":" in line:
             if cur_bdf:
                 details[cur_bdf] = cur
@@ -72,20 +85,21 @@ def parse_nvidia_smi_q_details(text: str) -> dict[str, dict[str, Any]]:
             section = "pcie"
         elif line == "PCI":
             section = "pci"
+        elif line.startswith("PCIe Generation"):
+            section = "pcie_gen"
+        elif line.startswith("Link Width"):
+            section = "pcie_width"
+        elif ":" not in line and indent <= 8:
+            # Entering an unrelated subsection resets context so keys never leak across sections.
+            section = ""
         elif line.startswith("Total") and section == "bar1":
             m = re.search(r"(\d+)\s*MiB", line)
             if m:
                 cur["bar1_mib"] = int(m.group(1))
         elif line.startswith("Sub System Id") and section == "pci":
-            val = line.split(":", 1)[1].strip().lower().replace("0x", "")
-            cur["subsys_raw"] = val
+            cur["subsys_raw"] = _decode_pci_pair_hex(line.split(":", 1)[1])
         elif line.startswith("Device Id") and section == "pci":
-            val = line.split(":", 1)[1].strip().lower().replace("0x", "")
-            cur["devid_raw"] = val
-        elif line.startswith("PCIe Generation"):
-            section = "pcie_gen"
-        elif line.startswith("Link Width"):
-            section = "pcie_width"
+            cur["devid_raw"] = _decode_pci_pair_hex(line.split(":", 1)[1])
         elif line.startswith("Current") and section == "pcie_gen":
             cur["pcie_gen_cur"] = line.split(":", 1)[1].strip()
         elif line.startswith("Max") and section == "pcie_gen":
@@ -210,9 +224,9 @@ def _detect_secure_boot() -> str:
 
 def _detect_p0_profile() -> dict[str, Any]:
     sys_rc = Path("/etc/nvidia/nvidia-application-profiles-rc")
-    usr_rc = Path.home() / ".nv/nvidia-application-profiles-rc"
-    sys_ok = sys_rc.exists() and P0_PROFILE_TOKEN in _read_text(sys_rc)
-    usr_ok = usr_rc.exists() and P0_PROFILE_TOKEN in _read_text(usr_rc)
+    usr_rc = resolve_user_home() / ".nv/nvidia-application-profiles-rc"
+    sys_ok = file_enables_p0(sys_rc)
+    usr_ok = file_enables_p0(usr_rc)
     return {"system_active": sys_ok, "user_active": usr_ok, "active": sys_ok or usr_ok}
 
 
@@ -228,7 +242,15 @@ def _detect_gpu_unlock() -> dict[str, Any]:
 
 
 def _detect_cpu() -> dict[str, Any]:
-    gov = _read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    gov_nodes = sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_governor"))
+    gov_vals = [v for p in gov_nodes if (v := _read_text(p))]
+    if not gov_vals:
+        gov = _read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    elif len(set(gov_vals)) == 1:
+        gov = gov_vals[0]
+    else:
+        uniq = ", ".join(sorted(set(gov_vals)))
+        gov = f"mixed ({uniq})"
     epp = _read_text("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
     board_vendor = _read_text("/sys/devices/virtual/dmi/id/board_vendor")
     board_name = _read_text("/sys/devices/virtual/dmi/id/board_name")
@@ -239,7 +261,7 @@ def _detect_cpu() -> dict[str, Any]:
     if m:
         mem_gb = round(int(m.group(1)) / (1024 * 1024), 1)
     dmi_ram = None
-    if os.geteuid() == 0 and shutil.which("dmidecode"):
+    if is_root() and shutil.which("dmidecode"):
         try:
             r = subprocess.run(["dmidecode", "-t", "memory"], capture_output=True, text=True, timeout=8, check=False)
             if r.returncode == 0:
@@ -325,7 +347,7 @@ def build_eligibility_matrix(
             {
                 "id": "comm_patch",
                 "title": "Multi-GPU Comm (vLLM / SGLang)",
-                "status": "ELIGIBLE_NO_SUDO",
+                "status": "OPTIONAL_ENGINE",
                 "summary": comm_note,
                 "command": "frieza comm install --engine sglang --target-dir <path>",
             }
@@ -342,15 +364,35 @@ def build_eligibility_matrix(
         }
     )
 
-    items.append(
-        {
-            "id": "vf_profile",
-            "title": "V/F Undervolt + Power Cap",
-            "status": "ELIGIBLE_RUNTIME_SUDO",
-            "summary": "Tune per-GPU GPC offset, P0-safe GDDR6X offset, and SW_PWR_CAP clamp, then verify with a 30-min soak.",
-            "command": "frieza tune && frieza soak --standalone",
-        }
-    )
+    tuned_3090 = [
+        g for g in g3090 if (g.get("gpc_offset_mhz") or 0) > 0 or (g.get("mem_offset_mhz") or 0) > 0
+    ]
+    if tuned_3090:
+        sample = ", ".join(
+            f"G{g['index']}(+{g.get('gpc_offset_mhz') or 0}/+{g.get('mem_offset_mhz') or 0})"
+            for g in tuned_3090[:4]
+        )
+        if len(tuned_3090) > 4:
+            sample += f" +{len(tuned_3090) - 4} more"
+        items.append(
+            {
+                "id": "vf_profile",
+                "title": "V/F Undervolt + Power Cap",
+                "status": "ALREADY_ACTIVE",
+                "summary": f"Live NVML offsets detected on {len(tuned_3090)}/{count} RTX 3090(s): {sample}.",
+                "command": "frieza profile status",
+            }
+        )
+    else:
+        items.append(
+            {
+                "id": "vf_profile",
+                "title": "V/F Undervolt + Power Cap",
+                "status": "ELIGIBLE_RUNTIME_SUDO",
+                "summary": "Tune per-GPU GPC offset, P0-safe GDDR6X offset, and SW_PWR_CAP clamp, then verify with a 30-min soak.",
+                "command": "frieza tune && frieza soak --standalone",
+            }
+        )
 
     kflags_ok = boot.get("has_iommu_pt") and boot.get("has_pcie_aspm_off")
     need_realloc = count >= 4 and not boot.get("has_pci_realloc")
@@ -446,36 +488,61 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
     except Exception:
         pass
 
-    for g in rows:
-        bdf = g["pci_bus_id"]
-        sys_info = _read_sysfs_pci(bdf) if bdf != "n/a" else {}
-        qd = q_details.get(bdf, {})
-        pci_id = sys_info.get("pci_id", "")
-        is_3090 = ("3090" in g["name"]) or (pci_id == RTX_3090_PCI_ID)
-        g["is_3090"] = is_3090
-        g["pci_id"] = pci_id or qd.get("devid_raw", "")
-        g["subsystem_id"] = sys_info.get("subsystem_id") or qd.get("subsys_raw", "")
-        g["bar1_mib"] = qd.get("bar1_mib") or sys_info.get("bar1_mib")
-        g["vbios"] = qd.get("vbios", "unknown")
-        g["pcie_gen"] = f"{qd.get('pcie_gen_cur', '?')}/{qd.get('pcie_gen_max', '?')}"
-        w_cur = str(qd.get("pcie_width_cur", "?")).lower().rstrip("x")
-        w_max = str(qd.get("pcie_width_max", "?")).lower().rstrip("x")
-        g["pcie_width"] = f"x{w_cur}/x{w_max}"
+    nvml = None
+    try:
+        nvml = NVMLClient(tuple(g["index"] for g in rows if not g.get("needs_reset")))
+    except Exception:
+        nvml = None
+    try:
+        for g in rows:
+            bdf = g["pci_bus_id"]
+            sys_info = _read_sysfs_pci(bdf) if bdf != "n/a" else {}
+            qd = q_details.get(bdf, {})
+            pci_id = sys_info.get("pci_id", "")
+            is_3090 = ("3090" in g["name"]) or (pci_id == RTX_3090_PCI_ID)
+            g["is_3090"] = is_3090
+            g["pci_id"] = pci_id or qd.get("devid_raw", "")
+            g["subsystem_id"] = sys_info.get("subsystem_id") or qd.get("subsys_raw", "")
+            g["bar1_mib"] = qd.get("bar1_mib") or sys_info.get("bar1_mib")
+            g["vbios"] = qd.get("vbios", "unknown")
+            g["pcie_gen"] = f"{qd.get('pcie_gen_cur', '?')}/{qd.get('pcie_gen_max', '?')}"
+            w_cur = str(qd.get("pcie_width_cur", "?")).lower().rstrip("x")
+            w_max = str(qd.get("pcie_width_max", "?")).lower().rstrip("x")
+            g["pcie_width"] = f"x{w_cur}/x{w_max}"
+            if nvml is not None and not g.get("needs_reset"):
+                go, mo, _ = nvml.read_offsets(g["index"])
+                g["gpc_offset_mhz"] = go
+                g["mem_offset_mhz"] = mo
+            else:
+                g["gpc_offset_mhz"] = None
+                g["mem_offset_mhz"] = None
+    finally:
+        if nvml is not None:
+            nvml.close()
 
     g3090_indices = {g["index"] for g in rows if g.get("is_3090")}
     nvlink_pairs: list[tuple[int, int]] = []
     p2p_ok, p2p_tot = 0, 0
+    p2p_r_ok, p2p_w_ok = 0, 0
     try:
         rt = subprocess.run(["nvidia-smi", "topo", "-m"], capture_output=True, text=True, timeout=8, check=False)
         if rt.returncode == 0:
-            nvlink_pairs = parse_topo_nvlink_pairs(rt.stdout)
+            nvlink_pairs = [
+                (a, b) for a, b in parse_topo_nvlink_pairs(rt.stdout)
+                if a in g3090_indices and b in g3090_indices
+            ]
     except Exception:
         pass
     if len(g3090_indices) >= 2:
         try:
-            rp = subprocess.run(["nvidia-smi", "topo", "-p2p", "r"], capture_output=True, text=True, timeout=8, check=False)
-            if rp.returncode == 0:
-                p2p_ok, p2p_tot = parse_p2p_matrix(rp.stdout, g3090_indices)
+            rr = subprocess.run(["nvidia-smi", "topo", "-p2p", "r"], capture_output=True, text=True, timeout=8, check=False)
+            rw = subprocess.run(["nvidia-smi", "topo", "-p2p", "w"], capture_output=True, text=True, timeout=8, check=False)
+            if rr.returncode == 0:
+                p2p_r_ok, p2p_tot = parse_p2p_matrix(rr.stdout, g3090_indices)
+            if rw.returncode == 0:
+                p2p_w_ok, w_tot = parse_p2p_matrix(rw.stdout, g3090_indices)
+                p2p_tot = max(p2p_tot, w_tot)
+            p2p_ok = min(p2p_r_ok, p2p_w_ok) if (rr.returncode == 0 and rw.returncode == 0) else p2p_r_ok
         except Exception:
             pass
 
@@ -483,6 +550,8 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
         "nvlink_pairs": [[a, b] for a, b in nvlink_pairs],
         "nvlink_pairs_count": len(nvlink_pairs),
         "p2p_ok_3090_pairs": p2p_ok,
+        "p2p_read_ok_3090_pairs": p2p_r_ok,
+        "p2p_write_ok_3090_pairs": p2p_w_ok,
         "p2p_total_3090_pairs": p2p_tot,
     }
 
@@ -507,5 +576,5 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
         "gpus": rows,
         "topology": topology,
         "optimizations": opts,
-        "is_root": os.geteuid() == 0,
+        "is_root": is_root(),
     }

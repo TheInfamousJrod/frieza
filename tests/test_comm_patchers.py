@@ -118,6 +118,25 @@ class TestCommPatchers(unittest.TestCase):
             self.assertEqual(ps.read_text(encoding="utf-8"), original)
             self.assertFalse((ps.parent / "device_communicators/tp4_hierar.py").exists())
 
+    def test_upgrade_refreshes_backup_and_missing_backup_refuses_revert(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cc = root / "distributed/device_communicators/cuda_communicator.py"
+            cc.parent.mkdir(parents=True)
+            cc.write_text(FAKE_VLLM, encoding="utf-8")
+            patch_vllm(root)
+            # Simulate upstream pip upgrade overwriting patched file while stale .frieza_comm_orig remains.
+            upgraded = FAKE_VLLM.replace("return input_\n", "return input_  # upgraded\n", 1)
+            cc.write_text(upgraded, encoding="utf-8")
+            dry = patch_vllm(root, dry_run=True)
+            self.assertEqual(dry["status"], "would_patch")
+            patch_vllm(root)
+            self.assertIn("# upgraded", (cc.parent / "cuda_communicator.py.frieza_comm_orig").read_text(encoding="utf-8"))
+            # Deleting backup while patched must refuse destructive revert.
+            (cc.parent / "cuda_communicator.py.frieza_comm_orig").unlink()
+            with self.assertRaises(RuntimeError):
+                patch_vllm(root, revert=True)
+
 
 if __name__ == "__main__":
     unittest.main()

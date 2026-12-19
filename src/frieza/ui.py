@@ -140,46 +140,155 @@ def supports_utf8() -> bool:
 
 
 def wrap_ansi(s: str, max_width: int) -> list[str]:
-    """Word-wrap a line preserving ANSI SGR codes cleanly without cutting words."""
+    """Word-wrap a line preserving ANSI SGR codes, indentation, and word boundaries."""
     if max_width <= 8 or visible_len(s) <= max_width:
         return [s]
-    # Keep plain-text wrapping clean if no ANSI codes inside
+    plain_head = ANSI_RE.sub("", s)
+    indent = len(plain_head) - len(plain_head.lstrip(" "))
+    sub_indent = " " * min(indent + 2, max(2, max_width // 3))
+
     if "\x1b[" not in s:
         import textwrap
 
-        indent = len(s) - len(s.lstrip(" "))
-        sub = " " * min(indent + 2, max_width // 3)
         wrapped = textwrap.wrap(
             s,
             width=max_width,
             break_long_words=True,
             break_on_hyphens=False,
             initial_indent="",
-            subsequent_indent=sub,
+            subsequent_indent=sub_indent,
+            drop_whitespace=True,
         )
         return wrapped or [s]
-    # For lines with ANSI codes, preserve whole styled spans safely using clip/chunks
+
+    # Tokenize into (word_or_space, trailing_sgr_state) preserving ANSI SGR state across lines.
+    tokens: list[tuple[str, bool]] = []  # (raw_chunk, is_space)
+    pos = 0
+    buf: list[str] = []
+    in_space = False
+    while pos < len(s):
+        m = ANSI_RE.match(s, pos)
+        if m:
+            buf.append(m.group(0))
+            pos = m.end()
+            continue
+        ch = s[pos]
+        ch_sp = ch.isspace()
+        if not buf:
+            in_space = ch_sp
+            buf.append(ch)
+        elif ch_sp == in_space:
+            buf.append(ch)
+        else:
+            tokens.append(("".join(buf), in_space))
+            buf = [ch]
+            in_space = ch_sp
+        pos += 1
+    if buf:
+        tokens.append(("".join(buf), in_space))
+
+    def _update_sgr(active: list[str], chunk: str) -> list[str]:
+        out = list(active)
+        for m in ANSI_RE.finditer(chunk):
+            seq = m.group(0)
+            if seq in ("\x1b[0m", "\x1b[m"):
+                out.clear()
+            else:
+                out.append(seq)
+        return out
+
     lines: list[str] = []
-    cur = s
-    while visible_len(cur) > max_width:
-        chunk = clip_ansi(cur, max_width)
-        lines.append(chunk)
-        # Advance past consumed visible chars
-        need = visible_len(chunk)
-        pos = 0
-        seen = 0
-        while pos < len(cur) and seen < need:
-            m = ANSI_RE.match(cur, pos)
-            if m:
-                pos = m.end()
-                continue
-            pos += 1
-            seen += 1
-        cur = cur[pos:].lstrip()
-        if not cur:
-            break
+    active_sgr: list[str] = []
+    cur: list[str] = []
+    cur_w = 0
+    pending_space = ""
+    first_line = True
+
+    def _flush() -> None:
+        nonlocal cur, cur_w, pending_space, first_line
+        if cur:
+            text = "".join(cur)
+            if active_sgr:
+                text += PALETTE["reset"]
+            lines.append(text)
+        cur = []
+        cur_w = 0
+        pending_space = ""
+        first_line = False
+
+    def _start_cont() -> None:
+        nonlocal cur, cur_w
+        prefix = sub_indent if not first_line else ""
+        if prefix:
+            cur.append(prefix)
+            cur_w = len(prefix)
+        if active_sgr:
+            cur.append("".join(active_sgr))
+
+    for tok, is_sp in tokens:
+        tok_vis = visible_len(tok)
+        if is_sp:
+            if not cur and first_line:
+                # Preserve leading indent on the first line.
+                cur.append(tok)
+                cur_w += tok_vis
+            else:
+                pending_space += tok
+            active_sgr = _update_sgr(active_sgr, tok)
+            continue
+
+        sp_vis = visible_len(pending_space)
+        if cur and cur_w + sp_vis + tok_vis <= max_width:
+            if pending_space:
+                cur.append(pending_space)
+                cur_w += sp_vis
+            cur.append(tok)
+            cur_w += tok_vis
+            pending_space = ""
+            active_sgr = _update_sgr(active_sgr, tok)
+            continue
+
+        if cur and visible_len("".join(cur).strip()) > 0:
+            _flush()
+            _start_cont()
+        elif not cur and not first_line:
+            _start_cont()
+        pending_space = ""
+
+        avail = max(4, max_width - cur_w)
+        if tok_vis <= avail:
+            cur.append(tok)
+            cur_w += tok_vis
+            active_sgr = _update_sgr(active_sgr, tok)
+        else:
+            # Hard-break an oversized single token while preserving active SGR codes.
+            rest = tok
+            while visible_len(rest) > avail:
+                piece = clip_ansi(rest, avail)
+                cur.append(piece)
+                # Advance past consumed visible chars in rest.
+                need = visible_len(piece)
+                rp = 0
+                seen = 0
+                while rp < len(rest) and seen < need:
+                    mm = ANSI_RE.match(rest, rp)
+                    if mm:
+                        active_sgr = _update_sgr(active_sgr, mm.group(0))
+                        rp = mm.end()
+                        continue
+                    rp += 1
+                    seen += 1
+                _flush()
+                _start_cont()
+                rest = rest[rp:]
+                avail = max(4, max_width - cur_w)
+            if rest:
+                cur.append(rest)
+                cur_w += visible_len(rest)
+                active_sgr = _update_sgr(active_sgr, rest)
+
     if cur:
-        lines.append(cur)
+        _flush()
     return lines or [s]
 
 
@@ -200,7 +309,7 @@ class UI:
         if self._explicit_width is not None:
             return max(60, self._explicit_width)
         cols = shutil.get_terminal_size((110, 30)).columns
-        return max(84, min(126, cols - 2))
+        return max(64, min(126, cols - 2))
 
     def c(self, tone: str, text: str) -> str:
         if not self.color or tone not in PALETTE:
@@ -231,6 +340,8 @@ class UI:
             return self.pill(f"{g.refresh} REBOOT", "amber")
         if category == "MANUAL_BIOS_OR_VBIOS":
             return self.pill("MANUAL", "muted")
+        if category == "OPTIONAL_ENGINE":
+            return self.pill(f"{g.dot} OPTIONAL", "cyan")
         if category == "PASS":
             return self.pill(f"{g.check} PASS", "green")
         if category == "UNLOCKED":
@@ -271,15 +382,29 @@ class UI:
         bcol = accent if accent in PALETTE else "border"
         title_col = "banner_title" if accent == "green" else ("cyan" if accent == "cyan" else ("red" if accent == "red" else "text"))
 
-        head = f" {title} "
-        if subtitle:
-            head += f"{g.dot} {subtitle} "
+        max_head = max(10, w - 5)
+        disp_title = title
+        disp_sub = subtitle
+        if disp_sub:
+            full_len = visible_len(f" {disp_title} {g.dot} {disp_sub} ")
+            if full_len > max_head:
+                rem = max_head - visible_len(f" {disp_title} {g.dot}  ")
+                if rem >= 6:
+                    disp_sub = disp_sub[: rem - 3].rstrip() + "..."
+                else:
+                    disp_sub = ""
+        if visible_len(f" {disp_title} ") > max_head:
+            keep = max(4, max_head - 5)
+            disp_title = disp_title[:keep].rstrip() + "..."
+        head = f" {disp_title} "
+        if disp_sub:
+            head += f"{g.dot} {disp_sub} "
         head_vis = visible_len(head)
         top_fill = max(1, w - 3 - head_vis)
         top = (
             self.c(bcol, g.tl + g.h)
-            + self.c(title_col, f" {title} ")
-            + (self.c("muted", f"{g.dot} {subtitle} ") if subtitle else "")
+            + self.c(title_col, f" {disp_title} ")
+            + (self.c("muted", f"{g.dot} {disp_sub} ") if disp_sub else "")
             + self.c(bcol, g.h * top_fill + g.tr)
         )
         bot = self.c(bcol, g.bl + g.h * (w - 2) + g.br)

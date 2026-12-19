@@ -22,13 +22,15 @@ from frieza.profiles import (
     detect_p0_active,
     generate_systemd_unit,
     has_valid_soak_receipt,
+    install_systemd_unit,
     parse_gpu_list,
+    remove_systemd_unit,
     resolve_specs,
     validate_spec,
+    validate_systemd_binary,
 )
 from frieza.share import (
     REPO_URL,
-    SNAPSHOT_DIR,
     capture_snapshot,
     compute_diff,
     export_png,
@@ -39,7 +41,7 @@ from frieza.share import (
     stock_reference_baseline,
 )
 from frieza.soak import parse_endpoint, run_soak
-from frieza.stress import run_bench, run_stress, run_tune
+from frieza.stress import run_bench, run_tune
 from frieza.ui import UI, visible_len as visible_len_safe
 from frieza.unlocks import (
     apply_cpu_governor,
@@ -69,7 +71,9 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
     topo = data["topology"]
     g3090 = [g for g in data["gpus"] if g.get("is_3090")]
     opts = data["optimizations"]
-    done = sum(1 for o in opts if o["status"] == "ALREADY_ACTIVE")
+    scored_opts = [o for o in opts if o["status"] != "OPTIONAL_ENGINE"]
+    done = sum(1 for o in scored_opts if o["status"] == "ALREADY_ACTIVE")
+    total_scored = max(1, len(scored_opts))
 
     omarchy_tag = " (Omarchy)" if distro["is_omarchy"] else ""
     meta = f"v{__version__} {ui.g.dot} Driver {drv['version'] or 'n/a'} {ui.g.dot} {'root' if data['is_root'] else 'user'}"
@@ -104,7 +108,7 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
         board_s += f" (BIOS {cpu['bios_version']})"
 
     overview = [
-        f"{ui.c('muted', 'Score')}       {ui.progress_bar(done, len(opts), bar_width=28)}   {xid_pill}",
+        f"{ui.c('muted', 'Score')}       {ui.progress_bar(done, total_scored, bar_width=28)}   {xid_pill}",
         "",
         f"{ui.c('muted', 'Platform')}    {board_s or 'unknown'}",
         f"{ui.c('muted', 'RAM / CPU')}   {ram_s}  {ui.g.dot}  gov: {cpu['governor']}  {ui.g.dot}  EPP: {cpu['epp']}",
@@ -113,7 +117,7 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
     ]
     if boot.get("has_btrfs_snapshots"):
         overview.append(f"{ui.c('muted', 'Snapshots')}   Snapper/Btrfs detected")
-    out.append(ui.card("SYSTEM OVERVIEW", overview, accent="green" if done == len(opts) else "border"))
+    out.append(ui.card("SYSTEM OVERVIEW", overview, accent="green" if done == total_scored else "border"))
     out.append("")
 
     # GPU table card
@@ -165,9 +169,9 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
     out.append(ui.card("OPTIMIZATION MATRIX", opt_lines, accent="cyan"))
     out.append("")
     out.append(
-        ui.c("muted", f"  Next: {ui.c('text', 'frieza plan')} to inspect actions  {ui.g.dot}  "
-                      f"{ui.c('text', 'frieza share')} to export a before/after card  {ui.g.dot}  "
-                      f"Monitor live with RigTop: https://github.com/TheInfamousJrod/rigtop")
+        f"  {ui.c('muted', 'Next:')} {ui.c('text', 'frieza plan')} {ui.c('muted', 'to inspect actions')}  {ui.c('muted', ui.g.dot)}  "
+        f"{ui.c('text', 'frieza share')} {ui.c('muted', 'to export a before/after card')}  {ui.c('muted', ui.g.dot)}  "
+        f"{ui.c('muted', 'Monitor live with RigTop: https://github.com/TheInfamousJrod/rigtop')}"
     )
     return "\n".join(out)
 
@@ -175,6 +179,7 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
 def _render_plan(ui: UI, data: dict[str, Any]) -> str:
     groups = [
         ("ELIGIBLE_NO_SUDO", "STEP 1: NO SUDO REQUIRED", "cyan"),
+        ("OPTIONAL_ENGINE", "OPTIONAL: ENGINE COMMUNICATORS", "cyan"),
         ("ELIGIBLE_RUNTIME_SUDO", "STEP 2: RUNTIME SUDO (NO REBOOT)", "border"),
         ("ELIGIBLE_REBOOT_REQUIRED", "STEP 3: REBOOT REQUIRED", "border"),
         ("MANUAL_BIOS_OR_VBIOS", "STEP 4: MANUAL BIOS / VBIOS", "border"),
@@ -272,7 +277,10 @@ def _interactive_menu(ui: UI) -> int:
             print(_render_plan(ui, run_probe()))
         elif choice == "3":
             mg = auto_detect_3090_indices()
-            print(_render_profile_status(ui, collect_profile_status(mg, ())))
+            if not mg:
+                print(ui.card("GPU PROFILE STATUS", ["No RTX 3090 GPUs detected on this host."], accent="amber"))
+            else:
+                print(_render_profile_status(ui, collect_profile_status(mg, ())))
         elif choice == "4":
             print(_render_sudo_policy(ui))
         elif choice == "5":
@@ -333,6 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--ascii", action="store_true", default=argparse.SUPPRESS, help="Use ASCII-only box drawing and icons.")
     common.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview changes without modifying the system.")
     common.add_argument("--sudo-mode", choices=["none", "prompt", "scoped"], default=argparse.SUPPRESS)
+    common.add_argument("--gddr6x-bin", default=argparse.SUPPRESS, help="Optional root-only GA102 BAR0 helper path.")
 
     ap = argparse.ArgumentParser(prog="frieza", description="Frieza: Linux RTX 3090 LLM Optimization Suite")
     ap.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -340,12 +349,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ascii", action="store_true", help="Use ASCII-only box drawing and icons.")
     ap.add_argument("--dry-run", action="store_true", help="Preview changes without modifying the system.")
     ap.add_argument("--sudo-mode", choices=["none", "prompt", "scoped"], default="prompt")
+    ap.add_argument("--gddr6x-bin", default="", help="Optional root-only GA102 BAR0 helper path.")
 
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("doctor", parents=[common], help="Read-only system, GPU, topology, and eligibility scan.")
     sub.add_parser("plan", parents=[common], help="Show prioritized optimization plan by privilege tier.")
-    sub.add_parser("sudo-policy", parents=[common], help="Explain none / prompt / scoped sudo modes.")
+    p_sudo = sub.add_parser("sudo-policy", parents=[common], help="Explain none / prompt / scoped sudo modes.")
+    p_sudo.add_argument("--print-scoped", action="store_true", help="Print a sample time-limited sudoers snippet.")
     sub.add_parser("vbios-guide", parents=[common], help="Read-only Subsystem ID, VBIOS, and BAR1 checklist.")
 
     p_apply = sub.add_parser("apply", parents=[common], help="Apply or preview an optimization (defaults to dry-run preview unless --yes).")
@@ -367,10 +378,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--mem", type=int, default=None)
     p_prof.add_argument("--main-mem", type=int, default=None)
     p_prof.add_argument("--worker-mem", type=int, default=None)
+    p_prof.add_argument("--cap", "--main-cap", dest="main_cap", type=int, default=None, help="Override Main GPU clock cap (MHz).")
     p_prof.add_argument("--worker-cap", type=int, default=None)
     p_prof.add_argument("--allow-low-power", action="store_true")
+    p_prof.add_argument("--allow-non-3090", action="store_true")
     p_prof.add_argument("--force-mem", action="store_true")
+    p_prof.add_argument("--force-unlocked-vf", action="store_true")
     p_prof.add_argument("--install-systemd", action="store_true")
+    p_prof.add_argument("--remove-systemd", action="store_true")
     p_prof.add_argument("--force-without-soak", action="store_true")
 
     p_bench = sub.add_parser("bench", parents=[common], help="Measure BF16/FP16 TFLOPS, GDDR6X bandwidth, and P2P access (requires PyTorch).")
@@ -379,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune = sub.add_parser("tune", parents=[common], help="Per-GPU V/F and GDDR6X binning sweep (requires root + PyTorch).")
     p_tune.add_argument("--gpus", default="")
     p_tune.add_argument("--duration-per-step", type=float, default=8.0)
+    p_tune.add_argument("--allow-non-3090", action="store_true")
 
     p_soak = sub.add_parser("soak", parents=[common], help="Thermal equilibrium soak certifier (endpoints or --standalone).")
     p_soak.add_argument("--endpoint", action="append", default=[])
@@ -412,57 +428,111 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _scoped_sudo_snippet() -> str:
+    return (
+        "# Example time-limited scoped sudoers snippet (auto-removes after 12h):\n"
+        "sudo tee /etc/sudoers.d/99-frieza-scoped > /dev/null <<'EOF'\n"
+        "$(whoami) ALL=(root) NOPASSWD: /usr/sbin/dmidecode, /usr/local/bin/frieza\n"
+        "EOF\n"
+        "sudo chmod 0440 /etc/sudoers.d/99-frieza-scoped && sudo visudo -cf /etc/sudoers.d/99-frieza-scoped\n"
+        "sudo systemd-run --unit=frieza-sudo-cleanup --on-active=12h /bin/rm -f /etc/sudoers.d/99-frieza-scoped\n"
+    )
+
+
+def _emit_error(ui: UI, msg: str, as_json: bool, code: int = 2) -> int:
+    if as_json:
+        print(json.dumps({"error": msg}, indent=2))
+    else:
+        print(ui.card("ERROR", [ui.c("red", msg)], accent="red"), file=sys.stderr)
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
     ui = UI(color=False if (args.no_color or args.json) else None, ascii_only=args.ascii)
+    try:
+        return _dispatch(args, ap, ui)
+    except (ValueError, PermissionError) as ex:
+        return _emit_error(ui, str(ex), args.json, code=2)
+    except (RuntimeError, FileNotFoundError) as ex:
+        return _emit_error(ui, str(ex), args.json, code=1)
+
+
+def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> int:
+    gddr6x_bin = getattr(args, "gddr6x_bin", "")
 
     if args.cmd is None:
         if sys.stdin.isatty() and not args.json:
             return _interactive_menu(ui)
-        data = run_probe()
+        data = run_probe(gddr6x_bin=gddr6x_bin)
         print(json.dumps(data, indent=2) if args.json else _render_doctor(ui, data))
         return 0
 
     if args.cmd == "doctor":
-        data = run_probe()
+        data = run_probe(gddr6x_bin=gddr6x_bin)
         print(json.dumps(data, indent=2) if args.json else _render_doctor(ui, data))
         return 0
 
     if args.cmd == "plan":
-        data = run_probe()
+        data = run_probe(gddr6x_bin=gddr6x_bin)
         print(json.dumps(data["optimizations"], indent=2) if args.json else _render_plan(ui, data))
         return 0
 
     if args.cmd == "sudo-policy":
-        print(json.dumps({"modes": ["none", "prompt", "scoped"]}) if args.json else _render_sudo_policy(ui))
+        if args.print_scoped:
+            snip = _scoped_sudo_snippet()
+            print(json.dumps({"snippet": snip}) if args.json else snip.rstrip())
+        else:
+            print(json.dumps({"modes": ["none", "prompt", "scoped"]}) if args.json else _render_sudo_policy(ui))
         return 0
 
     if args.cmd == "vbios-guide":
-        info = build_vbios_guide()
+        info = build_vbios_guide(run_probe(gddr6x_bin=gddr6x_bin))
         print(json.dumps(info, indent=2) if args.json else _render_vbios(ui, info))
         return 0
 
     if args.cmd == "apply":
         dry = args.dry_run or (not args.yes)
         if args.target in ("tensor-unlock", "p2p-driver"):
-            res = plan_tensor_unlock() if args.target == "tensor-unlock" else plan_p2p_driver()
+            if args.revert:
+                return _emit_error(
+                    ui,
+                    f"`--revert` is not automated for {args.target}; remove the upstream DKMS/module override manually.",
+                    args.json,
+                    code=2,
+                )
+            res = plan_tensor_unlock(run_probe(gddr6x_bin=gddr6x_bin)) if args.target == "tensor-unlock" else plan_p2p_driver(run_probe(gddr6x_bin=gddr6x_bin))
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
                 lines = [f"{ui.c('cyan', ui.g.arrow)} {cmd}" for cmd in res["commands"]]
+                if res.get("initramfs_content"):
+                    lines.extend(["", ui.c("muted", f"Generated {res.get('initramfs_config', '')}:"), *str(res["initramfs_content"]).splitlines()])
                 lines.append("")
                 lines.extend(ui.c("muted", n) for n in res["notes"])
                 print(ui.card(f"UPSTREAM GUIDE: {args.target.upper()}", lines, accent="cyan"))
             return 0
+        needs_root = args.target in ("rebar-modprobe", "cpu-governor", "kernel-flags") or (args.target == "p0-unlock" and args.system)
+        if needs_root and not dry and args.sudo_mode == "none":
+            return _emit_error(
+                ui,
+                f"Refused under --sudo-mode none: `apply {args.target}` requires root privileges (use --dry-run to preview).",
+                args.json,
+                code=2,
+            )
         if args.target == "p0-unlock":
             res = apply_p0_unlock(system=args.system, dry_run=dry, revert=args.revert)
         elif args.target == "rebar-modprobe":
             res = apply_rebar_modprobe(dry_run=dry, revert=args.revert)
         elif args.target == "cpu-governor":
-            res = apply_cpu_governor(dry_run=dry, persist=args.persist)
+            res = apply_cpu_governor(dry_run=dry, persist=args.persist, revert=args.revert)
         else:
-            res = plan_or_apply_kernel_flags(dry_run=dry, include_pci_realloc=True if args.pci_realloc else None)
+            res = plan_or_apply_kernel_flags(
+                dry_run=dry,
+                include_pci_realloc=True if args.pci_realloc else None,
+                revert=args.revert,
+            )
         if args.json:
             print(json.dumps(res, indent=2))
         elif res.get("status") == "unlocked":
@@ -485,64 +555,116 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps({k: v.description for k, v in profs.items()}, indent=2))
             else:
-                lines = [f"{ui.bold(k):10s}  {v.description}" for k, v in profs.items()]
+                lines = [f"{ui.bold(k)}{' ' * max(2, 10 - len(k))}{v.description}" for k, v in profs.items()]
                 print(ui.card("AVAILABLE PROFILES", lines, subtitle="P0 mode" if p0 else "P2 legacy"))
             return 0
 
+        if args.remove_systemd:
+            if not args.dry_run and args.sudo_mode == "none":
+                return _emit_error(ui, "Refused under --sudo-mode none: --remove-systemd requires root.", args.json, code=2)
+            res = remove_systemd_unit(dry_run=args.dry_run)
+            print(json.dumps(res, indent=2) if args.json else ui.card("SYSTEMD UNIT", [f"{res['status']}: {res['target']}"], accent="cyan"))
+            return 0
+
+        worker_gpus = parse_gpu_list(args.worker_gpus)
         if args.main_gpus:
             main_gpus = parse_gpu_list(args.main_gpus)
         elif args.gpus:
             main_gpus = parse_gpu_list(args.gpus)
         else:
-            main_gpus = auto_detect_3090_indices()
-        worker_gpus = parse_gpu_list(args.worker_gpus)
+            auto = auto_detect_3090_indices()
+            main_gpus = tuple(g for g in auto if g not in set(worker_gpus))
         if not main_gpus:
-            print("No RTX 3090 GPUs detected. Pass --main-gpus explicitly.", file=sys.stderr)
-            return 1
+            return _emit_error(ui, "No RTX 3090 GPUs detected for main group. Pass --main-gpus explicitly.", args.json, code=1)
+        overlap = sorted(set(main_gpus) & set(worker_gpus))
+        if overlap:
+            return _emit_error(ui, f"--main-gpus and --worker-gpus must be disjoint; overlap on GPU(s) {overlap}.", args.json, code=2)
 
-        st = collect_profile_status(main_gpus, worker_gpus)
+        st = collect_profile_status(main_gpus, worker_gpus, gddr6x_bin=gddr6x_bin)
         if args.action == "status":
             print(json.dumps(st, indent=2) if args.json else _render_profile_status(ui, st))
             return 0
 
-        prof = profs[args.action]
-        m_spec, w_spec = resolve_specs(prof, args.mem, args.main_mem, args.worker_mem, args.worker_cap)
-        warns = validate_spec("main", m_spec, prof.name == "sprint", p0, args.allow_low_power, args.force_mem)
-        if w_spec and worker_gpus:
-            warns += validate_spec("worker", w_spec, False, p0, args.allow_low_power, args.force_mem)
-        ok, msg = check_preapply_safety(st["gpus"], main_gpus, worker_gpus, prof)
-        if not ok:
-            print(ui.card("SAFETY REFUSAL", [ui.c("red", msg)], accent="red"), file=sys.stderr)
-            return 2
+        if not args.dry_run and args.sudo_mode == "none":
+            return _emit_error(
+                ui,
+                f"Refused under --sudo-mode none: `profile {args.action}` modifies GPU clocks/power (use --dry-run to preview).",
+                args.json,
+                code=2,
+            )
 
-        if args.install_systemd:
-            s_ok, s_msg = has_valid_soak_receipt()
-            if not s_ok and not args.force_without_soak:
-                print(ui.card("SOAK GATE", [ui.c("amber", s_msg)], accent="red"), file=sys.stderr)
-                return 2
-            unit = generate_systemd_unit(str(Path(sys.argv[0]).resolve()), prof.name, main_gpus, worker_gpus, args.mem, args.worker_cap)
-            if args.dry_run:
-                print(ui.card("SYSTEMD UNIT PREVIEW", unit.splitlines(), accent="cyan"))
-                return 0
-            SYSTEMD_SERVICE_PATH.write_text(unit, encoding="utf-8")
+        prof = profs[args.action]
+        m_spec, w_spec = resolve_specs(
+            prof,
+            mem=args.mem,
+            main_mem=args.main_mem,
+            worker_mem=args.worker_mem,
+            main_cap=args.main_cap,
+            worker_cap=args.worker_cap,
+        )
+        warns = validate_spec(
+            "main", m_spec, prof.name == "sprint", p0,
+            args.allow_low_power, args.force_mem, args.force_unlocked_vf,
+        )
+        if w_spec and worker_gpus:
+            warns += validate_spec(
+                "worker", w_spec, False, p0,
+                args.allow_low_power, args.force_mem, args.force_unlocked_vf,
+            )
+        ok, msg = check_preapply_safety(st["gpus"], main_gpus, worker_gpus, prof, allow_non_3090=args.allow_non_3090)
+        if not ok:
+            return _emit_error(ui, msg, args.json, code=2)
 
         all_g = tuple(sorted(set(main_gpus + worker_gpus)))
+        if args.install_systemd:
+            s_ok, s_msg = has_valid_soak_receipt(target_gpus=all_g, p0_active=p0)
+            if not s_ok and not args.force_without_soak:
+                return _emit_error(ui, s_msg, args.json, code=2)
+            bin_path = str(validate_systemd_binary(sys.argv[0]))
+            unit = generate_systemd_unit(
+                bin_path,
+                prof.name,
+                main_gpus,
+                worker_gpus,
+                main_mem=m_spec.mem_mhz if prof.is_oc else None,
+                worker_mem=w_spec.mem_mhz if (prof.is_oc and w_spec and worker_gpus) else None,
+                main_cap=m_spec.cap_mhz if prof.is_oc else None,
+                worker_cap=w_spec.cap_mhz if (prof.is_oc and w_spec and worker_gpus) else None,
+                force_mem=args.force_mem,
+                allow_low_power=args.allow_low_power,
+                force_unlocked_vf=args.force_unlocked_vf,
+                allow_non_3090=args.allow_non_3090,
+            )
+            res = install_systemd_unit(unit, dry_run=args.dry_run)
+            if args.dry_run:
+                print(json.dumps(res, indent=2) if args.json else ui.card("SYSTEMD UNIT PREVIEW", unit.splitlines(), accent="cyan"))
+                return 0
+
         if args.dry_run:
             notes = apply_group(None, main_gpus, m_spec, dry_run=True)  # type: ignore[arg-type]
             if w_spec and worker_gpus:
                 notes += apply_group(None, worker_gpus, w_spec, dry_run=True)  # type: ignore[arg-type]
-            print(ui.card(f"PROFILE DRY-RUN: {prof.name.upper()}", notes + warns, accent="cyan"))
+            print(
+                json.dumps({"dry_run": True, "profile": prof.name, "notes": notes, "warnings": warns}, indent=2)
+                if args.json
+                else ui.card(f"PROFILE DRY-RUN: {prof.name.upper()}", notes + warns, accent="cyan")
+            )
             return 0
         with NVMLClient(all_g) as nvml:
-            notes = apply_group(nvml, main_gpus, m_spec, dry_run=False)
+            notes = apply_group(nvml, main_gpus, m_spec, dry_run=False, also_pstate2=not prof.is_oc)
             if w_spec and worker_gpus:
-                notes += apply_group(nvml, worker_gpus, w_spec, dry_run=False)
-        print(ui.banner_unlocked(f"Profile '{prof.name}' Applied", notes + warns, badge="APPLIED"))
+                notes += apply_group(nvml, worker_gpus, w_spec, dry_run=False, also_pstate2=not prof.is_oc)
+        print(
+            json.dumps({"profile": prof.name, "notes": notes, "warnings": warns}, indent=2)
+            if args.json
+            else ui.banner_unlocked(f"Profile '{prof.name}' Applied", notes + warns, badge="APPLIED")
+        )
         return 0
 
     if args.cmd == "bench":
         gpus = parse_gpu_list(args.gpus)
         res = run_bench(gpus)
+        xids_ok = res.get("new_xids") == 0
         if args.json:
             print(json.dumps(res, indent=2))
         else:
@@ -560,21 +682,41 @@ def main(argv: list[str] | None = None) -> int:
                 )
             lines = ui.table(["GPU", "BF16 TF", "FP16 TF", "D2D BW", "MID-LOAD MEM", "VRAM"], rows)
             dma = res.get("pcie_dma", {})
+            xid_s = "n/a" if res.get("new_xids") is None else str(res["new_xids"])
             if dma:
                 lines.append("")
-                lines.append(f"PCIe DMA: H2D {dma.get('h2d_gb_s', 0):.1f} GB/s  {ui.g.dot}  D2H {dma.get('d2h_gb_s', 0):.1f} GB/s  {ui.g.dot}  New Xids: {res['new_xids']}")
-            print(ui.banner_unlocked("Hardware Benchmark Complete", lines, badge="BENCH") if res["new_xids"] == 0 else ui.card("BENCH WARNING", lines, accent="red"))
-        return 0 if res["new_xids"] == 0 else 1
+                lines.append(f"PCIe DMA: H2D {dma.get('h2d_gb_s', 0):.1f} GB/s  {ui.g.dot}  D2H {dma.get('d2h_gb_s', 0):.1f} GB/s  {ui.g.dot}  New Xids: {xid_s}")
+            print(ui.banner_unlocked("Hardware Benchmark Complete", lines, badge="BENCH") if xids_ok else ui.card("BENCH WARNING", lines, accent="red"))
+        return 0 if xids_ok else 1
 
     if args.cmd == "tune":
         gpus = parse_gpu_list(args.gpus) or auto_detect_3090_indices()
-        res = run_tune(gpus, detect_p0_active(), duration_per_step=args.duration_per_step)
+        if not args.dry_run and args.sudo_mode == "none":
+            return _emit_error(ui, "Refused under --sudo-mode none: `frieza tune` requires root (use --dry-run to preview).", args.json, code=2)
+        res = run_tune(
+            gpus,
+            detect_p0_active(),
+            duration_per_step=args.duration_per_step,
+            dry_run=args.dry_run,
+            allow_non_3090=args.allow_non_3090,
+        )
         print(json.dumps(res, indent=2))
         return 0
 
     if args.cmd == "soak":
         eps = [parse_endpoint(s) for s in args.endpoint]
         gpus = parse_gpu_list(args.gpus) or auto_detect_3090_indices()
+        if args.dry_run:
+            preview = {
+                "status": "dry-run",
+                "gpus": list(gpus),
+                "duration_s": args.duration,
+                "standalone": args.standalone,
+                "endpoints": [e["name"] for e in eps],
+                "out_dir": args.out_dir,
+            }
+            print(json.dumps(preview, indent=2) if args.json else ui.card("SOAK DRY-RUN", [json.dumps(preview, indent=2)], accent="cyan"))
+            return 0
         res = run_soak(
             gpu_ids=gpus,
             duration_s=args.duration,
@@ -582,16 +724,20 @@ def main(argv: list[str] | None = None) -> int:
             standalone=args.standalone,
             abort_core_c=args.abort_core_c,
             abort_junc_c=args.abort_junc_c,
+            gddr6x_bin=gddr6x_bin,
             api_key_env=args.api_key_env,
             out_dir=args.out_dir,
         )
         if args.json:
             print(json.dumps(res, indent=2))
         else:
-            lines = [f"Duration: {res['duration_s']}s  {ui.g.dot}  Avg/Peak: {res['combined_power_w']['avg']:.0f}/{res['combined_power_w']['peak']:.0f}W  {ui.g.dot}  New Xids: {res['new_xids']}"]
+            xid_s = "n/a" if res.get("new_xids") is None else str(res["new_xids"])
+            lines = [f"Duration: {res['duration_s']}s  {ui.g.dot}  Avg/Peak: {res['combined_power_w']['avg']:.0f}/{res['combined_power_w']['peak']:.0f}W  {ui.g.dot}  New Xids: {xid_s}"]
             for idx, gs in res["gpus"].items():
                 j_s = f"VRAM {gs['last_5m_junc_c']:.0f}/{gs['peak_junc_c']:.0f}C" if gs["peak_junc_c"] is not None else "VRAM n/a"
                 lines.append(f"GPU {idx}: Core pk {gs['peak_core_c']}C (drift {gs['drift_last_10m_c']:+.2f}C)  {ui.g.dot}  {j_s}  {ui.g.dot}  {gs['busy_sm_mhz']:.0f} MHz")
+            for reason in res.get("fail_reasons", []):
+                lines.append(ui.c("red", f"Reason: {reason}"))
             print(ui.banner_unlocked("Thermal Soak Passed", lines, badge="PASS") if res["passed"] else ui.card("THERMAL SOAK FAILED", lines, accent="red"))
         return 0 if res["passed"] else 1
 
@@ -600,23 +746,27 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"engines": ["vllm", "sglang"], "modes": ["tp2_nvlink", "tp4_hierar", "pcie_ce"]}) if args.json else _render_comm_info(ui))
             return 0
         if not args.target_dir:
-            print("--target-dir is required for install/revert.", file=sys.stderr)
-            return 1
+            return _emit_error(ui, "--target-dir is required for install/revert.", args.json, code=1)
         fn = patch_vllm if args.engine == "vllm" else patch_sglang
-        res = fn(Path(args.target_dir), revert=(args.action == "revert"))
+        res = fn(Path(args.target_dir), revert=(args.action == "revert"), dry_run=args.dry_run)
         if args.json:
             print(json.dumps(res, indent=2))
         elif res["status"] == "patched":
             print(ui.banner_unlocked(f"{args.engine.upper()} Communicator Installed", [f"Target: {res['target']}", f"Backup: {res['backup']}", "Largest gains on NVLink4 pairs; bridgeless PCIe mode also included."]))
+        elif res["status"].startswith("would_"):
+            print(ui.card(f"COMMUNICATOR DRY-RUN ({res['status']})", [f"Target: {res['target']}", f"Backup: {res['backup']}"], accent="cyan"))
         else:
             print(ui.card("COMMUNICATOR REVERTED", [f"Restored {res['target']}"], accent="cyan"))
         return 0
 
     if args.cmd == "snapshot":
-        probe = run_probe()
+        probe = run_probe(gddr6x_bin=gddr6x_bin)
         bench = json.loads(Path(args.bench_json).read_text(encoding="utf-8")) if args.bench_json else None
         soak = json.loads(Path(args.soak_json).read_text(encoding="utf-8")) if args.soak_json else None
         snap = capture_snapshot(probe, bench_data=bench, label=args.label, soak_data=soak, tok_s=args.tok_s, tok_s_label=args.tok_s_label)
+        if args.dry_run:
+            print(json.dumps({"dry_run": True, "snapshot": snap}, indent=2))
+            return 0
         path = save_snapshot(snap, Path(args.out) if args.out else None)
         if args.json:
             print(json.dumps({"path": str(path), "snapshot": snap}, indent=2))
@@ -628,9 +778,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.after:
             after = load_snapshot(args.after)
         else:
-            after = capture_snapshot(run_probe(), label="after")
+            after = capture_snapshot(run_probe(gddr6x_bin=gddr6x_bin), label="after")
         before = load_snapshot(args.before) if args.before else stock_reference_baseline(after)
         diff = compute_diff(before, after)
+        text_summary = format_share_text(diff)
+        if args.dry_run:
+            print(json.dumps({"dry_run": True, "diff": diff, "summary": text_summary}, indent=2) if args.json else ui.card("SHARE DRY-RUN", text_summary.splitlines(), accent="cyan"))
+            return 0
         out_base = Path(args.out)
         if out_base.suffix.lower() in (".svg", ".png"):
             out_base = out_base.with_suffix("")
@@ -639,7 +793,6 @@ def main(argv: list[str] | None = None) -> int:
         png_path = out_base.with_suffix(".png")
         svg_path.write_text(render_svg_card(diff, title=args.title), encoding="utf-8")
         png_ok, png_msg = export_png(svg_path, png_path)
-        text_summary = format_share_text(diff)
         if args.json:
             print(json.dumps({"svg": str(svg_path), "png": str(png_path) if png_ok else None, "png_note": png_msg, "summary": text_summary}, indent=2))
         else:

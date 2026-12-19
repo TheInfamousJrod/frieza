@@ -10,7 +10,8 @@ import traceback
 from typing import Any
 
 from frieza.nvml import NVMLClient
-from frieza.thermals import query_gpus, read_xid_count
+from frieza.profiles import build_profiles, check_preapply_safety
+from frieza.thermals import is_root, normalize_bdf, query_gpus, read_xid_count, resolve_user_home
 
 BINNING_PATH = Path.home() / ".config/frieza/binning.json"
 
@@ -22,9 +23,49 @@ def _require_torch():
         return torch
     except ImportError as ex:
         raise RuntimeError(
-            "PyTorch with CUDA is required for `frieza stress`, `frieza tune`, `frieza bench`, and `--standalone` soak. "
+            "PyTorch with CUDA is required for `frieza tune`, `frieza bench`, and `--standalone` soak. "
             "Run inside your PyTorch/vLLM/SGLang virtualenv or install torch."
         ) from ex
+
+
+def torch_device_bdf(torch, dev_idx: int) -> str:
+    """Build normalized PCI BDF string from PyTorch integer device properties."""
+    props = torch.cuda.get_device_properties(dev_idx)
+    if all(hasattr(props, attr) for attr in ("pci_domain_id", "pci_bus_id", "pci_device_id")):
+        return normalize_bdf(
+            f"{int(props.pci_domain_id):04x}:{int(props.pci_bus_id):02x}:{int(props.pci_device_id):02x}.0"
+        )
+    return ""
+
+
+def map_nvml_to_torch_devices(torch, gpu_ids: tuple[int, ...]) -> list[tuple[int, int]]:
+    """Map physical NVML GPU indices to visible PyTorch CUDA indices strictly by PCI BDF."""
+    n_vis = torch.cuda.device_count()
+    torch_by_bdf: dict[str, int] = {}
+    for t_idx in range(n_vis):
+        bdf = torch_device_bdf(torch, t_idx)
+        if bdf:
+            torch_by_bdf[bdf] = t_idx
+
+    rows, _ = query_gpus(gpu_filter=set(gpu_ids) if gpu_ids else None)
+    nvml_by_idx = {r["index"]: normalize_bdf(r["pci_bus_id"]) for r in rows if r.get("pci_bus_id") != "n/a"}
+
+    if not gpu_ids:
+        if nvml_by_idx and torch_by_bdf:
+            bdf_to_nvml = {bdf: idx for idx, bdf in nvml_by_idx.items()}
+            return [(bdf_to_nvml.get(torch_device_bdf(torch, t), t), t) for t in range(n_vis)]
+        return [(t, t) for t in range(n_vis)]
+
+    pairs: list[tuple[int, int]] = []
+    for g in gpu_ids:
+        bdf = nvml_by_idx.get(g)
+        if not bdf or bdf not in torch_by_bdf:
+            raise RuntimeError(
+                f"NVML GPU {g} (BDF={bdf or 'unknown'}) is not visible in CUDA_VISIBLE_DEVICES; "
+                "refusing mismatched NVML/CUDA device indexing."
+            )
+        pairs.append((g, torch_by_bdf[bdf]))
+    return pairs
 
 
 def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
@@ -162,48 +203,61 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
 
 
 def run_stress(gpu_ids: tuple[int, ...], mode: str = "combined", duration: float = 15.0) -> dict[str, Any]:
-    """Run isolated per-GPU stress workers using CUDA_VISIBLE_DEVICES mapping."""
+    """Run isolated per-GPU stress workers mapped strictly by PCI BDF."""
     torch = _require_torch()
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available in this Python environment.")
 
+    pairs = map_nvml_to_torch_devices(torch, gpu_ids)
     xids_before = read_xid_count()
     ctx = mp.get_context("spawn")
     q: mp.Queue = ctx.Queue()
-    procs: list[tuple[int, mp.Process]] = []
-    # Map visible indices directly when CUDA_VISIBLE_DEVICES is already restricted by caller.
-    vis_count = torch.cuda.device_count()
-    use_devs = list(range(vis_count)) if not gpu_ids else [d for d in gpu_ids if d < vis_count]
-    if not use_devs:
-        use_devs = list(range(vis_count))
-
-    for d in use_devs:
-        p = ctx.Process(target=_gpu_child, args=(d, mode, duration, q))
-        p.start()
-        procs.append((d, p))
-
+    procs: list[tuple[int, int, mp.Process]] = []
     results: dict[str, Any] = {}
-    deadline = time.perf_counter() + duration + 60.0
-    for d, p in procs:
-        rem = max(0.5, deadline - time.perf_counter())
-        p.join(timeout=rem)
-        if p.is_alive():
-            p.terminate()
-            p.join(timeout=5)
-            results[str(d)] = {"dev": d, "ok": False, "fail_reason": "Worker timeout"}
+    torch_to_nvml = {t: n for n, t in pairs}
+
+    try:
+        for nvml_idx, torch_idx in pairs:
+            p = ctx.Process(target=_gpu_child, args=(torch_idx, mode, duration, q))
+            p.start()
+            procs.append((nvml_idx, torch_idx, p))
+
+        deadline = time.perf_counter() + duration + 60.0
+        for nvml_idx, _torch_idx, p in procs:
+            rem = max(0.5, deadline - time.perf_counter())
+            p.join(timeout=rem)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+                results[str(nvml_idx)] = {"dev": nvml_idx, "ok": False, "fail_reason": "Worker timeout"}
+    finally:
+        for _nvml_idx, _torch_idx, p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
 
     while not q.empty():
         r = q.get_nowait()
-        results[str(r["dev"])] = r
+        nvml_idx = torch_to_nvml.get(r["dev"], r["dev"])
+        r["dev"] = nvml_idx
+        results[str(nvml_idx)] = r
 
-    for d, p in procs:
-        if str(d) not in results:
-            results[str(d)] = {"dev": d, "ok": False, "fail_reason": f"Worker exited ({p.exitcode})"}
+    for nvml_idx, _torch_idx, p in procs:
+        if str(nvml_idx) not in results:
+            results[str(nvml_idx)] = {"dev": nvml_idx, "ok": False, "fail_reason": f"Worker exited ({p.exitcode})"}
 
     xids_after = read_xid_count()
-    new_xids = (xids_after - xids_before) if (xids_before is not None and xids_after is not None) else 0
-    all_ok = all(r.get("ok") for r in results.values()) and new_xids == 0
-    return {"mode": mode, "duration_s": duration, "new_xids": new_xids, "ok": all_ok, "gpus": results}
+    xid_verified = xids_before is not None and xids_after is not None
+    new_xids: int | None = (xids_after - xids_before) if xid_verified else None
+    all_ok = all(r.get("ok") for r in results.values()) and xid_verified and new_xids == 0
+    return {
+        "mode": mode,
+        "duration_s": duration,
+        "xid_verified": xid_verified,
+        "new_xids": new_xids,
+        "ok": all_ok,
+        "gpus": results,
+    }
 
 
 def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
@@ -212,15 +266,11 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available in this Python environment.")
 
-    n = torch.cuda.device_count()
-    devs = [d for d in gpu_ids if d < n] if gpu_ids else list(range(n))
-    if not devs:
-        devs = list(range(n))
-
+    pairs = map_nvml_to_torch_devices(torch, gpu_ids)
     xids_before = read_xid_count()
     out: dict[str, Any] = {"gpus": {}, "pcie_dma": {}, "p2p_pairs": []}
 
-    for d in devs:
+    for nvml_idx, d in pairs:
         torch.cuda.set_device(d)
         dev = torch.device(f"cuda:{d}")
         name = torch.cuda.get_device_name(d)
@@ -254,7 +304,7 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
         fp16_tflops = (2.0 * 8192**3) / (fp16_ms * 1e9)
         del a, b, ah, bh
 
-        # 1 GiB D2D bandwidth + mid-kernel clock sampling
+        # 1 GiB D2D bandwidth + true mid-kernel clock sampling (before synchronize!)
         numel = 256 * 1024 * 1024
         x = torch.empty(numel, device=dev, dtype=torch.float32)
         y = torch.empty_like(x)
@@ -265,29 +315,21 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
         for _ in range(15):
             y.copy_(x)
         e.record()
+        # Sample nvidia-smi while the queued D2D copies are actively executing.
+        target_bdf = torch_device_bdf(torch, d)
+        all_rows, _ = query_gpus(gpu_filter={nvml_idx})
+        mid_row: dict[str, Any] = {}
+        for rr in all_rows:
+            if rr.get("index") == nvml_idx or (target_bdf and rr.get("pci_bus_id", "").lower() == target_bdf):
+                mid_row = rr
+                break
         torch.cuda.synchronize(dev)
         d2d_ms = s.elapsed_time(e) / 15.0
         d2d_gbs = (2.0 * numel * 4.0) / (d2d_ms * 1e6)
-
-        # Sample clock during sustained copy matching by PCI bus ID so
-        # CUDA_VISIBLE_DEVICES renumbering never queries the wrong physical GPU.
-        dev_props = torch.cuda.get_device_properties(d)
-        target_bdf = ""
-        if hasattr(dev_props, "pci_bus_id"):
-            target_bdf = str(dev_props.pci_bus_id).lower()
-        all_rows, _ = query_gpus()
-        mid_row = {}
-        if target_bdf:
-            for rr in all_rows:
-                if rr.get("pci_bus_id", "").lower().endswith(target_bdf[-7:]):
-                    mid_row = rr
-                    break
-        if not mid_row and d < len(all_rows):
-            mid_row = all_rows[d]
         del x, y
 
         # PCIe H2D / D2H on first GPU
-        if d == devs[0]:
+        if d == pairs[0][1]:
             h_buf = torch.empty(64 * 1024 * 1024, dtype=torch.float32, pin_memory=True)
             d_buf = torch.empty(64 * 1024 * 1024, dtype=torch.float32, device=dev)
             d_buf.copy_(h_buf)
@@ -307,8 +349,9 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
             out["pcie_dma"] = {"h2d_gb_s": round(h2d_gbs, 2), "d2h_gb_s": round(d2h_gbs, 2)}
             del h_buf, d_buf
 
-        out["gpus"][str(d)] = {
+        out["gpus"][str(nvml_idx)] = {
             "name": name,
+            "pci_bus_id": target_bdf or mid_row.get("pci_bus_id", "n/a"),
             "bf16_tflops": round(bf16_tflops, 2),
             "fp16_tflops": round(fp16_tflops, 2),
             "d2d_gb_s": round(d2d_gbs, 2),
@@ -321,62 +364,107 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
         }
 
     # Directed P2P peer access check
-    for i in devs:
-        for j in devs:
-            if i == j:
+    for src_nvml, src_t in pairs:
+        for dst_nvml, dst_t in pairs:
+            if src_t == dst_t:
                 continue
-            can = bool(torch.cuda.can_device_access_peer(i, j))
-            out["p2p_pairs"].append({"src": i, "dst": j, "can_access_peer": can})
+            can = bool(torch.cuda.can_device_access_peer(src_t, dst_t))
+            out["p2p_pairs"].append({"src": src_nvml, "dst": dst_nvml, "can_access_peer": can})
 
     xids_after = read_xid_count()
-    out["new_xids"] = (xids_after - xids_before) if (xids_before is not None and xids_after is not None) else 0
+    xid_verified = xids_before is not None and xids_after is not None
+    out["xid_verified"] = xid_verified
+    out["new_xids"] = (xids_after - xids_before) if xid_verified else None
     return out
 
 
-def run_tune(gpu_ids: tuple[int, ...], p0_active: bool, duration_per_step: float = 8.0) -> dict[str, Any]:
-    """Automated per-GPU V/F and memory sweep saving binning.json (requires root)."""
-    import os
+def run_tune(
+    gpu_ids: tuple[int, ...],
+    p0_active: bool,
+    duration_per_step: float = 8.0,
+    dry_run: bool = False,
+    allow_non_3090: bool = False,
+) -> dict[str, Any]:
+    """Automated per-GPU V/F and memory sweep saving binning.json (restores baseline after sweep)."""
     import subprocess
-
-    if os.geteuid() != 0:
-        raise PermissionError("`frieza tune` changes NVML offsets and requires root (sudo).")
-    _require_torch()
 
     mem_steps = [1200, 1500, 1700] if p0_active else [1700, 2000, 2200]
     gpc_steps = [90, 120, 150]
+    if dry_run:
+        return {
+            "status": "dry-run",
+            "p0_active": p0_active,
+            "gpu_ids": list(gpu_ids),
+            "gpc_steps_mhz": gpc_steps,
+            "mem_steps_mhz": mem_steps,
+            "duration_per_step_s": duration_per_step,
+        }
+
+    if not is_root():
+        raise PermissionError("`frieza tune` changes NVML offsets and requires root (sudo).")
+    torch = _require_torch()
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available in this Python environment.")
+
+    # Fail closed before touching any clock or power limit.
+    status_rows, _ = query_gpus(gpu_filter=set(gpu_ids), include_apps=True)
+    ok_safe, reason = check_preapply_safety(
+        status_rows,
+        gpu_ids,
+        (),
+        build_profiles(p0_active)["balanced"],
+        allow_non_3090=allow_non_3090,
+    )
+    if not ok_safe:
+        raise RuntimeError(reason)
+    # Verify NVML indices match visible CUDA devices strictly by PCI BDF before modifying clocks.
+    map_nvml_to_torch_devices(torch, gpu_ids)
+
     nvml = NVMLClient(gpu_ids)
     report: dict[str, Any] = {"p0_active": p0_active, "gpus": {}}
+    orig_offsets: dict[int, tuple[int, int]] = {}
     try:
         for g in gpu_ids:
+            go, mo, _ = nvml.read_offsets(g)
+            orig_offsets[g] = (go or 0, mo or 0)
             best_gpc = 0
             best_mem = 0
             history: list[dict[str, Any]] = []
-            # Lock cap at 1950 before sweeping GPC offsets
-            subprocess.run(["nvidia-smi", "-i", str(g), "-lgc", "210,1950"], check=True, stdout=subprocess.DEVNULL)
-            for goff in gpc_steps:
-                nvml.set_offsets(g, goff, 0)
-                st = run_stress((g,), mode="compute", duration=duration_per_step)
-                ok = st["ok"]
-                history.append({"stage": "gpc", "offset_mhz": goff, "ok": ok, "data": st["gpus"].get(str(g))})
-                if ok:
-                    best_gpc = goff
-                else:
-                    break
-            nvml.set_offsets(g, best_gpc, 0)
-            for moff in mem_steps:
-                nvml.set_offsets(g, best_gpc, moff)
-                st = run_stress((g,), mode="memory", duration=duration_per_step)
-                ok = st["ok"]
-                history.append({"stage": "mem", "offset_mhz": moff, "ok": ok, "data": st["gpus"].get(str(g))})
-                if ok:
-                    best_mem = moff
-                else:
-                    break
-            nvml.set_offsets(g, best_gpc, best_mem)
+            try:
+                # Lock cap at 1950 before sweeping GPC offsets
+                subprocess.run(["nvidia-smi", "-i", str(g), "-lgc", "210,1950"], check=True, stdout=subprocess.DEVNULL)
+                for goff in gpc_steps:
+                    nvml.set_offsets(g, goff, 0)
+                    st = run_stress((g,), mode="compute", duration=duration_per_step)
+                    ok = st["ok"]
+                    history.append({"stage": "gpc", "offset_mhz": goff, "ok": ok, "data": st["gpus"].get(str(g))})
+                    if ok:
+                        best_gpc = goff
+                    else:
+                        break
+                nvml.set_offsets(g, best_gpc, 0)
+                for moff in mem_steps:
+                    nvml.set_offsets(g, best_gpc, moff)
+                    st = run_stress((g,), mode="memory", duration=duration_per_step)
+                    ok = st["ok"]
+                    history.append({"stage": "mem", "offset_mhz": moff, "ok": ok, "data": st["gpus"].get(str(g))})
+                    if ok:
+                        best_mem = moff
+                    else:
+                        break
+            finally:
+                # Always restore original offsets and unlock temporary cap until user commits via soak-gated profile.
+                og, om = orig_offsets[g]
+                try:
+                    nvml.set_offsets(g, og, om)
+                except Exception:
+                    pass
+                subprocess.run(["nvidia-smi", "-i", str(g), "-rgc"], check=False, stdout=subprocess.DEVNULL)
             report["gpus"][str(g)] = {"best_gpc_mhz": best_gpc, "best_mem_mhz": best_mem, "history": history}
     finally:
         nvml.close()
 
-    BINNING_PATH.parent.mkdir(parents=True, exist_ok=True)
-    BINNING_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    binning_path = resolve_user_home() / ".config/frieza/binning.json"
+    binning_path.parent.mkdir(parents=True, exist_ok=True)
+    binning_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report

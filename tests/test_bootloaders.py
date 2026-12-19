@@ -102,5 +102,46 @@ class TestBootloaders(unittest.TestCase):
             self.assertEqual(res["status"], "preview")
 
 
+    def test_grub2_comment_and_multiline_fail_closed(self):
+        with_comment = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash" # preserve me\n'
+        patched = patch_grub_default(with_comment, ("iommu=pt",))
+        self.assertIn('GRUB_CMDLINE_LINUX_DEFAULT="quiet splash iommu=pt" # preserve me', patched)
+        multiline = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet \\\n  splash"\n'
+        with self.assertRaises(ValueError):
+            patch_grub_default(multiline, ("iommu=pt",))
+
+    def test_limine_idempotent_append_and_missing_tool(self):
+        from frieza.bootloaders import patch_limine_default
+
+        existing = 'KERNEL_CMDLINE[default]+=" quiet splash"\n'
+        once = patch_limine_default(existing, ("iommu=pt", "pcie_aspm=off"))
+        twice = patch_limine_default(once, ("iommu=pt", "pcie_aspm=off"))
+        self.assertEqual(once, twice)
+        self.assertEqual(once.count("iommu=pt"), 1)
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "etc/default").mkdir(parents=True)
+            (r / "etc/default/limine").write_text("", encoding="utf-8")
+            bl = detect_bootloader(r, distro_family="arch", distro_id="arch")
+            self.assertEqual(bl.kind, "limine")
+            self.assertEqual(bl.update_command, ())
+
+    def test_systemd_boot_directory_patches_conf_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            entries = r / "boot/loader/entries"
+            entries.mkdir(parents=True)
+            (r / "boot/loader/loader.conf").write_text("default arch.conf\n", encoding="utf-8")
+            bl = detect_bootloader(r, distro_family="arch", distro_id="arch")
+            self.assertEqual(bl.kind, "systemd-boot")
+            self.assertEqual(bl.update_command, ())
+            conf = entries / "arch.conf"
+            conf.write_text("title Arch\noptions root=PARTUUID=1 rw\n", encoding="utf-8")
+            # Validate patch helper directly (non-root dry-run safe on all OSes).
+            plan = plan_kernel_params(bl, "root=PARTUUID=1 rw", ("iommu=pt",))
+            res = apply_kernel_params(plan, dry_run=True)
+            self.assertEqual(res["status"], "dry-run")
+
+
 if __name__ == "__main__":
     unittest.main()

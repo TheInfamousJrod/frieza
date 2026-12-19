@@ -54,7 +54,12 @@ Useful read-only commands (no root required):
 Frieza includes reversible, fail-closed communicator hooks for both **vLLM** and **SGLang**:
 
 - **NVLink4 rigs get the biggest speedup:** `TP2_NVLINK` (single pair) and `TP4_HIERAR` (two NVLink4 pairs bridged over PCIe) cut small-message decode AllReduce latency and accelerate large AllGather/prefill transfers versus NCCL.
-- **Bridgeless PCIe-only rigs benefit too:** `PCIE_COMM` requires zero NVLink bridges and zero PCIe P2P. It uses pinned `/dev/shm` plus pipelined Copy-Engine DMA to recover most of NVLink4 decode efficiency and double cold prefill over stock NCCL on PCIe-only multi-GPU boxes.
+- **Bridgeless PCIe-only rigs benefit too:** `PCIE_COMM` requires zero NVLink bridges and zero PCIe P2P. It uses pinned `/dev/shm` plus pipelined Copy-Engine DMA to accelerate small-message decode over stock NCCL on PCIe-only multi-GPU boxes.
+
+Prerequisites & environment notes:
+- Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and place NVLink-paired GPUs adjacent in `CUDA_VISIBLE_DEVICES` (for example `0,5,7,8` so `(0,5)` and `(7,8)` map to ranks `(0,1)` and `(2,3)`).
+- First run compiles the CUDA extension inline; ensure `nvcc` and `ninja` are available on `PATH`.
+- Inside Docker containers, pass `--shm-size=1g` (or larger) so pinned `/dev/shm` buffers allocate cleanly.
 
 ```bash
 # Install (reversible, saves .frieza_comm_orig backup and verifies py_compile)
@@ -137,7 +142,7 @@ If you already unlocked your rig before capturing a baseline, omit `--before` to
 - **CUDA 13.0+ NVML API compatibility:** Uses `nvmlDeviceGetClockOffsets` / `nvmlDeviceSetClockOffsets` with automatic fallback to legacy `GpcClkVfOffset` / `MemClkVfOffset` APIs.
 - **P0 vs P2 `-500 MHz` memory guard:** Automatically detects `0x166c5e=0` and enforces `+1700 MHz` default ceiling under P0 (`+2200 MHz` under legacy P2).
 - **260 W power-limit floor:** Blocks lower caps by default to avoid severe RTX 3090 decode drops.
-- **Cap-before-offset ordering:** Locks maximum graphics clock (`-lgc`) before raising GPC V/F offset.
+- **Cap-before-offset ordering:** Locks maximum graphics clock (`-lgc`) before raising GPC V/F offset (`--cap`/`--main-cap` and `--worker-cap`; blocks unlocked `cap=0` with positive GPC offset unless `--force-unlocked-vf` is passed).
 - **Rootless VRAM junction monitoring:** Reads GeForce GDDR6X junction and hotspot sensors via read-only user-mode `libnvidia-api.so.1` (optional root BAR0 fallback).
 - **30-minute soak gate:** Requires a passing `>= 1800s`, `0`-Xid soak receipt before installing persistent systemd OC units.
 - **Sparse-MoE stress workload:** Combines sequential GDDR6X copies with 256-expert-style random gathers to catch ECC retries and GSP faults.
