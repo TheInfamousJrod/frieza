@@ -160,6 +160,8 @@ __global__ void tp2_ag_push_kernel(
 
 void run_tp2_ar(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
                 int64_t cap, int64_t rank, torch::Tensor seq, int64_t blocks) {
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "tp2_ar buffer overflow prevented: ", nbytes);
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -179,6 +181,8 @@ void run_tp2_ar(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr
 
 void run_tp2_ag(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
                 int64_t cap, int64_t rank, torch::Tensor seq, int64_t blocks) {
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "tp2_ag buffer overflow prevented: ", nbytes);
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -228,7 +232,7 @@ void enable_p2p(int64_t d, int64_t p) {
   cudaDeviceCanAccessPeer(&c, (int)d, (int)p);
   if (c) {
     auto e = cudaDeviceEnablePeerAccess((int)p, 0);
-    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+    if (e != cudaSuccess) cudaGetLastError();
   }
 }
 """
@@ -253,7 +257,7 @@ def _ext(clear_lock: bool = False, tag: str = ""):
     if _MOD is None:
         maj, min_ = torch.cuda.get_device_capability()
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{maj}.{min_}"
-        bdir = os.environ.get("TP2NVL_BUILD_DIR", os.path.expanduser("~/.cache/frieza_tp2_nvlink_v1_build"))
+        bdir = os.environ.get("TP2NVL_BUILD_DIR", os.path.expanduser("~/.cache/frieza_tp2_nvlink_v2_build"))
         if tag:
             bdir = f"{bdir}_{tag}"
         os.makedirs(bdir, exist_ok=True)
@@ -263,11 +267,11 @@ def _ext(clear_lock: bool = False, tag: str = ""):
             except OSError:
                 pass
         _MOD = load_inline(
-            name="tp2_nvlink_ext_v1",
+            name="tp2_nvlink_ext_v2",
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
             functions=["run_tp2_ar", "run_tp2_ag", "alloc_ipc_raw", "get_ipc_handle", "open_ipc_handle", "enable_p2p"],
-            extra_cuda_cflags=["-O3", "--use_fast_math"],
+            extra_cuda_cflags=["-O3"],
             build_directory=bdir,
             verbose=False,
         )
@@ -374,14 +378,19 @@ class TP2NVLinkComm:
         nbytes = x.numel() * x.element_size()
         return 0 < nbytes <= self.max_ag_bytes and nbytes % 16 == 0
 
-    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
+    def all_gather(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         ext = _ext()
         nbytes = x.numel() * x.element_size()
-        out = torch.empty((2,) + tuple(x.shape), dtype=x.dtype, device=x.device)
+        if out is None:
+            dst = torch.empty((2,) + tuple(x.shape), dtype=x.dtype, device=x.device)
+        else:
+            if not (out.is_contiguous() and out.dtype == x.dtype and out.device == x.device and out.numel() == 2 * x.numel()):
+                raise ValueError("Invalid pre-allocated out tensor for TP2 all_gather")
+            dst = out
         if nbytes <= self.small_ag_cap:
             # Fixed b=32 on small_ag buffer!
-            ext.run_tp2_ag(x, out, self.my_ag_sm, self.pr_ag_sm, self.small_ag_cap, self.rank, self.seq_ag_sm, 32)
+            ext.run_tp2_ag(x, dst, self.my_ag_sm, self.pr_ag_sm, self.small_ag_cap, self.rank, self.seq_ag_sm, 32)
         else:
             # Fixed b=64 on large_ag buffer!
-            ext.run_tp2_ag(x, out, self.my_ag_lg, self.pr_ag_lg, self.max_ag_bytes, self.rank, self.seq_ag_lg, 64)
-        return out
+            ext.run_tp2_ag(x, dst, self.my_ag_lg, self.pr_ag_lg, self.max_ag_bytes, self.rank, self.seq_ag_lg, 64)
+        return dst

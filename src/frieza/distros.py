@@ -229,16 +229,16 @@ def plan_gpu_unlock_initramfs(
             config_path="/etc/dracut.conf.d/99-gpu-unlock.conf",
             new_content='force_drivers+=" gpu_unlock "\n',
             commands=(
-                'echo "softdep nvidia pre: gpu_unlock" | sudo tee /etc/modprobe.d/99-gpu-unlock-order.conf',
                 "sudo dracut --regenerate-all --force",
             ),
             verify_commands=("dkms status", "lsinitrd | grep -i gpu_unlock"),
             revert_commands=(
-                "sudo rm -f /etc/dracut.conf.d/99-gpu-unlock.conf /etc/modprobe.d/99-gpu-unlock-order.conf",
+                "sudo rm -f /etc/dracut.conf.d/99-gpu-unlock.conf",
                 "sudo dracut --regenerate-all --force",
             ),
             notes=(
-                "Use force_drivers plus softdep so gpu_unlock executes strictly before nvidia binds.",
+                "Use force_drivers in dracut (avoid adding a second `softdep nvidia pre: gpu_unlock` line because kmod honors only the first softdep rule).",
+                "Upstream Zagitta/gpu-unlock provides `sudo make install` to install DKMS and early-load configuration cleanly.",
                 "Verify Secure Boot / MOK signing before rebooting if Secure Boot is enabled.",
             ),
         )
@@ -251,6 +251,7 @@ def plan_gpu_unlock_initramfs(
             commands=("# Add snippet above to configuration.nix, then run: sudo nixos-rebuild switch",),
             verify_commands=("lsmod | grep gpu_unlock",),
             revert_commands=("# Remove gpu_unlock from boot.initrd.kernelModules and rebuild",),
+            notes=("Community NixOS flake option: https://github.com/Sticzu/nixos-gpu-unlock",),
         )
     return InitramfsPlan(
         tool="unknown",

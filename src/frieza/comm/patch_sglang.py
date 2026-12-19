@@ -18,7 +18,7 @@ import py_compile
 import shutil
 
 HERE = Path(__file__).resolve().parent
-MODULES = ("tp4_hierar.py", "tp2_nvlink.py", "pcie_comm.py")
+MODULES = ("tp4_hierar.py", "tp2_nvlink.py", "pcie_comm.py", "tp_pair_hier.py")
 MARKER_BEGIN = "# >>> frieza-comm"
 MARKER_END = "# <<< frieza-comm"
 
@@ -80,6 +80,13 @@ def patch_sglang(sglang_dir: Path, revert: bool = False, dry_run: bool = False) 
                     self.frieza_comm = PCIeCEComm(self.cpu_group, _frz_rank, self.world_size, self.device)
                     if _frz_rank == 0:
                         logger.info(f"Frieza comm active on {{group_name}}: TP{{self.world_size}}_PCIE_CE (bridgeless PCIe)")
+                elif self.world_size in (6, 8) and _os_frz.environ.get(f"SGLANG_TP{{self.world_size}}_HIERAR", "0") == "1":
+                    from sglang.srt.distributed.device_communicators.tp_pair_hier import TPPairHierComm
+                    _hp = TPPairHierComm(self.cpu_group, _frz_rank, self.world_size, self.device)
+                    if _hp.has_full_p2p:
+                        self.frieza_comm = _hp
+                        if _frz_rank == 0:
+                            logger.info(f"Frieza comm active on {{group_name}}: TP{{self.world_size}}_PAIR_HIER (NVLink4 + BAR1-P2P)")
                 elif self.world_size == 4 and _os_frz.environ.get("SGLANG_TP4_HIERAR", "0") == "1":
                     from sglang.srt.distributed.device_communicators.tp4_hierar import TP4HierAllReduce
                     _h4 = TP4HierAllReduce(self.cpu_group, _frz_rank, self.device)
@@ -170,8 +177,7 @@ def patch_sglang(sglang_dir: Path, revert: bool = False, dry_run: bool = False) 
             and output.is_contiguous()
             and _frz_c.eligible_ag(input)
         ):
-            _frz_out = _frz_c.all_gather(input)
-            output.copy_(_frz_out.reshape(output.shape))
+            _frz_c.all_gather(input, out=output)
             return
         {MARKER_END}"""
     if anchor_ag not in txt:

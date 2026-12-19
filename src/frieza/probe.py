@@ -222,15 +222,33 @@ def _detect_secure_boot() -> str:
     return "unknown"
 
 
-def _detect_p0_profile() -> dict[str, Any]:
+def _detect_p0_profile(driver_version: str = "") -> dict[str, Any]:
     sys_rc = Path("/etc/nvidia/nvidia-application-profiles-rc")
     usr_rc = resolve_user_home() / ".nv/nvidia-application-profiles-rc"
     sys_ok = file_enables_p0(sys_rc)
     usr_ok = file_enables_p0(usr_rc)
-    return {"system_active": sys_ok, "user_active": usr_ok, "active": sys_ok or usr_ok}
+    ver_ok = True
+    if driver_version:
+        from frieza.profiles import _parse_driver_tuple
+        parsed = _parse_driver_tuple(driver_version)
+        if parsed is not None and parsed < (595, 45, 4):
+            ver_ok = False
+    return {
+        "system_active": sys_ok and ver_ok,
+        "user_active": usr_ok and ver_ok,
+        "active": (sys_ok or usr_ok) and ver_ok,
+        "driver_supported": ver_ok,
+    }
 
 
-def _detect_gpu_unlock() -> dict[str, Any]:
+def parse_gpu_unlock_bdfs(journal_text: str) -> set[str]:
+    found: set[str] = set()
+    for m in re.finditer(r"pci\s+([0-9a-fA-F:.]+):\s+gpu_unlock:\s+unlocked", journal_text):
+        found.add(normalize_bdf(m.group(1)))
+    return found
+
+
+def _detect_gpu_unlock(g3090_bdfs: list[str] | None = None) -> dict[str, Any]:
     loaded = Path("/sys/module/gpu_unlock").exists()
     if not loaded:
         try:
@@ -238,7 +256,180 @@ def _detect_gpu_unlock() -> dict[str, Any]:
             loaded = any(ln.startswith("gpu_unlock ") for ln in r.stdout.splitlines())
         except Exception:
             pass
-    return {"loaded": loaded, "query_tool_present": shutil.which("query-tensor-rates") is not None}
+    targets_param = _read_text("/sys/module/gpu_unlock/parameters/targets")
+    unlocked_bdfs: list[str] = []
+    if loaded:
+        try:
+            rj = subprocess.run(
+                ["journalctl", "-k", "-b", "--no-pager"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if rj.returncode == 0 and rj.stdout:
+                unlocked_bdfs = sorted(parse_gpu_unlock_bdfs(rj.stdout))
+        except Exception:
+            pass
+    expected = sorted(normalize_bdf(b) for b in (g3090_bdfs or []) if b and b != "n/a")
+    missing_bdfs = [b for b in expected if b not in unlocked_bdfs] if unlocked_bdfs else []
+    return {
+        "loaded": loaded,
+        "targets_param": targets_param,
+        "unlocked_bdfs": unlocked_bdfs,
+        "missing_bdfs": missing_bdfs,
+        "query_tool_present": shutil.which("query-tensor-rates") is not None,
+    }
+
+
+def _read_aer_sum(path: Path) -> dict[str, int] | None:
+    if not path.exists():
+        return None
+    txt = _read_text(path)
+    if not txt:
+        return None
+    out: dict[str, int] = {}
+    for ln in txt.splitlines():
+        parts = ln.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            val = int(parts[1])
+            if val > 0 or parts[0] in ("RxErr", "BadTLP", "BadDLLP", "TOTAL_ERR_COR", "TOTAL_ERR_NONFATAL"):
+                out[parts[0]] = val
+    return out
+
+
+def audit_host_env(
+    gpus: list[dict[str, Any]],
+    env: dict[str, str] | None = None,
+    mounts_text: str | None = None,
+    persistenced_args: str | None = None,
+    numa_balancing_text: str | None = None,
+    memlock_kib: int | str | None = None,
+) -> dict[str, Any]:
+    """Read-only audit of persistence mode, /dev/shm, memlock, IOMMU, NUMA, PCIe link, and env vars."""
+    e = env if env is not None else dict(os.environ)
+    g3090 = [g for g in gpus if g.get("is_3090")]
+    warnings: list[str] = []
+
+    # Persistence mode check
+    pm_disabled = [g["index"] for g in gpus if str(g.get("persistence_mode") or "").lower() == "disabled"]
+    no_pm_flag = False
+    if persistenced_args is not None:
+        no_pm_flag = "--no-persistence-mode" in persistenced_args
+    else:
+        try:
+            rp = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=5, check=False)
+            if rp.returncode == 0:
+                no_pm_flag = any("nvidia-persistenced" in ln and "--no-persistence-mode" in ln for ln in rp.stdout.splitlines())
+        except Exception:
+            pass
+    if pm_disabled or no_pm_flag:
+        warnings.append(
+            f"Persistence mode disabled on GPU(s) {pm_disabled or 'service'}"
+            + (" (nvidia-persistenced uses --no-persistence-mode)." if no_pm_flag else ".")
+        )
+
+    # /dev/shm size and huge= option
+    shm_gib = None
+    shm_huge = "unknown"
+    try:
+        if hasattr(os, "statvfs"):
+            st = os.statvfs("/dev/shm")
+            shm_gib = round((st.f_frsize * st.f_blocks) / (1024**3), 1)
+    except OSError:
+        pass
+    mtxt = mounts_text if mounts_text is not None else _read_text("/proc/mounts")
+    for ln in mtxt.splitlines():
+        parts = ln.split()
+        if len(parts) >= 4 and parts[1] == "/dev/shm":
+            opts = parts[3].split(",")
+            shm_huge = next((o.split("=", 1)[1] for o in opts if o.startswith("huge=")), "never")
+            break
+    if shm_huge == "never":
+        warnings.append("/dev/shm lacks huge=within_size (run `frieza apply shm-hugepages` to reduce IPC TLB misses).")
+
+    # RLIMIT_MEMLOCK
+    memlock_val: int | str = "unknown"
+    if memlock_kib is not None:
+        memlock_val = memlock_kib
+    else:
+        try:
+            import resource  # Linux only
+
+            soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+            memlock_val = "unlimited" if soft == resource.RLIM_INFINITY else int(soft // 1024)
+        except Exception:
+            pass
+    if isinstance(memlock_val, int) and memlock_val < 65536:
+        warnings.append(f"RLIMIT_MEMLOCK is low ({memlock_val} KiB); recommend unlimited for pinned UVA/SHM buffers.")
+
+    # IOMMU group type and AER per 3090
+    iommu_types: dict[str, str] = {}
+    aer: dict[str, dict[str, Any]] = {}
+    pcie_degraded: list[str] = []
+    for g in g3090:
+        bdf = g.get("pci_bus_id", "n/a")
+        if bdf != "n/a":
+            dev_dir = Path("/sys/bus/pci/devices") / bdf
+            it = _read_text(dev_dir / "iommu_group" / "type")
+            if it:
+                iommu_types[bdf] = it
+                if it != "identity":
+                    warnings.append(f"GPU {g['index']} ({bdf}) IOMMU group type is '{it}' (expected 'identity' via iommu=pt).")
+            cor = _read_aer_sum(dev_dir / "aer_dev_correctable")
+            nf = _read_aer_sum(dev_dir / "aer_dev_nonfatal")
+            if cor is not None or nf is not None:
+                aer[bdf] = {"correctable": cor or {}, "nonfatal": nf or {}}
+        gen_s = str(g.get("pcie_gen", "")).split("/")[0].strip()
+        wid_s = str(g.get("pcie_width", "")).split("/")[0].strip().lstrip("x")
+        if gen_s.isdigit() and int(gen_s) < 4 and (g.get("util_pct") or 0) >= 50:
+            pcie_degraded.append(f"G{g['index']}: Gen{gen_s}")
+        if wid_s.isdigit() and int(wid_s) < 16:
+            pcie_degraded.append(f"G{g['index']}: x{wid_s}")
+    if pcie_degraded:
+        warnings.append(f"PCIe link below Gen4 x16 on RTX 3090(s): {', '.join(pcie_degraded)}.")
+
+    # NUMA
+    numa_nodes = len(list(Path("/sys/devices/system/node").glob("node[0-9]*"))) if Path("/sys/devices/system/node").exists() else 0
+    numa_bal = numa_balancing_text if numa_balancing_text is not None else _read_text("/proc/sys/kernel/numa_balancing")
+
+    # PCIe ACSCtl (root only)
+    acs_enabled_ports: list[str] = []
+    if is_root() and shutil.which("lspci"):
+        try:
+            ra = subprocess.run(["lspci", "-vvv", "-d", "::0604"], capture_output=True, text=True, timeout=5, check=False)
+            if ra.returncode == 0:
+                cur_p = ""
+                for ln in ra.stdout.splitlines():
+                    if ln and not ln[0].isspace():
+                        cur_p = ln.split()[0]
+                    elif "ACSCtl:" in ln and ("SrcValid+" in ln or "ReqRedir+" in ln or "CmpltRedir+" in ln):
+                        if cur_p:
+                            acs_enabled_ports.append(cur_p)
+        except Exception:
+            pass
+
+    # Env var checks
+    alloc_conf = e.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    if len(gpus) >= 2 and "expandable_segments:true" in alloc_conf.lower():
+        warnings.append("PYTORCH_CUDA_ALLOC_CONF contains expandable_segments:True with >=2 GPUs (may hurt CUDA IPC/P2P graphs).")
+    if e.get("CUDA_DEVICE_MAX_CONNECTIONS", "") == "1":
+        warnings.append("CUDA_DEVICE_MAX_CONNECTIONS=1 serializes Copy-Engine DMA streams; omit or set >= 4 for CE overlap.")
+
+    return {
+        "persistence_mode_disabled_gpus": pm_disabled,
+        "persistenced_no_pm_flag": no_pm_flag,
+        "shm_gib": shm_gib,
+        "shm_huge": shm_huge,
+        "memlock_kib": memlock_val,
+        "iommu_types": iommu_types,
+        "aer": aer,
+        "numa_nodes": numa_nodes,
+        "numa_balancing": numa_bal or "unknown",
+        "pcie_degraded": pcie_degraded,
+        "acs_enabled_ports": acs_enabled_ports,
+        "warnings": warnings,
+    }
 
 
 def _detect_cpu() -> dict[str, Any]:
@@ -415,11 +606,19 @@ def build_eligibility_matrix(
         {
             "id": "tensor_unlock",
             "title": "Tensor Core Unlock (71 -> 142 TFLOPS)",
-            "status": "ALREADY_ACTIVE" if gpu_unlock.get("loaded") else "ELIGIBLE_REBOOT_REQUIRED",
+            "status": "ALREADY_ACTIVE" if (gpu_unlock.get("loaded") and not gpu_unlock.get("missing_bdfs")) else "ELIGIBLE_REBOOT_REQUIRED",
             "summary": (
-                "gpu_unlock kernel module loaded."
-                if gpu_unlock.get("loaded")
-                else "External Zagitta/gpu-unlock DKMS build for BF16/FP16-acc32 Tensor rate on Ampere."
+                (
+                    f"gpu_unlock loaded (targets={gpu_unlock.get('targets_param') or 'n/a'}, {len(gpu_unlock.get('unlocked_bdfs') or [])} BDF(s) unlocked)."
+                    if gpu_unlock.get("unlocked_bdfs")
+                    else "gpu_unlock kernel module loaded."
+                )
+                if (gpu_unlock.get("loaded") and not gpu_unlock.get("missing_bdfs"))
+                else (
+                    f"gpu_unlock loaded but missing unlock log for BDF(s): {', '.join(gpu_unlock.get('missing_bdfs') or [])}."
+                    if gpu_unlock.get("loaded")
+                    else "External Zagitta/gpu-unlock DKMS build for BF16/FP16-acc32 Tensor rate on Ampere."
+                )
             ),
             "command": "frieza apply tensor-unlock",
         }
@@ -441,17 +640,29 @@ def build_eligibility_matrix(
 
     if count >= 2:
         all_p2p = p2p_tot > 0 and p2p_ok == p2p_tot
+        small_bar1_gpus = [g["index"] for g in g3090 if g.get("bar1_mib") is not None and g["bar1_mib"] < 24576]
+        if all_p2p and small_bar1_gpus:
+            p2p_status = "WARNING_SMALL_BAR1_HANG_RISK"
+            p2p_summary = (
+                f"P2P matrix {p2p_ok}/{p2p_tot} OK, BUT GPU(s) {small_bar1_gpus} have BAR1 < 24 GiB "
+                "(risk of BAR1 exhaustion hangs under P2P; enable 32 GiB ReBAR)."
+            )
+            p2p_cmd = "frieza vbios-guide"
+        elif all_p2p:
+            p2p_status = "ALREADY_ACTIVE"
+            p2p_summary = f"P2P matrix {p2p_ok}/{p2p_tot} OK across RTX 3090s (BAR1 >= 24 GiB)."
+            p2p_cmd = "frieza apply p2p-driver"
+        else:
+            p2p_status = "ELIGIBLE_REBOOT_REQUIRED"
+            p2p_summary = f"P2P matrix {p2p_ok}/{p2p_tot} OK. External patched open-gpu-kernel-modules enables BAR1-P2P + NVLink4."
+            p2p_cmd = "frieza apply p2p-driver"
         items.append(
             {
                 "id": "p2p_driver",
                 "title": "BAR1 PCIe P2P + NVLink4 Driver",
-                "status": "ALREADY_ACTIVE" if all_p2p else "ELIGIBLE_REBOOT_REQUIRED",
-                "summary": (
-                    f"P2P matrix {p2p_ok}/{p2p_tot} OK across RTX 3090s."
-                    if all_p2p
-                    else f"P2P matrix {p2p_ok}/{p2p_tot} OK. External patched open-gpu-kernel-modules enables BAR1-P2P + NVLink4."
-                ),
-                "command": "frieza apply p2p-driver",
+                "status": p2p_status,
+                "summary": p2p_summary,
+                "command": p2p_cmd,
             }
         )
 
@@ -472,8 +683,7 @@ def build_eligibility_matrix(
 def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
     distro = detect_distro("/")
     driver = _detect_driver()
-    p0 = _detect_p0_profile()
-    gpu_unlock = _detect_gpu_unlock()
+    p0 = _detect_p0_profile(driver_version=driver.get("version", ""))
     cpu = _detect_cpu()
     boot = _detect_boot_info(distro.family, distro.id)
     secure_boot = _detect_secure_boot()
@@ -513,12 +723,22 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
                 go, mo, _ = nvml.read_offsets(g["index"])
                 g["gpc_offset_mhz"] = go
                 g["mem_offset_mhz"] = mo
+                g["pcie_replay_counter"] = nvml.read_pcie_replay_counter(g["index"])
+                g["nvlink_crc_errors"] = nvml.read_nvlink_crc_errors(g["index"])
+                g["num_fans"] = nvml.read_num_fans(g["index"])
             else:
                 g["gpc_offset_mhz"] = None
                 g["mem_offset_mhz"] = None
+                g["pcie_replay_counter"] = None
+                g["nvlink_crc_errors"] = None
+                g["num_fans"] = None
     finally:
         if nvml is not None:
             nvml.close()
+
+    g3090_bdfs = [g["pci_bus_id"] for g in rows if g.get("is_3090")]
+    gpu_unlock = _detect_gpu_unlock(g3090_bdfs)
+    host_audit = audit_host_env(rows)
 
     g3090_indices = {g["index"] for g in rows if g.get("is_3090")}
     nvlink_pairs: list[tuple[int, int]] = []
@@ -572,6 +792,7 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
         "driver": driver,
         "p0_profile": p0,
         "gpu_unlock": gpu_unlock,
+        "host_audit": host_audit,
         "xid_count": xids,
         "gpus": rows,
         "topology": topology,

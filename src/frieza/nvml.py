@@ -11,6 +11,10 @@ NVML_CLOCK_GRAPHICS = 0
 NVML_CLOCK_MEM = 2
 NVML_PSTATE_0 = 0
 NVML_PSTATE_2 = 2
+NVML_P2P_CAPS_INDEX_NVLINK = 2
+NVML_P2P_STATUS_OK = 0
+NVML_NVLINK_MAX_LINKS = 6
+NVML_NVLINK_ERROR_COUNT_TYPES = (0, 1, 2, 3)  # replay, recovery, crc_flit, crc_data
 
 
 class NVMLClockOffset(c.Structure):
@@ -72,6 +76,13 @@ class NVMLClient:
             "nvmlDeviceSetGpcClkVfOffset",
             "nvmlDeviceGetMemClkVfOffset",
             "nvmlDeviceSetMemClkVfOffset",
+            "nvmlDeviceGetPcieReplayCounter",
+            "nvmlDeviceGetNvLinkErrorCounter",
+            "nvmlDeviceGetP2PStatus",
+            "nvmlDeviceGetNumFans",
+            "nvmlDeviceGetMinMaxFanSpeed",
+            "nvmlDeviceSetFanSpeed_v2",
+            "nvmlDeviceSetDefaultFanSpeed_v2",
         ):
             fn = getattr(self.lib, fn_name, None)
             if fn is not None:
@@ -241,6 +252,101 @@ class NVMLClient:
             return "legacy"
 
         raise RuntimeError(f"GPU {gpu_idx}: no supported NVML clock offset API found in driver")
+
+    def read_pcie_replay_counter(self, gpu_idx: int) -> int | None:
+        h = self.ensure_handle(gpu_idx)
+        if not h or not hasattr(self.lib, "nvmlDeviceGetPcieReplayCounter"):
+            return None
+        val = c.c_uint(0)
+        rc = self.lib.nvmlDeviceGetPcieReplayCounter(h, c.byref(val))
+        return int(val.value) if rc == NVML_SUCCESS else None
+
+    def read_nvlink_crc_errors(self, gpu_idx: int, max_links: int = NVML_NVLINK_MAX_LINKS) -> int | None:
+        h = self.ensure_handle(gpu_idx)
+        if not h or not hasattr(self.lib, "nvmlDeviceGetNvLinkErrorCounter"):
+            return None
+        total = 0
+        saw_any = False
+        for link in range(max_links):
+            for ctype in NVML_NVLINK_ERROR_COUNT_TYPES:
+                val = c.c_ulonglong(0)
+                rc = self.lib.nvmlDeviceGetNvLinkErrorCounter(h, c.c_uint(link), c.c_int(ctype), c.byref(val))
+                if rc == NVML_SUCCESS:
+                    saw_any = True
+                    total += int(val.value)
+        return total if saw_any else None
+
+    def is_nvlink_pair(self, gpu_a: int, gpu_b: int) -> bool | None:
+        ha = self.ensure_handle(gpu_a)
+        hb = self.ensure_handle(gpu_b)
+        if not ha or not hb or not hasattr(self.lib, "nvmlDeviceGetP2PStatus"):
+            return None
+        st = c.c_int(-1)
+        rc = self.lib.nvmlDeviceGetP2PStatus(ha, hb, c.c_int(NVML_P2P_CAPS_INDEX_NVLINK), c.byref(st))
+        if rc != NVML_SUCCESS:
+            return None
+        return st.value == NVML_P2P_STATUS_OK
+
+    def read_num_fans(self, gpu_idx: int) -> int | None:
+        h = self.ensure_handle(gpu_idx)
+        if not h or not hasattr(self.lib, "nvmlDeviceGetNumFans"):
+            return None
+        num = c.c_uint(0)
+        rc = self.lib.nvmlDeviceGetNumFans(h, c.byref(num))
+        return int(num.value) if rc == NVML_SUCCESS else None
+
+    def read_min_max_fan_speed(self, gpu_idx: int) -> tuple[int | None, int | None]:
+        h = self.ensure_handle(gpu_idx)
+        if not h or not hasattr(self.lib, "nvmlDeviceGetMinMaxFanSpeed"):
+            return None, None
+        lo, hi = c.c_uint(0), c.c_uint(0)
+        rc = self.lib.nvmlDeviceGetMinMaxFanSpeed(h, c.byref(lo), c.byref(hi))
+        if rc != NVML_SUCCESS:
+            return None, None
+        return int(lo.value), int(hi.value)
+
+    def set_fan_speed_pct(self, gpu_idx: int, speed_pct: int, fan_idx: int | None = None) -> int:
+        h = self.ensure_handle(gpu_idx)
+        if not h or not hasattr(self.lib, "nvmlDeviceSetFanSpeed_v2"):
+            raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetFanSpeed_v2 unavailable")
+        pct = max(0, min(100, int(speed_pct)))
+        lo, hi = self.read_min_max_fan_speed(gpu_idx)
+        if lo is not None:
+            pct = max(lo, pct)
+        if hi is not None:
+            pct = min(hi, pct)
+        if fan_idx is not None:
+            indices = [int(fan_idx)]
+        else:
+            nf = self.read_num_fans(gpu_idx)
+            if nf is None or nf <= 0:
+                return 0
+            indices = list(range(nf))
+        applied = 0
+        for fi in indices:
+            rc = self.lib.nvmlDeviceSetFanSpeed_v2(h, c.c_uint(fi), c.c_uint(pct))
+            if rc != NVML_SUCCESS:
+                raise RuntimeError(f"GPU {gpu_idx} fan {fi}: nvmlDeviceSetFanSpeed_v2({pct}%) failed rc={rc}")
+            applied += 1
+        return applied
+
+    def reset_fan_speed_default(self, gpu_idx: int, fan_idx: int | None = None) -> int:
+        h = self.ensure_handle(gpu_idx)
+        if not h or not hasattr(self.lib, "nvmlDeviceSetDefaultFanSpeed_v2"):
+            return 0
+        if fan_idx is not None:
+            indices = [int(fan_idx)]
+        else:
+            nf = self.read_num_fans(gpu_idx)
+            if nf is None or nf <= 0:
+                return 0
+            indices = list(range(nf))
+        restored = 0
+        for fi in indices:
+            rc = self.lib.nvmlDeviceSetDefaultFanSpeed_v2(h, c.c_uint(fi))
+            if rc == NVML_SUCCESS:
+                restored += 1
+        return restored
 
     def close(self) -> None:
         if not self._closed:

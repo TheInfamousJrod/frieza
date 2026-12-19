@@ -260,15 +260,44 @@ def run_stress(gpu_ids: tuple[int, ...], mode: str = "combined", duration: float
     }
 
 
+def _snapshot_hw_counters(gpu_ids: tuple[int, ...]) -> dict[int, dict[str, int | None]]:
+    out: dict[int, dict[str, int | None]] = {}
+    try:
+        with NVMLClient(gpu_ids) as nvml:
+            for g in gpu_ids:
+                out[g] = {
+                    "pcie_replay": nvml.read_pcie_replay_counter(g),
+                    "nvlink_err": nvml.read_nvlink_crc_errors(g),
+                }
+    except Exception:
+        pass
+    return out
+
+
+def _diff_hw_counters(
+    before: dict[int, dict[str, int | None]],
+    after: dict[int, dict[str, int | None]],
+) -> dict[str, dict[str, int | None]]:
+    delta: dict[str, dict[str, int | None]] = {}
+    for g in sorted(set(before.keys()) | set(after.keys())):
+        b, a = before.get(g, {}), after.get(g, {})
+        pr = (a["pcie_replay"] - b["pcie_replay"]) if (b.get("pcie_replay") is not None and a.get("pcie_replay") is not None) else None
+        nl = (a["nvlink_err"] - b["nvlink_err"]) if (b.get("nvlink_err") is not None and a.get("nvlink_err") is not None) else None
+        delta[str(g)] = {"pcie_replay_delta": pr, "nvlink_err_delta": nl}
+    return delta
+
+
 def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
-    """Measure BF16/FP16-acc32 GEMM TFLOPS, GDDR6X bandwidth, mid-kernel P-state, and P2P matrix."""
+    """Measure BF16/FP16-acc32 GEMM TFLOPS, GDDR6X BW, H2D/D2H/BiDir DMA, and P2P BW matrix."""
     torch = _require_torch()
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available in this Python environment.")
 
     pairs = map_nvml_to_torch_devices(torch, gpu_ids)
+    nvml_ids = tuple(n for n, _ in pairs)
     xids_before = read_xid_count()
-    out: dict[str, Any] = {"gpus": {}, "pcie_dma": {}, "p2p_pairs": []}
+    cnt_before = _snapshot_hw_counters(nvml_ids)
+    out: dict[str, Any] = {"gpus": {}, "pcie_dma": {}, "pcie_dma_per_gpu": {}, "p2p_pairs": []}
 
     for nvml_idx, d in pairs:
         torch.cuda.set_device(d)
@@ -328,26 +357,49 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
         d2d_gbs = (2.0 * numel * 4.0) / (d2d_ms * 1e6)
         del x, y
 
-        # PCIe H2D / D2H on first GPU
+        # Per-GPU PCIe H2D, D2H, and concurrent full-duplex BiDir DMA (256 MiB each direction)
+        h_tx = torch.empty(64 * 1024 * 1024, dtype=torch.float32, pin_memory=True)
+        h_rx = torch.empty(64 * 1024 * 1024, dtype=torch.float32, pin_memory=True)
+        d_rx = torch.empty(64 * 1024 * 1024, dtype=torch.float32, device=dev)
+        d_tx = torch.empty(64 * 1024 * 1024, dtype=torch.float32, device=dev)
+        d_rx.copy_(h_tx)
+        h_rx.copy_(d_tx)
+        torch.cuda.synchronize(dev)
+        s.record()
+        for _ in range(5):
+            d_rx.copy_(h_tx)
+        e.record()
+        torch.cuda.synchronize(dev)
+        h2d_gbs = (5.0 * h_tx.nbytes) / (s.elapsed_time(e) * 1e6)
+        s.record()
+        for _ in range(5):
+            h_rx.copy_(d_tx)
+        e.record()
+        torch.cuda.synchronize(dev)
+        d2h_gbs = (5.0 * h_rx.nbytes) / (s.elapsed_time(e) * 1e6)
+        st1 = torch.cuda.Stream(device=dev)
+        st2 = torch.cuda.Stream(device=dev)
+        torch.cuda.synchronize(dev)
+        t0_bi = time.perf_counter()
+        with torch.cuda.stream(st1):
+            for _ in range(5):
+                d_rx.copy_(h_tx, non_blocking=True)
+        with torch.cuda.stream(st2):
+            for _ in range(5):
+                h_rx.copy_(d_tx, non_blocking=True)
+        st1.synchronize()
+        st2.synchronize()
+        bi_s = max(1e-6, time.perf_counter() - t0_bi)
+        bidir_gbs = (5.0 * 2.0 * h_tx.nbytes) / (bi_s * 1e9)
+        dma_entry = {
+            "h2d_gb_s": round(h2d_gbs, 2),
+            "d2h_gb_s": round(d2h_gbs, 2),
+            "bidir_gb_s": round(bidir_gbs, 2),
+        }
+        out["pcie_dma_per_gpu"][str(nvml_idx)] = dma_entry
         if d == pairs[0][1]:
-            h_buf = torch.empty(64 * 1024 * 1024, dtype=torch.float32, pin_memory=True)
-            d_buf = torch.empty(64 * 1024 * 1024, dtype=torch.float32, device=dev)
-            d_buf.copy_(h_buf)
-            torch.cuda.synchronize(dev)
-            s.record()
-            for _ in range(5):
-                d_buf.copy_(h_buf)
-            e.record()
-            torch.cuda.synchronize(dev)
-            h2d_gbs = (5.0 * h_buf.nbytes) / (s.elapsed_time(e) * 1e6)
-            s.record()
-            for _ in range(5):
-                h_buf.copy_(d_buf)
-            e.record()
-            torch.cuda.synchronize(dev)
-            d2h_gbs = (5.0 * h_buf.nbytes) / (s.elapsed_time(e) * 1e6)
-            out["pcie_dma"] = {"h2d_gb_s": round(h2d_gbs, 2), "d2h_gb_s": round(d2h_gbs, 2)}
-            del h_buf, d_buf
+            out["pcie_dma"] = dma_entry
+        del h_tx, h_rx, d_rx, d_tx, st1, st2
 
         out["gpus"][str(nvml_idx)] = {
             "name": name,
@@ -363,19 +415,66 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
             "power_w": mid_row.get("power_w"),
         }
 
-    # Directed P2P peer access check
+    # Directed P2P peer access + 128 MiB BW matrix
+    p2p_bytes = 128 * 1024 * 1024
+    p2p_numel = p2p_bytes // 4
     for src_nvml, src_t in pairs:
         for dst_nvml, dst_t in pairs:
             if src_t == dst_t:
                 continue
             can = bool(torch.cuda.can_device_access_peer(src_t, dst_t))
-            out["p2p_pairs"].append({"src": src_nvml, "dst": dst_nvml, "can_access_peer": can})
+            bw_gbs = None
+            if can:
+                try:
+                    sb = torch.empty(p2p_numel, dtype=torch.float32, device=f"cuda:{src_t}")
+                    db = torch.empty(p2p_numel, dtype=torch.float32, device=f"cuda:{dst_t}")
+                    db.copy_(sb)
+                    torch.cuda.synchronize(src_t)
+                    torch.cuda.synchronize(dst_t)
+                    ps = torch.cuda.Event(enable_timing=True)
+                    pe = torch.cuda.Event(enable_timing=True)
+                    with torch.cuda.device(dst_t):
+                        ps.record()
+                        for _ in range(8):
+                            db.copy_(sb)
+                        pe.record()
+                    torch.cuda.synchronize(dst_t)
+                    bw_gbs = round((8.0 * p2p_bytes) / (ps.elapsed_time(pe) * 1e6), 2)
+                    del sb, db
+                except Exception:
+                    bw_gbs = None
+            out["p2p_pairs"].append(
+                {"src": src_nvml, "dst": dst_nvml, "can_access_peer": can, "bw_gb_s": bw_gbs}
+            )
 
+    cnt_after = _snapshot_hw_counters(nvml_ids)
+    out["counters_delta"] = _diff_hw_counters(cnt_before, cnt_after)
     xids_after = read_xid_count()
     xid_verified = xids_before is not None and xids_after is not None
     out["xid_verified"] = xid_verified
     out["new_xids"] = (xids_after - xids_before) if xid_verified else None
     return out
+
+
+def check_memory_retry_plateau(
+    base_bw: float,
+    base_spread: float,
+    cur_bw: float,
+    cur_spread: float,
+    best_bw_so_far: float,
+    replay_delta: int | None = None,
+) -> tuple[bool, str]:
+    """Detect GDDR6X ECC retry plateau or PCIe replay regression during memory tuning."""
+    if replay_delta is not None and replay_delta > 0:
+        return False, f"PCIe replay counter increased by +{replay_delta}."
+    spread_limit = max(4.0, base_spread * 2.5)
+    if cur_spread > spread_limit:
+        return False, f"Bandwidth IQR spread {cur_spread:.2f}% exceeds limit {spread_limit:.2f}% (ECC retry jitter)."
+    if best_bw_so_far > 0 and cur_bw < best_bw_so_far * 0.99:
+        return False, f"Bandwidth regressed ({cur_bw:.1f} vs prior best {best_bw_so_far:.1f} GB/s; retry plateau)."
+    if base_bw > 0 and cur_bw < base_bw * 0.98:
+        return False, f"Bandwidth dropped below baseline ({cur_bw:.1f} vs {base_bw:.1f} GB/s)."
+    return True, "OK"
 
 
 def run_tune(
@@ -443,11 +542,39 @@ def run_tune(
                     else:
                         break
                 nvml.set_offsets(g, best_gpc, 0)
+                base_st = run_stress((g,), mode="memory", duration=duration_per_step)
+                base_data = base_st["gpus"].get(str(g)) or {}
+                base_bw = float(base_data.get("median_gb_s") or 0.0)
+                base_spread = float(base_data.get("iqr_spread_pct") or 0.0)
+                best_bw = base_bw
+                history.append({"stage": "mem_base", "offset_mhz": 0, "ok": base_st["ok"], "data": base_data})
                 for moff in mem_steps:
+                    rep0 = nvml.read_pcie_replay_counter(g)
                     nvml.set_offsets(g, best_gpc, moff)
                     st = run_stress((g,), mode="memory", duration=duration_per_step)
+                    rep1 = nvml.read_pcie_replay_counter(g)
+                    rep_d = (rep1 - rep0) if (rep0 is not None and rep1 is not None) else None
+                    gdata = st["gpus"].get(str(g)) or {}
                     ok = st["ok"]
-                    history.append({"stage": "mem", "offset_mhz": moff, "ok": ok, "data": st["gpus"].get(str(g))})
+                    reason = ""
+                    if ok:
+                        cur_bw = float(gdata.get("median_gb_s") or 0.0)
+                        cur_spread = float(gdata.get("iqr_spread_pct") or 0.0)
+                        ok, reason = check_memory_retry_plateau(
+                            base_bw, base_spread, cur_bw, cur_spread, best_bw, replay_delta=rep_d
+                        )
+                        if ok and cur_bw > best_bw:
+                            best_bw = cur_bw
+                    entry: dict[str, Any] = {
+                        "stage": "mem",
+                        "offset_mhz": moff,
+                        "ok": ok,
+                        "pcie_replay_delta": rep_d,
+                        "data": gdata,
+                    }
+                    if reason:
+                        entry["reject_reason"] = reason
+                    history.append(entry)
                     if ok:
                         best_mem = moff
                     else:

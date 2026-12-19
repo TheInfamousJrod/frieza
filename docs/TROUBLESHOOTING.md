@@ -34,6 +34,12 @@ If an upstream SGLang or vLLM update changed an anchor line, `frieza comm instal
 
 ## Multi-GPU communicator requirements (`nvcc`, `ninja`, `/dev/shm`, pair ordering)
 
-- Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and keep NVLink-paired cards adjacent in `CUDA_VISIBLE_DEVICES` (ranks `(0,1)` and `(2,3)` must be the NVLink4 pairs for `TP4_HIERAR`).
+- Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and keep NVLink-paired cards adjacent in `CUDA_VISIBLE_DEVICES` (ranks `(0,1)` and `(2,3)` must be the NVLink4 pairs for `TP4_HIERAR`; `(0,1), (2,3), (4,5)` for `TP6_PAIR_HIER`).
 - Ensure `nvcc` and `ninja` are installed so `torch.utils.cpp_extension.load_inline` can build the extension on first launch.
-- Pass `--shm-size=1g` (or larger) when running inside Docker so `/dev/shm` pinned buffers fit cleanly.
+- Avoid `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on `TP >= 2`, and omit `CUDA_DEVICE_MAX_CONNECTIONS=1` when Copy-Engine DMA overlap is active. Use `./frieza env --engine <vllm|sglang> --tp <N>` and `./frieza docker-args --tp <N>` to emit clean flags.
+
+## Persistence mode, `/dev/shm` hugepages, and BAR1 `< 24 GiB` P2P warning
+
+- Some distributions launch `nvidia-persistenced` with `--no-persistence-mode`, which can drop persistence mode on idle cards. Preview or apply a drop-in override with `./frieza apply persistence-mode --persist` (add `--yes` to write).
+- If `frieza doctor` flags `/dev/shm` as `huge=never` or low `RLIMIT_MEMLOCK`, preview `./frieza apply shm-hugepages` (`huge=within_size` + `memlock unlimited`).
+- If `frieza doctor` or `frieza plan` shows `WARNING_SMALL_BAR1_HANG_RISK`, one or more RTX 3090 cards have P2P active with BAR1 `< 24 GiB`. Enable Above 4G Decoding, Re-Size BAR, and an exact Subsystem-ID-matching OEM ReBAR VBIOS before running sustained P2P workloads.

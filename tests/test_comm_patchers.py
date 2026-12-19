@@ -75,14 +75,17 @@ class TestCommPatchers(unittest.TestCase):
             self.assertEqual(r1["status"], "patched")
             patched = cc.read_text(encoding="utf-8")
             self.assertIn("VLLM_TP4_HIERAR", patched)
+            self.assertIn('VLLM_TP{self.world_size}_HIERAR', patched)
             self.assertIn("VLLM_PCIE_COMM", patched)
             self.assertTrue((cc.parent / "pcie_comm.py").exists())
+            self.assertTrue((cc.parent / "tp_pair_hier.py").exists())
             patch_vllm(root)
             self.assertEqual(cc.read_text(encoding="utf-8"), patched)
             r2 = patch_vllm(root, revert=True)
             self.assertEqual(r2["status"], "reverted")
             self.assertEqual(cc.read_text(encoding="utf-8"), FAKE_VLLM)
             self.assertFalse((cc.parent / "pcie_comm.py").exists())
+            self.assertFalse((cc.parent / "tp_pair_hier.py").exists())
 
     def test_sglang_patch_idempotent_and_revert(self):
         with tempfile.TemporaryDirectory() as td:
@@ -94,17 +97,21 @@ class TestCommPatchers(unittest.TestCase):
             self.assertEqual(r1["status"], "patched")
             patched = ps.read_text(encoding="utf-8")
             self.assertIn("SGLANG_TP4_HIERAR", patched)
+            self.assertIn('SGLANG_TP{self.world_size}_HIERAR', patched)
             self.assertIn("SGLANG_PCIE_COMM", patched)
             self.assertIn('return "frieza_pair"', patched)
+            self.assertIn("all_gather(input, out=output)", patched)
             # Confirm outplace handler executes BEFORE assert any([...])
             self.assertLess(patched.index('if outplace_all_reduce_method == "frieza_pair":'), patched.index("assert any([qr_comm"))
             self.assertIn('and getattr(self, "frieza_comm", None) is None', patched)
             self.assertTrue((ps.parent / "device_communicators/tp4_hierar.py").exists())
+            self.assertTrue((ps.parent / "device_communicators/tp_pair_hier.py").exists())
             patch_sglang(root)
             self.assertEqual(ps.read_text(encoding="utf-8"), patched)
             patch_sglang(root, revert=True)
             self.assertEqual(ps.read_text(encoding="utf-8"), FAKE_SGLANG)
             self.assertFalse((ps.parent / "device_communicators/tp4_hierar.py").exists())
+            self.assertFalse((ps.parent / "device_communicators/tp_pair_hier.py").exists())
 
     def test_sglang_fails_closed_on_missing_anchor(self):
         with tempfile.TemporaryDirectory() as td:
@@ -136,6 +143,18 @@ class TestCommPatchers(unittest.TestCase):
             (cc.parent / "cuda_communicator.py.frieza_comm_orig").unlink()
             with self.assertRaises(RuntimeError):
                 patch_vllm(root, revert=True)
+
+    def test_comm_static_safety_invariants(self):
+        comm_dir = Path(__file__).resolve().parents[1] / "src/frieza/comm"
+        for name in ("tp4_hierar.py", "tp2_nvlink.py", "pcie_comm.py", "tp_pair_hier.py"):
+            src = (comm_dir / name).read_text(encoding="utf-8")
+            self.assertIn("TORCH_CHECK", src, f"{name} missing TORCH_CHECK bounds guard")
+            self.assertNotIn("--use_fast_math", src, f"{name} must not pass --use_fast_math")
+            self.assertIn("def all_gather(self, x: torch.Tensor, out: torch.Tensor | None = None)", src, name)
+        for name in ("tp4_hierar.py", "pcie_comm.py"):
+            src = (comm_dir / name).read_text(encoding="utf-8")
+            self.assertIn("CUDA_DEVICE_MAX_CONNECTIONS", src, f"{name} missing CE DMA guard")
+        self.assertIn("_use_bar1_only", (comm_dir / "tp4_hierar.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

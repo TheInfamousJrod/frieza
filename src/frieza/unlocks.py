@@ -44,6 +44,10 @@ P0_PROFILE_JSON = (
 
 REBAR_MODPROBE_PATH = Path("/etc/modprobe.d/99-frieza-rebar.conf")
 REBAR_MODPROBE_CONTENT = "options nvidia NVreg_EnableResizableBar=1\n"
+RELAXED_ORDERING_MODPROBE_PATH = Path("/etc/modprobe.d/99-frieza-relaxed-ordering.conf")
+RELAXED_ORDERING_CONTENT = "options nvidia NVreg_EnablePCIERelaxedOrderingMode=1\n"
+PERSISTENCED_DROPIN_PATH = Path("/etc/systemd/system/nvidia-persistenced.service.d/99-frieza-persistence.conf")
+MEMLOCK_LIMITS_PATH = Path("/etc/security/limits.d/99-frieza-memlock.conf")
 CPU_PERF_SERVICE_PATH = Path("/etc/systemd/system/frieza-cpu-performance.service")
 
 
@@ -300,7 +304,7 @@ def plan_tensor_unlock(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     data = probe or run_probe()
     distro = detect_distro("/")
     g3090 = [g for g in data["gpus"] if g.get("is_3090") and g["pci_bus_id"] != "n/a"]
-    targets = ",".join(f"{g['pci_bus_id']}:0x88888888:0x8" for g in g3090)
+    explicit_targets = ",".join(f"{g['pci_bus_id']}:0x88888888:0x8" for g in g3090)
     mk_text = ""
     mk_path = Path("/etc/mkinitcpio.conf")
     if mk_path.exists():
@@ -309,23 +313,26 @@ def plan_tensor_unlock(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     cmds = [
         build_prereqs_command(distro),
         "WORKDIR=$(mktemp -d) && git clone https://github.com/Zagitta/gpu-unlock.git \"$WORKDIR/gpu-unlock\"",
-        "cd \"$WORKDIR/gpu-unlock\" && make  # Follow upstream README to build/install DKMS + firmware package",
+        "cd \"$WORKDIR/gpu-unlock\" && sudo make install  # Installs DKMS and early-load configuration per upstream README",
+        "# Kernel parameter (recommended upstream): gpu_unlock.targets=all",
     ]
-    if targets:
-        cmds.append(f"# Kernel parameter (add via `frieza apply kernel-flags` or bootloader): gpu_unlock.targets={targets}")
     cmds.extend(init_plan.commands)
     cmds.append('rm -rf "$WORKDIR"')
+    notes = list(init_plan.notes)
+    if explicit_targets:
+        notes.append(f"Per-BDF override alternative if restricting to 3090s only: gpu_unlock.targets={explicit_targets}")
+    notes.append("External upstream build (not vendored in Frieza) to keep licensing cleanly separated.")
     return {
         "upstream_repo": "https://github.com/Zagitta/gpu-unlock",
-        "targets_param": f"gpu_unlock.targets={targets}" if targets else "",
+        "targets_param": "gpu_unlock.targets=all",
+        "explicit_targets_param": f"gpu_unlock.targets={explicit_targets}" if explicit_targets else "",
         "secure_boot": data.get("secure_boot", "unknown"),
         "initramfs_tool": init_plan.tool,
         "initramfs_config": init_plan.config_path,
         "initramfs_content": init_plan.new_content,
         "commands": cmds,
-        "verify_commands": list(init_plan.verify_commands) + ["query-tensor-rates || true"],
-        "notes": list(init_plan.notes)
-        + ["External upstream build (not vendored in Frieza) to keep licensing cleanly separated."],
+        "verify_commands": list(init_plan.verify_commands) + ["journalctl -k -b | grep 'gpu_unlock: unlocked'", "query-tensor-rates || true"],
+        "notes": notes,
     }
 
 
@@ -333,12 +340,20 @@ def plan_p2p_driver(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     data = probe or run_probe()
     distro = detect_distro("/")
     ver = data.get("driver", {}).get("version") or "<YOUR_DRIVER_VERSION>"
+    dkms_conf = (
+        f'PACKAGE_NAME="nvidia-frieza-p2p"\n'
+        f'PACKAGE_VERSION="{ver}"\n'
+        'BUILT_MODULE_NAME[0]="nvidia"\n'
+        'DEST_MODULE_LOCATION[0]="/updates/dkms"\n'
+        'MAKE[0]="make -j$(nproc) modules KERNELRELEASE=${kernelver} NV_EXCLUDE_BUILD_MODULES=\'\'"\n'
+        'AUTOINSTALL="yes"\n'
+    )
     cmds = [
         build_prereqs_command(distro),
         f"WORKDIR=$(mktemp -d) && git clone --depth 1 --branch {ver} https://github.com/NVIDIA/open-gpu-kernel-modules.git \"$WORKDIR/nvidia-open-p2p\"",
         "# Apply aikitoria (NVLink4 + BAR1-P2P) and QuixiAI (WRX80 CNS / p2p_caps) patches matching your driver tag.",
         "# Upstream refs: https://github.com/aikitoria/open-gpu-kernel-modules  and  https://github.com/QuixiAI",
-        "cd \"$WORKDIR/nvidia-open-p2p\" && make -j$(nproc) modules NV_EXCLUDE_BUILD_MODULES=''",
+        "cd \"$WORKDIR/nvidia-open-p2p\" && make -j$(nproc) modules KERNELRELEASE=$(uname -r) NV_EXCLUDE_BUILD_MODULES=''",
         "sudo mkdir -p /lib/modules/$(uname -r)/updates/nvidia-frieza-p2p",
         "sudo cp kernel-open/*.ko /lib/modules/$(uname -r)/updates/nvidia-frieza-p2p/",
         "sudo depmod -a && sudo update-initramfs -u -k $(uname -r)  # or mkinitcpio -P / dracut",
@@ -347,13 +362,255 @@ def plan_p2p_driver(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "driver_version": ver,
         "secure_boot": data.get("secure_boot", "unknown"),
+        "dkms_template": dkms_conf,
         "commands": cmds,
         "notes": [
-            "Installing into updates/nvidia-frieza-p2p/ leaves stock Ubuntu/distro kernel modules intact as a clean rollback.",
-            "Rebuild after every kernel update (create a small rebuild script in your home directory).",
+            "Installing into updates/nvidia-frieza-p2p/ (or /updates/dkms via DKMS) leaves stock distro kernel modules intact as a clean rollback.",
+            "Optional DKMS rebuild on kernel updates: place dkms.conf in /usr/src/nvidia-frieza-p2p-<ver>/ with KERNELRELEASE=${kernelver}.",
+            "On Secure Boot systems, enroll your MOK key (`mokutil --import`) before rebooting with unsigned custom modules.",
             "For multi-GPU vLLM/SGLang runs on P2P drivers, pass NCCL_P2P_LEVEL=SYS.",
         ],
     }
+
+
+def apply_persistence_mode(dry_run: bool = True, persist: bool = False, revert: bool = False) -> dict[str, Any]:
+    dropin = (
+        "[Service]\n"
+        "ExecStart=\n"
+        "ExecStart=/usr/bin/nvidia-persistenced --user nvidia-persistenced --persistence-mode --verbose\n"
+    )
+    if revert:
+        if dry_run:
+            return {
+                "status": "dry-run",
+                "action": "revert",
+                "target": str(PERSISTENCED_DROPIN_PATH),
+                "preview": "Remove 99-frieza-persistence.conf drop-in and run nvidia-smi -pm 0.",
+            }
+        if not is_root():
+            raise PermissionError("Reverting GPU persistence mode requires root.")
+        if PERSISTENCED_DROPIN_PATH.exists():
+            PERSISTENCED_DROPIN_PATH.unlink()
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["nvidia-smi", "-pm", "0"], check=False, stdout=subprocess.DEVNULL)
+        return {"status": "reverted", "target": str(PERSISTENCED_DROPIN_PATH)}
+
+    notes = [
+        "Persistence mode keeps GPU clocks, fan curves, and power limits stable between short inference runs.",
+        "If your distro runs nvidia-persistenced with --no-persistence-mode, --persist installs a systemd drop-in override.",
+    ]
+    if dry_run:
+        return {
+            "status": "dry-run",
+            "target": str(PERSISTENCED_DROPIN_PATH) if persist else "nvidia-smi -pm 1",
+            "preview": dropin if persist else "nvidia-smi -pm 1",
+            "notes": notes,
+        }
+    if not is_root():
+        raise PermissionError("Enabling GPU persistence mode requires root.")
+    subprocess.run(["nvidia-smi", "-pm", "1"], check=True, stdout=subprocess.DEVNULL)
+    if persist:
+        PERSISTENCED_DROPIN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PERSISTENCED_DROPIN_PATH.write_text(dropin, encoding="utf-8")
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "restart", "nvidia-persistenced.service"], check=False)
+    return {"status": "unlocked", "target": str(PERSISTENCED_DROPIN_PATH) if persist else "nvidia-smi -pm 1", "persisted": persist, "notes": notes}
+
+
+def apply_host_shm_memlock(dry_run: bool = True, revert: bool = False) -> dict[str, Any]:
+    limits_txt = "* soft memlock unlimited\n* hard memlock unlimited\nroot soft memlock unlimited\nroot hard memlock unlimited\n"
+    if revert:
+        if dry_run:
+            return {
+                "status": "dry-run",
+                "action": "revert",
+                "target": str(MEMLOCK_LIMITS_PATH),
+                "preview": "Remove 99-frieza-memlock.conf and remount /dev/shm with huge=never.",
+            }
+        if not is_root():
+            raise PermissionError("Reverting /dev/shm and memlock limits requires root.")
+        if MEMLOCK_LIMITS_PATH.exists():
+            MEMLOCK_LIMITS_PATH.unlink()
+        subprocess.run(["mount", "-o", "remount,huge=never", "/dev/shm"], check=False)
+        return {"status": "reverted", "target": str(MEMLOCK_LIMITS_PATH)}
+
+    notes = [
+        "Remounting /dev/shm with huge=within_size reduces TLB misses for pinned host IPC buffers (MADV_COLLAPSE/THP).",
+        "Persist across reboots by adding `huge=within_size` to the /dev/shm line in /etc/fstab.",
+        "memlock=unlimited prevents pinned UVA/SHM table allocation failures on large multi-GPU setups.",
+    ]
+    if dry_run:
+        return {
+            "status": "dry-run",
+            "target": str(MEMLOCK_LIMITS_PATH),
+            "preview": f"mount -o remount,huge=within_size /dev/shm\n\n{limits_txt}",
+            "notes": notes,
+        }
+    if not is_root():
+        raise PermissionError("Configuring /dev/shm hugepages and memlock limits requires root.")
+    MEMLOCK_LIMITS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    MEMLOCK_LIMITS_PATH.write_text(limits_txt, encoding="utf-8")
+    subprocess.run(["mount", "-o", "remount,huge=within_size", "/dev/shm"], check=True)
+    return {"status": "unlocked", "target": str(MEMLOCK_LIMITS_PATH), "notes": notes}
+
+
+def _is_virtualized() -> bool:
+    for p in ("/sys/devices/virtual/dmi/id/sys_vendor", "/sys/devices/virtual/dmi/id/product_name"):
+        try:
+            txt = Path(p).read_text(encoding="utf-8", errors="replace").lower()
+            if any(tok in txt for tok in ("qemu", "kvm", "vmware", "virtualbox", "xen", "microsoft corporation")):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def apply_pcie_acs_disable(dry_run: bool = True, revert: bool = False) -> dict[str, Any]:
+    if _is_virtualized():
+        return {
+            "status": "skipped_vm",
+            "target": "PCIe ACS",
+            "preview": "Virtual machine detected; skipping ACS disable to preserve IOMMU isolation.",
+            "notes": ["Do not disable PCIe ACS inside virtualized guests or VFIO passthrough hosts."],
+        }
+    cmds: list[str] = []
+    if shutil.which("lspci"):
+        try:
+            r = subprocess.run(["lspci", "-d", "::0604"], capture_output=True, text=True, timeout=5, check=False)
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    bdf = ln.split()[0] if ln.split() else ""
+                    if bdf:
+                        val = "001d" if revert else "0000"
+                        cmds.append(f"sudo setpci -s {bdf} ECAP_ACS+0x6.w={val}")
+        except Exception:
+            pass
+    if not cmds:
+        val = "001d" if revert else "0000"
+        cmds.append(f"sudo setpci -s <root-port-bdf> ECAP_ACS+0x6.w={val}")
+    notes = [
+        "Uses symbolic ECAP_ACS+0x6.w register addressing (never hardcoded config-space offsets).",
+        "Prefer disabling ACS in motherboard BIOS so settings persist cleanly across reboots.",
+        "If ACS is needed for VM/VFIO GPU passthrough, leave ACS enabled.",
+    ]
+    if dry_run:
+        return {"status": "dry-run", "target": "PCIe ACS", "preview": "\n".join(cmds), "notes": notes}
+    if not is_root():
+        raise PermissionError("Modifying PCIe ACSCtl requires root (sudo).")
+    applied = 0
+    for cmd in cmds:
+        parts = cmd.replace("sudo ", "").split()
+        if "<" in cmd:
+            continue
+        rc = subprocess.run(parts, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if rc == 0:
+            applied += 1
+    return {"status": "reverted" if revert else "unlocked", "target": f"PCIe ACS ({applied} port(s))", "notes": notes}
+
+
+def apply_pcie_relaxed_ordering(dry_run: bool = True, revert: bool = False) -> dict[str, Any]:
+    distro = detect_distro("/")
+    init_cmd = (
+        "sudo mkinitcpio -P"
+        if distro.initramfs == "mkinitcpio"
+        else ("sudo dracut --regenerate-all --force" if distro.initramfs == "dracut" else "sudo update-initramfs -u -k $(uname -r)")
+    )
+    if revert:
+        if dry_run:
+            return {
+                "status": "dry-run",
+                "action": "remove",
+                "target": str(RELAXED_ORDERING_MODPROBE_PATH),
+                "notes": [f"Rebuild initramfs and reboot: {init_cmd}"],
+            }
+        if not is_root():
+            raise PermissionError("Removing modprobe config requires root.")
+        if RELAXED_ORDERING_MODPROBE_PATH.exists():
+            RELAXED_ORDERING_MODPROBE_PATH.unlink()
+        return {"status": "reverted", "target": str(RELAXED_ORDERING_MODPROBE_PATH), "notes": [f"Rebuild initramfs: {init_cmd}"]}
+
+    notes = [
+        "Optional PCIe throughput tweak enabling NVreg_EnablePCIERelaxedOrderingMode=1 for cross-RC DMA/P2P.",
+        f"Rebuild initramfs and reboot to activate: {init_cmd}",
+    ]
+    if dry_run:
+        return {
+            "status": "dry-run",
+            "target": str(RELAXED_ORDERING_MODPROBE_PATH),
+            "preview": RELAXED_ORDERING_CONTENT,
+            "requires_reboot": True,
+            "notes": notes,
+        }
+    if not is_root():
+        raise PermissionError("Writing /etc/modprobe.d requires root.")
+    RELAXED_ORDERING_MODPROBE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RELAXED_ORDERING_MODPROBE_PATH.write_text(RELAXED_ORDERING_CONTENT, encoding="utf-8")
+    return {"status": "applied_reboot_required", "target": str(RELAXED_ORDERING_MODPROBE_PATH), "notes": notes}
+
+
+def plan_resize_bar1(probe: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read-only BAR1 resize readiness check for BAR1-P2P stability."""
+    data = probe or run_probe()
+    cards = []
+    for g in data["gpus"]:
+        if not g.get("is_3090"):
+            continue
+        bdf = g["pci_bus_id"]
+        bar1 = g.get("bar1_mib")
+        res_p = Path("/sys/bus/pci/devices") / bdf / "resource1_resize"
+        resize_mask = res_p.read_text(encoding="utf-8", errors="replace").strip() if res_p.exists() else ""
+        cards.append(
+            {
+                "index": g["index"],
+                "pci_bus_id": bdf,
+                "bar1_mib": bar1,
+                "resource1_resize": resize_mask,
+                "hang_risk_with_p2p": (bar1 is not None and bar1 < 24576),
+            }
+        )
+    return {
+        "cards": cards,
+        "notes": [
+            "BAR1-P2P requires full 24+ GiB (32 GiB recommended) Resizable BAR1 on every participating RTX 3090.",
+            "If BAR1 is < 24 GiB, enable Above 4G Decoding and Re-Size BAR in BIOS (and OEM ReBAR VBIOS) before installing P2P drivers.",
+        ],
+    }
+
+
+class CpuDmaLatencyGuard:
+    """Context manager holding /dev/cpu_dma_latency low to prevent deep C-state wake jitter."""
+
+    def __init__(self, max_latency_us: int = 5, dev_path: str | Path = "/dev/cpu_dma_latency"):
+        self.max_latency_us = max(0, int(max_latency_us))
+        self.dev_path = Path(dev_path)
+        self._fd: int | None = None
+        self.active = False
+
+    def __enter__(self) -> "CpuDmaLatencyGuard":
+        import struct
+
+        try:
+            self._fd = os.open(str(self.dev_path), os.O_WRONLY)
+            os.write(self._fd, struct.pack("<i", self.max_latency_us))
+            self.active = True
+        except OSError:
+            if self._fd is not None:
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
+                self._fd = None
+            self.active = False
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        self.active = False
 
 
 def build_vbios_guide(probe: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -24,11 +24,13 @@ Run `./frieza` with no arguments on a terminal to open the interactive menu.
 Useful read-only commands (no root required):
 
 ```bash
-./frieza doctor         # Full hardware, BAR1, NVLink/P2P, VRAM temp, and eligibility scan
-./frieza plan           # Ordered action plan grouped by privilege tier
-./frieza profile status # Live power, clocks, offsets, and rootless NvAPI VRAM temps
-./frieza vbios-guide    # Read-only PCI Subsystem ID, VBIOS, and BAR1 checklist
-./frieza sudo-policy    # Privilege model (none / prompt / scoped)
+./frieza doctor              # Full hardware, BAR1, NVLink/P2P, VRAM temp, and eligibility scan
+./frieza plan                # Ordered action plan grouped by privilege tier
+./frieza profile status      # Live power, clocks, offsets, and rootless NvAPI VRAM temps
+./frieza env --engine sglang # Recommended env vars (strips expandable_segments on TP >= 2)
+./frieza docker-args --tp 4  # Recommended docker run flags for P0 + P2P containers
+./frieza vbios-guide         # Read-only PCI Subsystem ID, VBIOS, and BAR1 checklist
+./frieza sudo-policy         # Privilege model (none / prompt / scoped)
 ```
 
 ---
@@ -38,13 +40,14 @@ Useful read-only commands (no root required):
 | Optimization | Tier | Impact |
 | --- | --- | --- |
 | CUDA P0 memory lock (`0x166c5e=0`) | No sudo (`~/.nv`) or sudo (`/etc/nvidia`) | Lifts CUDA memory base clock from P2 (`9,501 MHz`) to P0 (`9,751 MHz`) |
-| Multi-GPU communicator (`vLLM` & `SGLang`) | No sudo (reversible) | Biggest gains on NVLink4 pairs (`TP2_NVLINK`, `TP4_HIERAR`); also accelerates bridgeless PCIe-only rigs (`PCIE_COMM`) |
+| Multi-GPU communicator (`vLLM` & `SGLang`) | No sudo (reversible) | Biggest gains on NVLink4 pairs (`TP2_NVLINK`, `TP4_HIERAR` BAR1-P2P, `TP6/TP8_PAIR_HIER`); also accelerates bridgeless PCIe-only rigs (`PCIE_COMM`) |
 | CPU performance governor + EPP | Runtime sudo | Reduces host dispatch jitter during small-batch decode |
-| SM86 V/F undervolt + power cap + clamp | Runtime sudo | Lowers power and VRAM junction heat while keeping decode speed steady |
-| PCIe / IOMMU kernel flags | Reboot required | Applies `iommu=pt`, `pcie_aspm=off`, and `pci=realloc=on` (4+ GPUs) |
-| Tensor Core unlock (`Zagitta/gpu-unlock`) | Reboot required | External upstream DKMS build guiding BF16/FP16-acc32 throughput from `~71` to `~142 TFLOPS` |
+| Persistence mode & `/dev/shm` hugepages | Runtime sudo | Prevents clock/fan resets between runs (`persistence-mode`) and cuts IPC TLB misses (`shm-hugepages`) |
+| SM86 V/F undervolt + power cap + clamp | Runtime sudo | Lowers power and VRAM junction heat (`--from-binning`, `--pl`, `--fan-guard` on `soak`) |
+| PCIe / IOMMU kernel flags | Reboot required | Applies `iommu=pt`, `pcie_aspm=off`, and `pci=realloc=on` (4+ GPUs); optional `pcie-acs` and `pcie-relaxed-ordering` |
+| Tensor Core unlock (`Zagitta/gpu-unlock`) | Reboot required | External upstream DKMS build (`gpu_unlock.targets=all`) verified per BDF via kernel log |
 | Resizable BAR1 (`NVreg_EnableResizableBar=1`) | Reboot required | Enables up to `32 GiB` BAR1 per RTX 3090 (after BIOS/VBIOS support) |
-| BAR1 PCIe P2P + NVLink4 coexistence | Reboot required | External upstream `open-gpu-kernel-modules` build guide (stock modules kept for rollback) |
+| BAR1 PCIe P2P + NVLink4 coexistence | Reboot required | External upstream `open-gpu-kernel-modules` build guide (DKMS template + MOK note; warns if BAR1 `< 24 GiB`) |
 | BIOS / OEM ReBAR VBIOS checklist | Manual only | Frieza never executes `nvflash` or modifies GPU firmware automatically |
 
 ---
@@ -53,13 +56,14 @@ Useful read-only commands (no root required):
 
 Frieza includes reversible, fail-closed communicator hooks for both **vLLM** and **SGLang**:
 
-- **NVLink4 rigs get the biggest speedup:** `TP2_NVLINK` (single pair) and `TP4_HIERAR` (two NVLink4 pairs bridged over PCIe) cut small-message decode AllReduce latency and accelerate large AllGather/prefill transfers versus NCCL.
-- **Bridgeless PCIe-only rigs benefit too:** `PCIE_COMM` requires zero NVLink bridges and zero PCIe P2P. It uses pinned `/dev/shm` plus pipelined Copy-Engine DMA to accelerate small-message decode over stock NCCL on PCIe-only multi-GPU boxes.
+- **NVLink4 rigs get the biggest speedup:** `TP2_NVLINK` (single pair), `TP4_HIERAR` v4 (two NVLink4 pairs with direct BAR1-P2P cross-pair push), and `TP6/TP8_PAIR_HIER` (3 or 4 NVLink4 pairs with BAR1-P2P) cut small- and medium-message AllReduce latency versus `NCCL_P2P_LEVEL=SYS`. When full BAR1-P2P is active on `TP4`, Frieza skips all 6 `/dev/shm` host-pinned mappings and legacy CE buffers (`0 B` `/dev/shm`, `~0.63 GiB/card` peer-mapping + `~122 MiB` IPC footprint) and bypasses `/dev/shm` AllGather directly to `NCCL_P2P_LEVEL=SYS`.
+- **Bridgeless PCIe-only rigs benefit too:** `PCIE_COMM` requires zero NVLink bridges and zero PCIe P2P. It uses 2 MiB-aligned pinned `/dev/shm` (`MADV_HUGEPAGE`) plus pipelined Copy-Engine DMA with zero-copy `out=` AllGather to accelerate small-message decode over stock NCCL on PCIe-only multi-GPU boxes.
 
 Prerequisites & environment notes:
-- Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and place NVLink-paired GPUs adjacent in `CUDA_VISIBLE_DEVICES` (for example `0,5,7,8` so `(0,5)` and `(7,8)` map to ranks `(0,1)` and `(2,3)`).
+- Run `./frieza env --engine <vllm|sglang> --tp <N>` to print exact recommended exports. Always set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and place NVLink-paired GPUs adjacent in `CUDA_VISIBLE_DEVICES` (for example `0,5,7,8` for `TP4` or `0,5,1,6,7,8` for `TP6`).
+- Avoid `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on `TP >= 2` (it can interfere with CUDA IPC/P2P graphs), and do not set `CUDA_DEVICE_MAX_CONNECTIONS=1` when using Copy-Engine DMA overlap.
 - First run compiles the CUDA extension inline; ensure `nvcc` and `ninja` are available on `PATH`.
-- Inside Docker containers, pass `--shm-size=1g` (or larger) so pinned `/dev/shm` buffers allocate cleanly.
+- Inside Docker containers, run `./frieza docker-args --tp <N>` for the matching `--ipc=host`, `--ulimit memlock=-1:-1`, `NCCL_P2P_LEVEL=SYS`, and read-only P0 profile bind-mount flags.
 
 ```bash
 # Install (reversible, saves .frieza_comm_orig backup and verifies py_compile)
@@ -67,9 +71,9 @@ Prerequisites & environment notes:
 ./frieza comm install --engine sglang --target-dir /path/to/sglang
 
 # Enable at runtime
-# NVLink4 pairs:
-VLLM_TP4_HIERAR=1   # or VLLM_TP2_NVLINK=1
-SGLANG_TP4_HIERAR=1 # or SGLANG_TP2_NVLINK=1
+# NVLink4 pairs (with BAR1-P2P cross-pair push when supported):
+VLLM_TP4_HIERAR=1   # or VLLM_TP2_NVLINK=1 / VLLM_TP6_HIERAR=1 / VLLM_TP8_HIERAR=1
+SGLANG_TP4_HIERAR=1 # or SGLANG_TP2_NVLINK=1 / SGLANG_TP6_HIERAR=1 / SGLANG_TP8_HIERAR=1
 
 # Bridgeless PCIe-only (no NVLink bridges or P2P required):
 VLLM_PCIE_COMM=1
@@ -81,7 +85,7 @@ SGLANG_PCIE_COMM=1
 
 ### Verified Collective Microbenchmarks (`verify_comm.py`)
 
-Measured on multi-GPU RTX 3090 hardware (`0` new Xids, `5/5` CUDA-Graph replays PASS, bit-exact across ranks):
+Measured on multi-GPU RTX 3090 hardware (`0` new Xids, `5/5` CUDA-Graph replays PASS, FP32 subnormal `1e-40` preservation PASS, `TORCH_CHECK` bounds guards enabled, no `--use_fast_math`, bit-exact across ranks):
 
 | Topology / Mode | Size & Op | NCCL | Frieza | Speedup |
 | --- | --- | --- | --- | --- |
@@ -91,30 +95,52 @@ Measured on multi-GPU RTX 3090 hardware (`0` new Xids, `5/5` CUDA-Graph replays 
 | 2x RTX 3090 NVLink4 (`TP2_NVLINK`) | 3.22 MB AllGather | `119.0 us` | `84.7 us` | **`1.41x`** |
 | 2x RTX 3090 Bridgeless (`PCIE_COMM`) | 36 KB AllReduce | `35.1 us` | `19.0 us` | **`1.85x`** |
 | 2x RTX 3090 Bridgeless (`PCIE_COMM`) | 72 KB AllReduce | `34.1 us` | `30.8 us` | **`1.11x`** |
-| 4x RTX 3090 2x NVLink4 (`TP4_HIERAR`) | 36 KB AllReduce | `47.2 us` | `16.5 us` | **`2.86x`** |
-| 4x RTX 3090 2x NVLink4 (`TP4_HIERAR`) | 72 KB AllReduce | `46.0 us` | `20.2 us` | **`2.28x`** |
-| 4x RTX 3090 2x NVLink4 (`TP4_HIERAR`) | 144 KB AllReduce | `33.7 us` | `31.6 us` | **`1.07x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 36 KB AllReduce | `32.3 us` | `13.2 us` | **`2.45x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 72 KB AllReduce | `31.5 us` | `15.6 us` | **`2.02x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 144 KB AllReduce | `35.8 us` | `20.6 us` | **`1.74x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 256 KB AllReduce | `36.1 us` | `26.9 us` | **`1.34x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 512 KB AllReduce | `63.3 us` | `44.2 us` | **`1.43x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 1.0 MB AllReduce | `119.4 us` | `80.1 us` | **`1.49x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 2.0 MB AllReduce | `173.1 us` | `135.6 us` | **`1.28x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 4.0 MB AllReduce | `286.5 us` | `250.7 us` | **`1.14x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 8.0 MB AllReduce | `501.0 us` | `464.0 us` | **`1.08x`** |
+| 4x RTX 3090 BAR1-P2P (`TP4_HIERAR` v4) | 18.8 MB AllReduce | `1,056.3 us` | `984.3 us` | **`1.07x`** |
 | 4x RTX 3090 Bridgeless (`PCIE_COMM`) | 36 KB AllReduce | `36.9 us` | `24.2 us` | **`1.53x`** |
 | 4x RTX 3090 Bridgeless (`PCIE_COMM`) | 72 KB AllReduce | `39.8 us` | `38.0 us` | **`1.05x`** |
+| 6x RTX 3090 BAR1-P2P (`TP6_PAIR_HIER`) | 36 KB AllReduce | `32.1 us` | `16.9 us` | **`1.90x`** |
+| 6x RTX 3090 BAR1-P2P (`TP6_PAIR_HIER`) | 144 KB AllReduce | `44.8 us` | `27.7 us` | **`1.61x`** |
+| 6x RTX 3090 BAR1-P2P (`TP6_PAIR_HIER`) | 256 KB AllReduce | `66.0 us` | `37.9 us` | **`1.74x`** |
+| 6x RTX 3090 BAR1-P2P (`TP6_PAIR_HIER`) | 512 KB AllReduce | `105.4 us` | `91.8 us` | **`1.15x`** |
+| 6x RTX 3090 BAR1-P2P (`TP6_PAIR_HIER`) | 1.0 MB AllReduce | `223.8 us` | `121.8 us` | **`1.84x`** |
+
+Note on `TP4` AllGather and `> 20 MB` AllReduce: with BAR1-P2P + `NCCL_P2P_LEVEL=SYS`, NCCL beats `/dev/shm` AllGather across tested sizes (`33.8 / 211.7 / 727.3 us` vs `50.3 / 286.2 / 1,080.3 us`) and beats `37.7 MB` CE AllReduce (`2,074.8` vs `2,819.3 us`), so `TP4_HIERAR` v4 automatically routes those to NCCL.
 
 ### Verified Live SGLang End-to-End A/B Benchmarks
 
-Measured with `Muse-Glimmer-1.5-30B` (`64K` ctx, BF16 KV, `16,418`-token prefill, `512`-token decode, median of 3 odd iterations, `temperature=0`, `0` new Xids):
+Measured with `Muse-Glimmer-1.5-30B` (`64K` ctx, BF16 KV, median of 3 odd iterations, `temperature=0`, `0` new Xids):
 
-| Setup | Arm | Decode (`tok/s`) | 16K Prefill (`tok/s`) | Peak Core / VRAM |
+| Setup | Arm | Decode (`tok/s`) | Prefill (`tok/s`) | Peak Core / VRAM |
 | --- | --- | --- | --- | --- |
-| **4x RTX 3090 BF16** (`tp=4`) | Stock NCCL | `50.78` | `4,650.7` | `52 / 58 C` |
-| **4x RTX 3090 BF16** (`tp=4`) | Stock CustomAR (BAR1-P2P) | `50.57` | `4,943.3` | `59 / 66 C` |
-| **4x RTX 3090 BF16** (`tp=4`) | **Frieza `TP4_HIERAR`** | **`51.54`** (`+1.5%` vs NCCL, `+1.9%` vs CustomAR) | `4,410.9` | `62 / 70 C` |
-| **4x RTX 3090 BF16** (`tp=4`) | **Frieza `PCIE_COMM`** | **`51.58`** (`+1.6%` vs NCCL, `+2.0%` vs CustomAR) | `3,216.1` | `64 / 72 C` |
-| **2x RTX 3090 NVFP4** (`tp=2`) | Stock NCCL | `58.65` | `2,426.0` | `47 / 60 C` |
-| **2x RTX 3090 NVFP4** (`tp=2`) | Stock CustomAR (NVLink) | **`62.51`** (`+6.6%` vs NCCL) | `2,420.1` | `50 / 66 C` |
-| **2x RTX 3090 NVFP4** (`tp=2`) | **Frieza `TP2_NVLINK`** | `61.64` (`+5.1%` vs NCCL) | `2,393.8` | `50 / 66 C` |
-| **2x RTX 3090 NVFP4** (`tp=2`) | **Frieza `PCIE_COMM`** (bridgeless) | `60.00` (`+2.3%` vs NCCL) | **`2,438.3`** | `50 / 66 C` |
+| **4x RTX 3090 BF16** (`tp=4`, `11.5K` pt) | Stock NCCL (`CustomAR` off on `>2`) | `49.98` | `5,008.3` | `52 / 66 C` |
+| **4x RTX 3090 BF16** (`tp=4`, `11.5K` pt) | **Frieza `TP4_HIERAR` v4 (BAR1-P2P)** | **`50.15`** (`+0.34%`) | **`5,013.3`** (`+0.10%`) | `67 / 82 C` (incl. 62.7s soak) |
+| **2x RTX 3090 NVFP4** (`tp=2`, `16.4K` pt) | Stock NCCL | `58.65` | `2,426.0` | `47 / 60 C` |
+| **2x RTX 3090 NVFP4** (`tp=2`, `16.4K` pt) | Stock CustomAR (NVLink) | **`62.51`** (`+6.6%` vs NCCL) | `2,420.1` | `50 / 66 C` |
+| **2x RTX 3090 NVFP4** (`tp=2`, `16.4K` pt) | **Frieza `TP2_NVLINK`** | `61.64` (`+5.1%` vs NCCL) | `2,393.8` | `50 / 66 C` |
+| **2x RTX 3090 NVFP4** (`tp=2`, `16.4K` pt) | **Frieza `PCIE_COMM`** (bridgeless) | `60.00` (`+2.3%` vs NCCL) | **`2,438.3`** | `50 / 66 C` |
+
+On the `4x` BF16 `TP4_HIERAR` v4 live streaming SSE soak (`62.7s`, `6` requests, `1,594`-token prompt + `512`-token decode): `TTFT` median `304.6 ms`, `ITL` median `19.85 ms` / p99 `21.13 ms`, decode drift `-0.15%`, `0` NVLink errors, `0` new Xids, and `hw_power_brake_slowdown=False`. Note that `TP4_HIERAR` v4 in BAR1-only mode uses `0 B /dev/shm` and `~0.63 GiB/card` (`~122 MiB` IPC buffers plus NVIDIA's `~0.51 GiB` peer-access mapping reserve).
+
+### Verified 6-GPU Hardware Benchmark (`frieza bench`)
+
+Live read-only run across 6x RTX 3090 (`balanced` P0 `+1700`, `0` new Xids, `0` NVLink errors):
+- Mid-kernel memory clock: `P0 @ 10,601 MHz` across all 6 cards (`941.9-942.9 GB/s` 1 GiB D2D bandwidth)
+- 10s sparse-MoE + streaming memory stress: `938.1-939.1 GB/s`, IQR spread `0.39%-0.54%`, `6/6` retry-plateau self-check PASS
+- Per-GPU PCIe Gen4 x16 DMA: `H2D 26.02-26.23 GB/s`, `D2H 26.08-26.19 GB/s`, concurrent full-duplex **`BiDir 44.67-45.28 GB/s`**
+- `6x6` (`30/30` directed pairs OK) `128 MiB` P2P bandwidth: NVLink4 pairs **`52.50-52.65 GB/s`**, cross-RC/PHB BAR1-P2P **`26.09-26.25 GB/s`**
 
 Practical guidance:
-- **NVLink4 rigs** get the largest collective and decode wins (`TP2_NVLINK` / `TP4_HIERAR`). On `2x` NVLink4 in SGLang, native `CustomAllReduce` already uses direct NVLink P2P; on `4x` (2x NVLink4 pairs across PCIe), `TP4_HIERAR` beats both NCCL and `CustomAllReduce` on decode.
-- **Bridgeless PCIe-only rigs** on stock consumer drivers cannot use `CustomAllReduce`. `PCIE_COMM` speeds up small-message decode over stock NCCL with zero bridges and zero P2P. If you already run the patched BAR1-P2P driver on `4x`, prefer `TP4_HIERAR` over `PCIE_COMM` to preserve high `16K` prefill throughput.
+- **NVLink4 rigs** get the largest collective and decode wins (`TP2_NVLINK`, `TP4_HIERAR` v4, and `TP6/TP8_PAIR_HIER`). On `4x` with BAR1-P2P, `TP4_HIERAR` v4 beats stock NCCL on both decode and prefill while freeing `/dev/shm`.
+- **Bridgeless PCIe-only rigs** on stock consumer drivers cannot use `CustomAllReduce`. `PCIE_COMM` speeds up small-message decode over stock NCCL with zero bridges and zero P2P.
 
 ---
 
@@ -139,13 +165,15 @@ If you already unlocked your rig before capturing a baseline, omit `--before` to
 
 ## Built-In Safety Guardrails
 
-- **CUDA 13.0+ NVML API compatibility:** Uses `nvmlDeviceGetClockOffsets` / `nvmlDeviceSetClockOffsets` with automatic fallback to legacy `GpcClkVfOffset` / `MemClkVfOffset` APIs.
-- **P0 vs P2 `-500 MHz` memory guard:** Automatically detects `0x166c5e=0` and enforces `+1700 MHz` default ceiling under P0 (`+2200 MHz` under legacy P2).
-- **260 W power-limit floor:** Blocks lower caps by default to avoid severe RTX 3090 decode drops.
-- **Cap-before-offset ordering:** Locks maximum graphics clock (`-lgc`) before raising GPC V/F offset (`--cap`/`--main-cap` and `--worker-cap`; blocks unlocked `cap=0` with positive GPC offset unless `--force-unlocked-vf` is passed).
-- **Rootless VRAM junction monitoring:** Reads GeForce GDDR6X junction and hotspot sensors via read-only user-mode `libnvidia-api.so.1` (optional root BAR0 fallback).
-- **30-minute soak gate:** Requires a passing `>= 1800s`, `0`-Xid soak receipt before installing persistent systemd OC units.
-- **Sparse-MoE stress workload:** Combines sequential GDDR6X copies with 256-expert-style random gathers to catch ECC retries and GSP faults.
+- **CUDA 13.0+ NVML API compatibility:** Uses direct `NVMLClient` calls (`nvmlDeviceGetClockOffsets` / `nvmlDeviceSetClockOffsets`, power limit constraints, replay/NVLink CRC counters, and fan curves) with legacy API fallback.
+- **P0 vs P2 `-500 MHz` memory guard:** Validates global application-profile rules (`pattern`), gates P0 detection on driver `>= 595.45.4`, and enforces `+1700 MHz` default ceiling under P0 (`+2200 MHz` under legacy P2).
+- **BAR1 `< 24 GiB` P2P warning:** Flags `WARNING_SMALL_BAR1_HANG_RISK` if P2P reports active while any RTX 3090 has BAR1 `< 24 GiB`.
+- **260 W power-limit floor & `--pl` validation:** Blocks lower caps by default and checks hardware power constraints before applying.
+- **Cap-before-offset ordering:** Locks maximum graphics clock (`-lgc`) before raising GPC V/F offset (`--cap`/`--main-cap`, `--worker-cap`, and `--from-binning` per-GPU specs).
+- **Rootless VRAM junction monitoring & optional `--fan-guard`:** Reads GeForce GDDR6X junction and hotspot sensors via read-only user-mode `libnvidia-api.so.1`; `frieza soak --fan-guard` applies a progressive NVML fan curve and restores defaults on exit (skipping 0-fan GPUs).
+- **30-minute soak gate & streaming SSE telemetry:** Requires a passing `>= 1800s`, `0`-Xid soak receipt before installing persistent systemd OC units; tracks TTFT, median/p99 ITL, tok/s drift, `hw_power_brake_slowdown`, and NVML replay/CRC deltas.
+- **Sparse-MoE stress & retry-plateau detector:** `frieza tune` sweeps against a baseline memory step and rejects higher offsets that regress bandwidth, inflate IQR spread, or bump PCIe replay counters.
+- **Communicator safety invariants:** Drops `--use_fast_math`, checks `TORCH_CHECK(nbytes <= cap)` bounds on every kernel dispatcher, preserves FP32 subnormals, verifies `5/5` CUDA-Graph replays, and keeps zero-copy `out=` AllGather.
 
 ---
 

@@ -12,6 +12,7 @@ from frieza.comm.patch_sglang import patch_sglang
 from frieza.comm.patch_vllm import patch_vllm
 from frieza.nvml import NVMLClient
 from frieza.probe import run_probe
+from dataclasses import replace
 from frieza.profiles import (
     SYSTEMD_SERVICE_PATH,
     apply_group,
@@ -23,6 +24,7 @@ from frieza.profiles import (
     generate_systemd_unit,
     has_valid_soak_receipt,
     install_systemd_unit,
+    load_binning_specs,
     parse_gpu_list,
     remove_systemd_unit,
     resolve_specs,
@@ -45,7 +47,11 @@ from frieza.stress import run_bench, run_tune
 from frieza.ui import UI, visible_len as visible_len_safe
 from frieza.unlocks import (
     apply_cpu_governor,
+    apply_host_shm_memlock,
     apply_p0_unlock,
+    apply_pcie_acs_disable,
+    apply_pcie_relaxed_ordering,
+    apply_persistence_mode,
     apply_rebar_modprobe,
     build_vbios_guide,
     plan_or_apply_kernel_flags,
@@ -167,6 +173,12 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
         opt_lines.append(f"{pill}{pad}{ui.bold(o['title'])}")
         opt_lines.append(f"               {ui.c('muted', o['summary'])}")
     out.append(ui.card("OPTIMIZATION MATRIX", opt_lines, accent="cyan"))
+    ha = data.get("host_audit") or {}
+    ha_warns = ha.get("warnings") or []
+    if ha_warns:
+        out.append("")
+        wlines = [f"{ui.pill('! WARN', 'amber')} {w}" for w in ha_warns]
+        out.append(ui.card("HOST & ENV WARNINGS", wlines, accent="amber"))
     out.append("")
     out.append(
         f"  {ui.c('muted', 'Next:')} {ui.c('text', 'frieza plan')} {ui.c('muted', 'to inspect actions')}  {ui.c('muted', ui.g.dot)}  "
@@ -178,6 +190,7 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
 
 def _render_plan(ui: UI, data: dict[str, Any]) -> str:
     groups = [
+        ("WARNING_SMALL_BAR1_HANG_RISK", "WARNING: ACTION REQUIRED", "amber"),
         ("ELIGIBLE_NO_SUDO", "STEP 1: NO SUDO REQUIRED", "cyan"),
         ("OPTIONAL_ENGINE", "OPTIONAL: ENGINE COMMUNICATORS", "cyan"),
         ("ELIGIBLE_RUNTIME_SUDO", "STEP 2: RUNTIME SUDO (NO REBOOT)", "border"),
@@ -312,7 +325,7 @@ def _render_comm_info(ui: UI) -> str:
     lines = [
         ui.bold("Works for both NVLink4 pairs and bridgeless PCIe-only RTX 3090 rigs."),
         "",
-        f"{ui.pill('BEST', 'green')}  NVLink4 pairs: TP2_NVLINK (single pair) and TP4_HIERAR (2x pairs over PCIe).",
+        f"{ui.pill('BEST', 'green')}  NVLink4 pairs: TP2_NVLINK, TP4_HIERAR (BAR1-P2P), and TP6/TP8_PAIR_HIER.",
         f"{ui.pill('GOOD', 'cyan')}  Bridgeless PCIe: PCIE_COMM uses pinned /dev/shm + Copy-Engine DMA (zero bridges, zero P2P).",
         "",
         f"  vLLM   : frieza comm install --engine vllm   --target-dir /path/to/vllm",
@@ -320,6 +333,87 @@ def _render_comm_info(ui: UI) -> str:
         f"  Revert : frieza comm revert  --engine <vllm|sglang> --target-dir <path>",
     ]
     return ui.card("MULTI-GPU COMMUNICATOR", lines, accent="cyan")
+
+
+def build_env_profile(
+    engine: str,
+    probe: dict[str, Any],
+    tp: int | None = None,
+    gpus: tuple[int, ...] = (),
+) -> dict[str, Any]:
+    """Generate zero-sudo recommended environment variables for an inference engine."""
+    g3090 = [g for g in probe.get("gpus", []) if g.get("is_3090")]
+    selected = list(gpus) if gpus else [g["index"] for g in g3090]
+    world = tp if (tp is not None and tp > 0) else max(1, len(selected))
+    topo = probe.get("topology") or {}
+    p2p_ok = int(topo.get("p2p_ok_3090_pairs") or 0)
+    p2p_tot = int(topo.get("p2p_total_3090_pairs") or 0)
+    has_full_p2p = p2p_tot > 0 and p2p_ok == p2p_tot
+    nvl_pairs = int(topo.get("nvlink_pairs_count") or 0)
+
+    env: dict[str, str] = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    unset: list[str] = []
+    notes: list[str] = []
+    if selected:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected[:world])
+    if world >= 2:
+        env["NCCL_IB_DISABLE"] = "1"
+        unset.append("PYTORCH_CUDA_ALLOC_CONF")
+        notes.append("Avoid expandable_segments:True on TP >= 2 so CUDA IPC/P2P graphs stay intact.")
+        if has_full_p2p:
+            env["NCCL_P2P_LEVEL"] = "SYS"
+        if engine == "vllm":
+            if world == 2 and nvl_pairs >= 1:
+                env["VLLM_TP2_NVLINK"] = "1"
+            elif world == 4 and nvl_pairs >= 2:
+                env["VLLM_TP4_HIERAR"] = "1"
+            elif world in (6, 8) and nvl_pairs >= (world // 2) and has_full_p2p:
+                env[f"VLLM_TP{world}_HIERAR"] = "1"
+            else:
+                env["VLLM_PCIE_COMM"] = "1"
+        elif engine == "sglang":
+            if world == 2 and nvl_pairs >= 1:
+                env["SGLANG_TP2_NVLINK"] = "1"
+            elif world == 4 and nvl_pairs >= 2:
+                env["SGLANG_TP4_HIERAR"] = "1"
+            elif world in (6, 8) and nvl_pairs >= (world // 2) and has_full_p2p:
+                env[f"SGLANG_TP{world}_HIERAR"] = "1"
+            else:
+                env["SGLANG_PCIE_COMM"] = "1"
+        elif engine == "llama.cpp":
+            notes.append("For NVLink4/BAR1-P2P rigs, try --split-mode layer or row and benchmark against host.")
+        elif engine == "exllamav3":
+            notes.append("Set CUDA_DEVICE_ORDER=PCI_BUS_ID to align physical NVLink pairs.")
+    if engine in ("vllm", "sglang") and not has_full_p2p and world >= 2:
+        notes.append("Do not set CUDA_DEVICE_MAX_CONNECTIONS=1 when using Copy-Engine DMA overlap.")
+    if (probe.get("p0_profile") or {}).get("active"):
+        notes.append("P0 active: keep RTX 3090 memory offsets <= +1700 MHz (500 MHz below legacy P2).")
+    return {"engine": engine, "tp": world, "env": env, "unset": unset, "notes": notes}
+
+
+def build_docker_args(
+    probe: dict[str, Any],
+    tp: int | None = None,
+    gpus: tuple[int, ...] = (),
+) -> dict[str, Any]:
+    """Generate zero-sudo recommended docker run flags for Frieza-tuned RTX 3090 containers."""
+    env_info = build_env_profile("vllm", probe, tp=tp, gpus=gpus)
+    args: list[str] = [
+        "--ipc=host",
+        "--ulimit memlock=-1:-1",
+        "-e CUDA_DEVICE_ORDER=PCI_BUS_ID",
+    ]
+    if "NCCL_P2P_LEVEL" in env_info["env"]:
+        args.append(f"-e NCCL_P2P_LEVEL={env_info['env']['NCCL_P2P_LEVEL']}")
+    if "NCCL_IB_DISABLE" in env_info["env"]:
+        args.append("-e NCCL_IB_DISABLE=1")
+    if Path("/etc/nvidia/nvidia-application-profiles-rc").exists() or (probe.get("p0_profile") or {}).get("system_active"):
+        args.append("-v /etc/nvidia/nvidia-application-profiles-rc:/etc/nvidia/nvidia-application-profiles-rc:ro")
+    notes = [
+        "Omit -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True when TP >= 2.",
+        "Restrict GPU exposure with --gpus '\"device=0,5,7,8\"' matching PCI_BUS_ID order.",
+    ]
+    return {"tp": env_info["tp"], "flags": args, "notes": notes}
 
 
 def _render_vbios(ui: UI, info: dict[str, Any]) -> str:
@@ -362,7 +456,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply = sub.add_parser("apply", parents=[common], help="Apply or preview an optimization (defaults to dry-run preview unless --yes).")
     p_apply.add_argument(
         "target",
-        choices=["p0-unlock", "rebar-modprobe", "cpu-governor", "kernel-flags", "tensor-unlock", "p2p-driver"],
+        choices=[
+            "p0-unlock",
+            "rebar-modprobe",
+            "cpu-governor",
+            "kernel-flags",
+            "tensor-unlock",
+            "p2p-driver",
+            "persistence-mode",
+            "shm-hugepages",
+            "pcie-acs",
+            "pcie-relaxed-ordering",
+        ],
     )
     p_apply.add_argument("--system", action="store_true", help="Apply P0 profile system-wide (/etc/nvidia) instead of ~/.nv.")
     p_apply.add_argument("--persist", action="store_true", help="Install systemd unit where supported.")
@@ -378,6 +483,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--mem", type=int, default=None)
     p_prof.add_argument("--main-mem", type=int, default=None)
     p_prof.add_argument("--worker-mem", type=int, default=None)
+    p_prof.add_argument("--pl", type=int, default=None, help="Override Main GPU power limit (W), validated against hardware constraints.")
+    p_prof.add_argument("--from-binning", action="store_true", help="Load per-GPU GPC/MEM offsets from ~/.config/frieza/binning.json.")
     p_prof.add_argument("--cap", "--main-cap", dest="main_cap", type=int, default=None, help="Override Main GPU clock cap (MHz).")
     p_prof.add_argument("--worker-cap", type=int, default=None)
     p_prof.add_argument("--allow-low-power", action="store_true")
@@ -405,6 +512,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_soak.add_argument("--abort-junc-c", type=float, default=98.0)
     p_soak.add_argument("--out-dir", default="./soak_logs")
     p_soak.add_argument("--api-key-env", default="")
+    p_soak.add_argument("--fan-guard", action="store_true", help="Apply progressive NVML fan curve during soak and restore defaults on exit.")
+
+    p_env = sub.add_parser("env", parents=[common], help="Print zero-sudo recommended engine environment variables.")
+    p_env.add_argument("--engine", choices=["vllm", "sglang", "llama.cpp", "exllamav3"], default="vllm")
+    p_env.add_argument("--tp", type=int, default=None)
+    p_env.add_argument("--gpus", default="")
+
+    p_dk = sub.add_parser("docker-args", parents=[common], help="Print zero-sudo recommended docker run flags for tuned GPUs.")
+    p_dk.add_argument("--tp", type=int, default=None)
+    p_dk.add_argument("--gpus", default="")
 
     p_comm = sub.add_parser("comm", parents=[common], help="Install, revert, or inspect vLLM / SGLang multi-GPU communicators.")
     p_comm.add_argument("action", choices=["info", "install", "revert"])
@@ -513,7 +630,15 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 lines.extend(ui.c("muted", n) for n in res["notes"])
                 print(ui.card(f"UPSTREAM GUIDE: {args.target.upper()}", lines, accent="cyan"))
             return 0
-        needs_root = args.target in ("rebar-modprobe", "cpu-governor", "kernel-flags") or (args.target == "p0-unlock" and args.system)
+        needs_root = args.target in (
+            "rebar-modprobe",
+            "cpu-governor",
+            "kernel-flags",
+            "persistence-mode",
+            "shm-hugepages",
+            "pcie-acs",
+            "pcie-relaxed-ordering",
+        ) or (args.target == "p0-unlock" and args.system)
         if needs_root and not dry and args.sudo_mode == "none":
             return _emit_error(
                 ui,
@@ -527,6 +652,14 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             res = apply_rebar_modprobe(dry_run=dry, revert=args.revert)
         elif args.target == "cpu-governor":
             res = apply_cpu_governor(dry_run=dry, persist=args.persist, revert=args.revert)
+        elif args.target == "persistence-mode":
+            res = apply_persistence_mode(dry_run=dry, persist=args.persist, revert=args.revert)
+        elif args.target == "shm-hugepages":
+            res = apply_host_shm_memlock(dry_run=dry, revert=args.revert)
+        elif args.target == "pcie-acs":
+            res = apply_pcie_acs_disable(dry_run=dry, revert=args.revert)
+        elif args.target == "pcie-relaxed-ordering":
+            res = apply_pcie_relaxed_ordering(dry_run=dry, revert=args.revert)
         else:
             res = plan_or_apply_kernel_flags(
                 dry_run=dry,
@@ -602,15 +735,47 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             main_cap=args.main_cap,
             worker_cap=args.worker_cap,
         )
+        if args.pl is not None:
+            if not prof.is_oc:
+                return _emit_error(ui, "--pl override cannot be combined with 'stock'.", args.json, code=2)
+            m_spec = replace(m_spec, pl_w=args.pl)
+        per_gpu_main: dict[int, Any] | None = None
+        per_gpu_worker: dict[int, Any] | None = None
+        if args.from_binning:
+            bin_map = load_binning_specs()
+            if prof.is_oc:
+                per_gpu_main = {
+                    g: replace(m_spec, gpc_mhz=bin_map[g][0], mem_mhz=bin_map[g][1])
+                    for g in main_gpus
+                    if g in bin_map
+                }
+                if w_spec and worker_gpus:
+                    per_gpu_worker = {
+                        g: replace(w_spec, gpc_mhz=bin_map[g][0], mem_mhz=bin_map[g][1])
+                        for g in worker_gpus
+                        if g in bin_map
+                    }
         warns = validate_spec(
             "main", m_spec, prof.name == "sprint", p0,
             args.allow_low_power, args.force_mem, args.force_unlocked_vf,
         )
+        if per_gpu_main:
+            for g, gs in per_gpu_main.items():
+                warns += validate_spec(
+                    f"main(G{g})", gs, prof.name == "sprint", p0,
+                    args.allow_low_power, args.force_mem, args.force_unlocked_vf,
+                )
         if w_spec and worker_gpus:
             warns += validate_spec(
                 "worker", w_spec, False, p0,
                 args.allow_low_power, args.force_mem, args.force_unlocked_vf,
             )
+            if per_gpu_worker:
+                for g, gs in per_gpu_worker.items():
+                    warns += validate_spec(
+                        f"worker(G{g})", gs, False, p0,
+                        args.allow_low_power, args.force_mem, args.force_unlocked_vf,
+                    )
         ok, msg = check_preapply_safety(st["gpus"], main_gpus, worker_gpus, prof, allow_non_3090=args.allow_non_3090)
         if not ok:
             return _emit_error(ui, msg, args.json, code=2)
@@ -630,6 +795,8 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 worker_mem=w_spec.mem_mhz if (prof.is_oc and w_spec and worker_gpus) else None,
                 main_cap=m_spec.cap_mhz if prof.is_oc else None,
                 worker_cap=w_spec.cap_mhz if (prof.is_oc and w_spec and worker_gpus) else None,
+                main_pl=args.pl if prof.is_oc else None,
+                from_binning=args.from_binning,
                 force_mem=args.force_mem,
                 allow_low_power=args.allow_low_power,
                 force_unlocked_vf=args.force_unlocked_vf,
@@ -641,9 +808,9 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 return 0
 
         if args.dry_run:
-            notes = apply_group(None, main_gpus, m_spec, dry_run=True)  # type: ignore[arg-type]
+            notes = apply_group(None, main_gpus, m_spec, dry_run=True, per_gpu_specs=per_gpu_main)
             if w_spec and worker_gpus:
-                notes += apply_group(None, worker_gpus, w_spec, dry_run=True)  # type: ignore[arg-type]
+                notes += apply_group(None, worker_gpus, w_spec, dry_run=True, per_gpu_specs=per_gpu_worker)
             print(
                 json.dumps({"dry_run": True, "profile": prof.name, "notes": notes, "warnings": warns}, indent=2)
                 if args.json
@@ -651,9 +818,9 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             )
             return 0
         with NVMLClient(all_g) as nvml:
-            notes = apply_group(nvml, main_gpus, m_spec, dry_run=False, also_pstate2=not prof.is_oc)
+            notes = apply_group(nvml, main_gpus, m_spec, dry_run=False, also_pstate2=not prof.is_oc, per_gpu_specs=per_gpu_main)
             if w_spec and worker_gpus:
-                notes += apply_group(nvml, worker_gpus, w_spec, dry_run=False, also_pstate2=not prof.is_oc)
+                notes += apply_group(nvml, worker_gpus, w_spec, dry_run=False, also_pstate2=not prof.is_oc, per_gpu_specs=per_gpu_worker)
         print(
             json.dumps({"profile": prof.name, "notes": notes, "warnings": warns}, indent=2)
             if args.json
@@ -685,7 +852,14 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             xid_s = "n/a" if res.get("new_xids") is None else str(res["new_xids"])
             if dma:
                 lines.append("")
-                lines.append(f"PCIe DMA: H2D {dma.get('h2d_gb_s', 0):.1f} GB/s  {ui.g.dot}  D2H {dma.get('d2h_gb_s', 0):.1f} GB/s  {ui.g.dot}  New Xids: {xid_s}")
+                fg = next(iter(res["gpus"]), "0")
+                bidir_s = f"  {ui.g.dot}  BiDir {dma.get('bidir_gb_s', 0):.1f} GB/s" if "bidir_gb_s" in dma else ""
+                lines.append(f"PCIe DMA (G{fg}): H2D {dma.get('h2d_gb_s', 0):.1f} GB/s  {ui.g.dot}  D2H {dma.get('d2h_gb_s', 0):.1f} GB/s{bidir_s}  {ui.g.dot}  New Xids: {xid_s}")
+            cd = res.get("counters_delta") or {}
+            if cd:
+                pr_tot = sum(v["pcie_replay_delta"] for v in cd.values() if v.get("pcie_replay_delta") is not None)
+                nl_tot = sum(v["nvlink_err_delta"] for v in cd.values() if v.get("nvlink_err_delta") is not None)
+                lines.append(f"Error deltas: PCIe replays +{pr_tot}  {ui.g.dot}  NVLink CRC/replay +{nl_tot}")
             print(ui.banner_unlocked("Hardware Benchmark Complete", lines, badge="BENCH") if xids_ok else ui.card("BENCH WARNING", lines, accent="red"))
         return 0 if xids_ok else 1
 
@@ -727,6 +901,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             gddr6x_bin=gddr6x_bin,
             api_key_env=args.api_key_env,
             out_dir=args.out_dir,
+            fan_guard=args.fan_guard,
         )
         if args.json:
             print(json.dumps(res, indent=2))
@@ -735,15 +910,47 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             lines = [f"Duration: {res['duration_s']}s  {ui.g.dot}  Avg/Peak: {res['combined_power_w']['avg']:.0f}/{res['combined_power_w']['peak']:.0f}W  {ui.g.dot}  New Xids: {xid_s}"]
             for idx, gs in res["gpus"].items():
                 j_s = f"VRAM {gs['last_5m_junc_c']:.0f}/{gs['peak_junc_c']:.0f}C" if gs["peak_junc_c"] is not None else "VRAM n/a"
-                lines.append(f"GPU {idx}: Core pk {gs['peak_core_c']}C (drift {gs['drift_last_10m_c']:+.2f}C)  {ui.g.dot}  {j_s}  {ui.g.dot}  {gs['busy_sm_mhz']:.0f} MHz")
+                brk_s = f"  {ui.g.dot}  PwrBrake {gs['hw_pwr_brake_samples']}" if gs.get("hw_pwr_brake_samples") else ""
+                lines.append(f"GPU {idx}: Core pk {gs['peak_core_c']}C (drift {gs['drift_last_10m_c']:+.2f}C)  {ui.g.dot}  {j_s}  {ui.g.dot}  {gs['busy_sm_mhz']:.0f} MHz{brk_s}")
+            for ep_n, es in (res.get("endpoints") or {}).items():
+                if es.get("ttft_med_ms") is not None:
+                    lines.append(
+                        f"EP {ep_n}: ok={es['reqs_ok']} err={es['reqs_err']}  {ui.g.dot}  TTFT {es['ttft_med_ms']}ms  "
+                        f"{ui.g.dot}  ITL {es['itl_med_ms']}/{es['itl_p99_ms']}ms (med/p99)  {ui.g.dot}  drift {es['tok_s_drift_pct']}%"
+                    )
             for reason in res.get("fail_reasons", []):
                 lines.append(ui.c("red", f"Reason: {reason}"))
             print(ui.banner_unlocked("Thermal Soak Passed", lines, badge="PASS") if res["passed"] else ui.card("THERMAL SOAK FAILED", lines, accent="red"))
         return 0 if res["passed"] else 1
 
+    if args.cmd == "env":
+        info = build_env_profile(args.engine, run_probe(gddr6x_bin=gddr6x_bin), tp=args.tp, gpus=parse_gpu_list(args.gpus))
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            lines = [f"export {k}={v}" for k, v in info["env"].items()]
+            lines.extend(f"unset {k}" for k in info["unset"])
+            if info["notes"]:
+                lines.append("")
+                lines.extend(ui.c("muted", n) for n in info["notes"])
+            print(ui.card(f"ENV PROFILE: {info['engine'].upper()} (TP={info['tp']})", lines, accent="cyan"))
+        return 0
+
+    if args.cmd == "docker-args":
+        info = build_docker_args(run_probe(gddr6x_bin=gddr6x_bin), tp=args.tp, gpus=parse_gpu_list(args.gpus))
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            lines = list(info["flags"])
+            if info["notes"]:
+                lines.append("")
+                lines.extend(ui.c("muted", n) for n in info["notes"])
+            print(ui.card(f"DOCKER ARGS (TP={info['tp']})", lines, accent="cyan"))
+        return 0
+
     if args.cmd == "comm":
         if args.action == "info":
-            print(json.dumps({"engines": ["vllm", "sglang"], "modes": ["tp2_nvlink", "tp4_hierar", "pcie_ce"]}) if args.json else _render_comm_info(ui))
+            print(json.dumps({"engines": ["vllm", "sglang"], "modes": ["tp2_nvlink", "tp4_hierar", "tp6_pair_hier", "tp8_pair_hier", "pcie_ce"]}) if args.json else _render_comm_info(ui))
             return 0
         if not args.target_dir:
             return _emit_error(ui, "--target-dir is required for install/revert.", args.json, code=1)

@@ -18,8 +18,8 @@ from typing import Any
 import urllib.request
 import uuid
 
-from frieza.profiles import detect_p0_active
-from frieza.stress import map_nvml_to_torch_devices
+from frieza.profiles import FanGuard, detect_p0_active
+from frieza.stress import _diff_hw_counters, _snapshot_hw_counters, map_nvml_to_torch_devices
 from frieza.thermals import MemoryChannels, query_gpus, read_xid_count, resolve_user_home
 
 VOCAB_CHUNK = (
@@ -105,6 +105,8 @@ def run_soak(
     gddr6x_bin: str = "",
     api_key_env: str = "",
     out_dir: str | Path = "./soak_logs",
+    fan_guard: bool = False,
+    stream: bool = True,
     print_fn=print,
 ) -> dict[str, Any]:
     if not endpoints and not standalone:
@@ -131,9 +133,21 @@ def run_soak(
             raise RuntimeError(f"Endpoint {ep['name']} ({ep['url']}) did not become healthy.")
 
     xids_before = read_xid_count()
+    cnt_before = _snapshot_hw_counters(gpu_ids) if gpu_ids else {}
     stop_evt = threading.Event()
     stats_lock = threading.Lock()
-    ep_stats = {ep["name"]: {"reqs_ok": 0, "reqs_err": 0, "prompt_toks": 0, "comp_toks": 0} for ep in ep_list}
+    ep_stats = {
+        ep["name"]: {
+            "reqs_ok": 0,
+            "reqs_err": 0,
+            "prompt_toks": 0,
+            "comp_toks": 0,
+            "ttft_ms": [],
+            "itl_ms": [],
+            "dc_samples": [],
+        }
+        for ep in ep_list
+    }
     stress_errs: list[str] = []
 
     def ep_worker(ep: dict[str, Any]) -> None:
@@ -141,27 +155,73 @@ def run_soak(
         while not stop_evt.is_set():
             step += 1
             words = ep["prefill_words"] if (step % 2 == 1) else 250
-            payload = json.dumps(
-                {
-                    "model": ep["model"],
-                    "messages": [{"role": "user", "content": make_prompt(words)}],
-                    "max_tokens": 1024,
-                    "temperature": 0.6,
-                }
-            ).encode("utf-8")
+            body_obj: dict[str, Any] = {
+                "model": ep["model"],
+                "messages": [{"role": "user", "content": make_prompt(words)}],
+                "max_tokens": 1024,
+                "temperature": 0.6,
+            }
+            if stream:
+                body_obj["stream"] = True
+                body_obj["stream_options"] = {"include_usage": True}
+            payload = json.dumps(body_obj).encode("utf-8")
             headers = {"Content-Type": "application/json"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             req = urllib.request.Request(f"{ep['url']}/v1/chat/completions", data=payload, headers=headers)
             try:
+                t0_req = time.perf_counter()
                 with urllib.request.urlopen(req, timeout=180) as r:
-                    data = json.loads(r.read().decode("utf-8"))
-                    usage = data.get("usage") or {}
-                    with stats_lock:
-                        s = ep_stats[ep["name"]]
-                        s["reqs_ok"] += 1
-                        s["prompt_toks"] += int(usage.get("prompt_tokens") or 0)
-                        s["comp_toks"] += int(usage.get("completion_tokens") or 0)
+                    if stream:
+                        t_first = None
+                        prev_t = None
+                        itls: list[float] = []
+                        usage: dict[str, Any] = {}
+                        for raw in r:
+                            line = raw.decode("utf-8", errors="replace").strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            chunk_s = line[5:].strip()
+                            if not chunk_s:
+                                continue
+                            if chunk_s == "[DONE]":
+                                break
+                            obj = json.loads(chunk_s)
+                            if obj.get("usage"):
+                                usage = obj["usage"]
+                            choices = obj.get("choices") or []
+                            if choices:
+                                delta = choices[0].get("delta") or {}
+                                piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                                if piece:
+                                    now = time.perf_counter()
+                                    if t_first is None:
+                                        t_first = now
+                                    elif prev_t is not None:
+                                        itls.append((now - prev_t) * 1000.0)
+                                    prev_t = now
+                        t_end = time.perf_counter()
+                        pt = int(usage.get("prompt_tokens") or 0)
+                        ct = int(usage.get("completion_tokens") or max(1, len(itls) + 1))
+                        ttft_val = (t_first - t0_req) * 1000.0 if t_first is not None else (t_end - t0_req) * 1000.0
+                        dec_s = max(1e-6, (t_end - t_first) if t_first is not None else (t_end - t0_req))
+                        dc_tps = max(0, ct - 1) / dec_s
+                        with stats_lock:
+                            s = ep_stats[ep["name"]]
+                            s["reqs_ok"] += 1
+                            s["prompt_toks"] += pt
+                            s["comp_toks"] += ct
+                            s["ttft_ms"].append(ttft_val)
+                            s["itl_ms"].extend(itls[-256:])
+                            s["dc_samples"].append((time.time(), dc_tps))
+                    else:
+                        data = json.loads(r.read().decode("utf-8"))
+                        usage = data.get("usage") or {}
+                        with stats_lock:
+                            s = ep_stats[ep["name"]]
+                            s["reqs_ok"] += 1
+                            s["prompt_toks"] += int(usage.get("prompt_tokens") or 0)
+                            s["comp_toks"] += int(usage.get("completion_tokens") or 0)
             except Exception:
                 with stats_lock:
                     ep_stats[ep["name"]]["reqs_err"] += 1
@@ -201,6 +261,9 @@ def run_soak(
     samples: dict[int, list[tuple[float, dict[str, Any]]]] = {}
     total_power: list[float] = []
 
+    fan_ctx = FanGuard(gpu_ids, gddr6x_bin=gddr6x_bin) if (fan_guard and gpu_ids) else None
+    if fan_ctx is not None:
+        fan_ctx.__enter__()
     try:
         with csv_path.open("w", newline="", encoding="utf-8") as cf:
             writer = csv.writer(cf)
@@ -222,6 +285,7 @@ def run_soak(
                     "pwr_cap_active",
                     "hw_therm_thr",
                     "sw_therm_thr",
+                    "hw_pwr_brake",
                 ]
             )
             next_print = min(60, duration_s)
@@ -262,6 +326,7 @@ def run_soak(
                             int(r["pwr_cap_active"]),
                             int(r["hw_therm_thr"]),
                             int(r["sw_therm_thr"]),
+                            int(r.get("hw_pwr_brake", False)),
                         ]
                     )
                     samples.setdefault(idx, []).append((elapsed, r))
@@ -309,6 +374,8 @@ def run_soak(
                 time.sleep(1.0)
     finally:
         stop_evt.set()
+        if fan_ctx is not None:
+            fan_ctx.__exit__(None, None, None)
         if channels is not None:
             channels.close()
 
@@ -317,6 +384,8 @@ def run_soak(
         t.join(timeout=5)
 
     xids_after = read_xid_count()
+    cnt_after = _snapshot_hw_counters(gpu_ids) if gpu_ids else {}
+    counters_delta = _diff_hw_counters(cnt_before, cnt_after) if gpu_ids else {}
     xid_verified = xids_before is not None and xids_after is not None
     new_xids: int | None = (xids_after - xids_before) if xid_verified else None
     fail_reasons: list[str] = []
@@ -347,6 +416,7 @@ def run_soak(
         busy = [r for _, r in arr if (r["util_pct"] or 0) >= 50]
         busy_sm = sum(r["gr_mhz"] or 0 for r in busy) / len(busy) if busy else 0.0
         therm_thr = sum(1 for _, r in arr if r["hw_therm_thr"] or r["sw_therm_thr"])
+        pwr_brake_n = sum(1 for _, r in arr if r.get("hw_pwr_brake", False))
         pwr_thr_pct = 100.0 * sum(1 for _, r in arr if r["pwr_cap_active"]) / max(1, len(arr))
 
         w_mid = [r["core_c"] for e, r in arr if actual_s - 900 <= e < actual_s - 600 and r["core_c"] is not None]
@@ -369,7 +439,35 @@ def run_soak(
             "peak_power_w": round(max(pwrs), 1) if pwrs else 0.0,
             "busy_sm_mhz": round(busy_sm, 0),
             "sw_pwr_cap_pct": round(pwr_thr_pct, 1),
+            "hw_pwr_brake_samples": pwr_brake_n,
             "thermal_throttle_samples": therm_thr,
+        }
+
+    ep_summary: dict[str, Any] = {}
+    for ep_name, st in ep_stats.items():
+        ttfts = sorted(st["ttft_ms"])
+        itls = sorted(st["itl_ms"])
+        dc_samps = st["dc_samples"]
+        drift_pct = None
+        if len(dc_samps) >= 2:
+            t_cut_first = t_start + min(600.0, actual_s * 0.5)
+            t_cut_last = (t_start + actual_s) - min(600.0, actual_s * 0.5)
+            first_vals = [v for ts_v, v in dc_samps if ts_v <= t_cut_first]
+            last_vals = [v for ts_v, v in dc_samps if ts_v >= t_cut_last]
+            if first_vals and last_vals:
+                f_med = sorted(first_vals)[len(first_vals) // 2]
+                l_med = sorted(last_vals)[len(last_vals) // 2]
+                if f_med > 0:
+                    drift_pct = round(100.0 * (l_med - f_med) / f_med, 2)
+        ep_summary[ep_name] = {
+            "reqs_ok": st["reqs_ok"],
+            "reqs_err": st["reqs_err"],
+            "prompt_toks": st["prompt_toks"],
+            "comp_toks": st["comp_toks"],
+            "ttft_med_ms": round(ttfts[len(ttfts) // 2], 1) if ttfts else None,
+            "itl_med_ms": round(itls[len(itls) // 2], 2) if itls else None,
+            "itl_p99_ms": round(itls[min(len(itls) - 1, int(0.99 * len(itls)))], 2) if itls else None,
+            "tok_s_drift_pct": drift_pct,
         }
 
     p0_active = detect_p0_active()
@@ -390,7 +488,8 @@ def run_soak(
             "avg": round(sum(total_power) / max(1, len(total_power)), 1),
             "peak": round(max(total_power, default=0.0), 1),
         },
-        "endpoints": ep_stats,
+        "endpoints": ep_summary,
+        "counters_delta": counters_delta,
         "gpus": gpu_summary,
         "csv_path": str(csv_path),
         "summary_path": str(summary_path),

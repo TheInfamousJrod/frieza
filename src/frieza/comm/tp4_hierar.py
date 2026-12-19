@@ -393,29 +393,115 @@ __global__ void ag_nvl_push_kernel(
   for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) o_peer[i] = ld_vol_v4(my_slot + i);
 }
 
+// Direct BAR1-P2P cross-pair push (zero /dev/shm host-RAM bounce when rank ^ 2 P2P is active).
+// IPC layout: flags = 3 * MAXB * 128 bytes (f0, f1, f_remote);
+// data = [0..2*cap) intra-pair in, [2*cap..4*cap) intra-pair out, [4*cap..4*cap+2*rm_cap) cross-pair in.
+template <typename T>
+__global__ void hier2_bar1_kernel(
+    const T* __restrict__ inp, T* __restrict__ outp, int64_t n,
+    char* __restrict__ my_ipc, char* __restrict__ pr_ipc, char* __restrict__ rm_ipc,
+    int64_t cap, int64_t rm_cap, int rank, unsigned* __restrict__ seq) {
+  const int b = blockIdx.x, nb = gridDim.x;
+  const int64_t nvec = (n * (int64_t)sizeof(T)) >> 4;
+  const int64_t half = nvec >> 1;
+  const int is_odd = rank & 1;
+  const int64_t h_lo = is_odd ? half : 0, h_hi = is_odd ? nvec : half;
+  const int64_t per = (h_hi - h_lo + nb - 1) / nb;
+  const int64_t lo = h_lo + b * per, hi = min(h_hi, lo + per);
+  const int64_t peer_lo = is_odd ? 0 : half, peer_hi = is_odd ? half : nvec;
+  const int64_t p_per = (peer_hi - peer_lo + nb - 1) / nb;
+  const int64_t p_lo = peer_lo + b * p_per, p_hi = min(peer_hi, p_lo + p_per);
+
+  __shared__ unsigned s;
+  if (threadIdx.x == 0) { s = seq[b] + 1; seq[b] = s; }
+  __syncthreads();
+  const unsigned my = s;
+  const int par = (int)(my & 1u);
+
+  const int64_t ipc_fb = 3 * MAXB * 128;
+  unsigned* my_f0 = reinterpret_cast<unsigned*>(my_ipc) + b * 32;
+  unsigned* pr_f0 = reinterpret_cast<unsigned*>(pr_ipc) + b * 32;
+  unsigned* my_f1 = reinterpret_cast<unsigned*>(my_ipc) + (MAXB + b) * 32;
+  unsigned* pr_f1 = reinterpret_cast<unsigned*>(pr_ipc) + (MAXB + b) * 32;
+  unsigned* my_fr = reinterpret_cast<unsigned*>(my_ipc) + (2 * MAXB + b) * 32;
+  unsigned* rm_fr = reinterpret_cast<unsigned*>(rm_ipc) + (2 * MAXB + b) * 32;
+
+  const uint4* my_in  = reinterpret_cast<const uint4*>(my_ipc + ipc_fb + par * cap);
+  uint4* pr_in        = reinterpret_cast<uint4*>(pr_ipc + ipc_fb + par * cap);
+  const uint4* my_out = reinterpret_cast<const uint4*>(my_ipc + ipc_fb + 2 * cap + par * cap);
+  uint4* pr_out       = reinterpret_cast<uint4*>(pr_ipc + ipc_fb + 2 * cap + par * cap);
+  const uint4* my_rm  = reinterpret_cast<const uint4*>(my_ipc + ipc_fb + 4 * cap + par * rm_cap);
+  uint4* rm_dst       = reinterpret_cast<uint4*>(rm_ipc + ipc_fb + 4 * cap + par * rm_cap);
+
+  const uint4* d = reinterpret_cast<const uint4*>(inp);
+  uint4* o = reinterpret_cast<uint4*>(outp);
+
+  for (int64_t i = p_lo + threadIdx.x; i < p_hi; i += blockDim.x) pr_in[i] = d[i];
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    st_rel_sys_u32(pr_f0, my);
+    while (ld_acq_sys_u32(my_f0) - my > 0x7fffffffu) {}
+  }
+  __syncthreads();
+
+  uint4 reg_s01[8];
+  int rcnt = 0;
+  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+    uint4 s01 = add_v4<T>(d[i], ld_vol_v4(my_in + i));
+    rm_dst[i - h_lo] = s01;
+    if (rcnt < 8) reg_s01[rcnt] = s01;
+    ++rcnt;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    st_rel_sys_u32(rm_fr, my);
+    while (ld_acq_sys_u32(my_fr) - my > 0x7fffffffu) {}
+  }
+  __syncthreads();
+
+  int idx = 0;
+  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+    uint4 s01 = (idx < 8) ? reg_s01[idx] : add_v4<T>(d[i], ld_vol_v4(my_in + i));
+    ++idx;
+    uint4 tot = add_v4<T>(s01, ld_vol_v4(my_rm + (i - h_lo)));
+    o[i] = tot;
+    pr_out[i] = tot;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    st_rel_sys_u32(pr_f1, my);
+    while (ld_acq_sys_u32(my_f1) - my > 0x7fffffffu) {}
+  }
+  __syncthreads();
+  for (int64_t i = p_lo + threadIdx.x; i < p_hi; i += blockDim.x) o[i] = ld_vol_v4(my_out + i);
+}
+
 struct CEState {
   cudaStream_t s_d2h = nullptr, s_h2d = nullptr;
   cudaEvent_t ev_s1 = nullptr, ev_d2h = nullptr, ev_h2d = nullptr;
   int dev = -1;
 };
-static CEState g_ce;
+static CEState g_ce[16];
 
 void init_ce_state(int dev) {
-  if (g_ce.dev == dev && g_ce.s_d2h != nullptr) return;
+  TORCH_CHECK(dev >= 0 && dev < 16, "CE device index out of range: ", dev);
+  if (g_ce[dev].dev == dev && g_ce[dev].s_d2h != nullptr) return;
   c10::cuda::CUDAGuard guard(dev);
   int lo_p = 0, hi_p = 0;
   cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
-  cudaStreamCreateWithPriority(&g_ce.s_d2h, cudaStreamNonBlocking, hi_p);
-  cudaStreamCreateWithPriority(&g_ce.s_h2d, cudaStreamNonBlocking, lo_p);
-  cudaEventCreateWithFlags(&g_ce.ev_s1, cudaEventDisableTiming);
-  cudaEventCreateWithFlags(&g_ce.ev_d2h, cudaEventDisableTiming);
-  cudaEventCreateWithFlags(&g_ce.ev_h2d, cudaEventDisableTiming);
-  g_ce.dev = dev;
+  cudaStreamCreateWithPriority(&g_ce[dev].s_d2h, cudaStreamNonBlocking, hi_p);
+  cudaStreamCreateWithPriority(&g_ce[dev].s_h2d, cudaStreamNonBlocking, lo_p);
+  cudaEventCreateWithFlags(&g_ce[dev].ev_s1, cudaEventDisableTiming);
+  cudaEventCreateWithFlags(&g_ce[dev].ev_d2h, cudaEventDisableTiming);
+  cudaEventCreateWithFlags(&g_ce[dev].ev_h2d, cudaEventDisableTiming);
+  g_ce[dev].dev = dev;
 }
 
 // Dispatch wrappers
 void run_hostar4_nvlink(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
                         int64_t host_ptr, int64_t cap, int64_t rank, torch::Tensor seq, int64_t blocks) {
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "hostar4 buffer overflow prevented: ", nbytes);
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -436,6 +522,8 @@ void run_hostar4_nvlink(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, in
 void run_hier2_small(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
                      int64_t host_ptr, int64_t cap, int64_t host_cap, int64_t rank,
                      torch::Tensor seq, int64_t blocks) {
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && ((nbytes + 1) / 2) <= host_cap && (nbytes % 16 == 0), "hier2_small buffer overflow prevented: ", nbytes);
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -453,12 +541,37 @@ void run_hier2_small(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64
         (char*)my_ipc, (char*)pr_ipc, (char*)host_ptr, cap, host_cap, (int)rank, sp);
 }
 
+void run_hier2_bar1(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
+                    int64_t rm_ipc, int64_t cap, int64_t rm_cap, int64_t rank,
+                    torch::Tensor seq, int64_t blocks) {
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && ((nbytes + 1) / 2) <= rm_cap && (nbytes % 16 == 0), "hier2_bar1 buffer overflow prevented: ", nbytes);
+  c10::cuda::CUDAGuard g(inp.device());
+  auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
+  auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
+  if (inp.scalar_type() == torch::kBFloat16)
+    hier2_bar1_kernel<__nv_bfloat16><<<blocks, 256, 0, s>>>(
+        (const __nv_bfloat16*)inp.data_ptr(), (__nv_bfloat16*)out.data_ptr(), inp.numel(),
+        (char*)my_ipc, (char*)pr_ipc, (char*)rm_ipc, cap, rm_cap, (int)rank, sp);
+  else if (inp.scalar_type() == torch::kFloat16)
+    hier2_bar1_kernel<__half><<<blocks, 256, 0, s>>>(
+        (const __half*)inp.data_ptr(), (__half*)out.data_ptr(), inp.numel(),
+        (char*)my_ipc, (char*)pr_ipc, (char*)rm_ipc, cap, rm_cap, (int)rank, sp);
+  else
+    hier2_bar1_kernel<float><<<blocks, 256, 0, s>>>(
+        inp.data_ptr<float>(), out.data_ptr<float>(), inp.numel(),
+        (char*)my_ipc, (char*)pr_ipc, (char*)rm_ipc, cap, rm_cap, (int)rank, sp);
+}
+
 void run_hierar4_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
                     int64_t my_ipc_ptr, int64_t peer_ipc_ptr, int64_t host_ptr,
                     int64_t cap, int64_t host_cap, int64_t rank, int64_t my_seq,
                     int64_t num_chunks, int64_t blocks) {
   int dev = inp.device().index();
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && ((nbytes + 1) / 2) <= host_cap && (nbytes % 16 == 0), "hierar4_ce buffer overflow prevented: ", nbytes);
   init_ce_state(dev);
+  CEState& st = g_ce[dev];
   c10::cuda::CUDAGuard guard(dev);
   auto ms = c10::cuda::getCurrentCUDAStream(dev).stream();
 
@@ -486,9 +599,9 @@ void run_hierar4_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
     hier_ce_stage1_kernel<float><<<blocks, 256, 0, ms>>>(
         inp.data_ptr<float>(), n, my_ipc, pr_ipc, cap, (int)rank, my);
 
-  cudaEventRecord(g_ce.ev_s1, ms);
-  cudaStreamWaitEvent(g_ce.s_d2h, g_ce.ev_s1, 0);
-  cudaStreamWaitEvent(g_ce.s_h2d, g_ce.ev_s1, 0);
+  cudaEventRecord(st.ev_s1, ms);
+  cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
+  cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
 
   const int64_t ipc_fb = 2 * MAXB * 128;
   char* my_out_half = my_ipc + ipc_fb + 2 * cap + par * cap + h_lo_bytes;
@@ -504,15 +617,15 @@ void run_hierar4_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
     int64_t off = c * c_bytes;
     int64_t len = (c == P - 1) ? (my_bytes - off) : min(c_bytes, my_bytes - off);
     if (len <= 0) break;
-    cudaMemcpyAsync(h_mine + off, my_out_half + off, len, cudaMemcpyDeviceToHost, g_ce.s_d2h);
-    ce_set_flag_kernel<<<1, 1, 0, g_ce.s_d2h>>>(h_flags + (rank * MAXB + c) * 32, my);
-    ce_wait_flag_kernel<<<1, 1, 0, g_ce.s_h2d>>>(h_flags + (remote * MAXB + c) * 32, my);
-    cudaMemcpyAsync(my_rem_ptr + off, h_remote + off, len, cudaMemcpyHostToDevice, g_ce.s_h2d);
+    cudaMemcpyAsync(h_mine + off, my_out_half + off, len, cudaMemcpyDeviceToHost, st.s_d2h);
+    ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(h_flags + (rank * MAXB + c) * 32, my);
+    ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(h_flags + (remote * MAXB + c) * 32, my);
+    cudaMemcpyAsync(my_rem_ptr + off, h_remote + off, len, cudaMemcpyHostToDevice, st.s_h2d);
   }
-  cudaEventRecord(g_ce.ev_d2h, g_ce.s_d2h);
-  cudaEventRecord(g_ce.ev_h2d, g_ce.s_h2d);
-  cudaStreamWaitEvent(ms, g_ce.ev_h2d, 0);
-  cudaStreamWaitEvent(ms, g_ce.ev_d2h, 0);
+  cudaEventRecord(st.ev_d2h, st.s_d2h);
+  cudaEventRecord(st.ev_h2d, st.s_h2d);
+  cudaStreamWaitEvent(ms, st.ev_h2d, 0);
+  cudaStreamWaitEvent(ms, st.ev_d2h, 0);
 
   const uint4* rem_v4 = reinterpret_cast<const uint4*>(rem_buf.data_ptr());
   if (inp.scalar_type() == torch::kBFloat16)
@@ -528,6 +641,8 @@ void run_hierar4_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
 
 void run_hostag4_nvlink(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
                         int64_t host_ptr, int64_t cap, int64_t rank, torch::Tensor seq, int64_t blocks) {
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "hostag4 buffer overflow prevented: ", nbytes);
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -548,10 +663,12 @@ void run_hostag4_nvlink(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, in
 void run_hostag4_ce(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
                     int64_t host_ptr, int64_t cap, int64_t rank, int64_t seq, int64_t chunks) {
   int dev = inp.device().index();
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "hostag4_ce buffer overflow prevented: ", nbytes);
   init_ce_state(dev);
+  CEState& st = g_ce[dev];
   c10::cuda::CUDAGuard g(dev);
   auto ms = c10::cuda::getCurrentCUDAStream(dev).stream();
-  int64_t nbytes = inp.numel() * inp.element_size();
   unsigned my = (unsigned)seq;
   int par = (int)(my & 1u);
   int rem0 = (int)(rank ^ 2), rem1 = (int)(rank ^ 3);
@@ -565,9 +682,9 @@ void run_hostag4_ce(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_
   const char* src = (const char*)inp.data_ptr();
   char* dst = (char*)out.data_ptr();
 
-  cudaEventRecord(g_ce.ev_s1, ms);
-  cudaStreamWaitEvent(g_ce.s_d2h, g_ce.ev_s1, 0);
-  cudaStreamWaitEvent(g_ce.s_h2d, g_ce.ev_s1, 0);
+  cudaEventRecord(st.ev_s1, ms);
+  cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
+  cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
 
   ag_nvl_push_kernel<<<16, 256, 0, ms>>>(src, dst, nbytes, (char*)my_ipc, (char*)pr_ipc, cap, (int)rank, my);
 
@@ -577,17 +694,17 @@ void run_hostag4_ce(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_
     int64_t off = c * cbytes;
     int64_t len = (c == P - 1) ? (nbytes - off) : min(cbytes, nbytes - off);
     if (len <= 0) break;
-    cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, g_ce.s_d2h);
-    ce_set_flag_kernel<<<1, 1, 0, g_ce.s_d2h>>>(h_flags + (rank * MAXB + c) * 32, my);
-    ce_wait_flag_kernel<<<1, 1, 0, g_ce.s_h2d>>>(h_flags + (rem0 * MAXB + c) * 32, my);
-    cudaMemcpyAsync(dst + rem0 * nbytes + off, h_r0 + off, len, cudaMemcpyHostToDevice, g_ce.s_h2d);
-    ce_wait_flag_kernel<<<1, 1, 0, g_ce.s_h2d>>>(h_flags + (rem1 * MAXB + c) * 32, my);
-    cudaMemcpyAsync(dst + rem1 * nbytes + off, h_r1 + off, len, cudaMemcpyHostToDevice, g_ce.s_h2d);
+    cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, st.s_d2h);
+    ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(h_flags + (rank * MAXB + c) * 32, my);
+    ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(h_flags + (rem0 * MAXB + c) * 32, my);
+    cudaMemcpyAsync(dst + rem0 * nbytes + off, h_r0 + off, len, cudaMemcpyHostToDevice, st.s_h2d);
+    ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(h_flags + (rem1 * MAXB + c) * 32, my);
+    cudaMemcpyAsync(dst + rem1 * nbytes + off, h_r1 + off, len, cudaMemcpyHostToDevice, st.s_h2d);
   }
-  cudaEventRecord(g_ce.ev_d2h, g_ce.s_d2h);
-  cudaEventRecord(g_ce.ev_h2d, g_ce.s_h2d);
-  cudaStreamWaitEvent(ms, g_ce.ev_h2d, 0);
-  cudaStreamWaitEvent(ms, g_ce.ev_d2h, 0);
+  cudaEventRecord(st.ev_d2h, st.s_d2h);
+  cudaEventRecord(st.ev_h2d, st.s_h2d);
+  cudaStreamWaitEvent(ms, st.ev_h2d, 0);
+  cudaStreamWaitEvent(ms, st.ev_d2h, 0);
 }
 
 int64_t alloc_ipc_raw(int64_t nbytes, int64_t dev) {
@@ -622,7 +739,7 @@ void enable_p2p(int64_t dev, int64_t peer) {
   cudaDeviceCanAccessPeer(&can, (int)dev, (int)peer);
   if (can) {
     auto err = cudaDeviceEnablePeerAccess((int)peer, 0);
-    if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+    if (err != cudaSuccess) cudaGetLastError();
   }
 }
 """
@@ -633,6 +750,7 @@ CPP_SRC = r"""
 #include <torch/extension.h>
 void run_hostar4_nvlink(torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, torch::Tensor, int64_t);
 void run_hier2_small(torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, torch::Tensor, int64_t);
+void run_hier2_bar1(torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, torch::Tensor, int64_t);
 void run_hierar4_ce(torch::Tensor, torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 void run_hostag4_nvlink(torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, torch::Tensor, int64_t);
 void run_hostag4_ce(torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
@@ -650,7 +768,7 @@ def _ext(clear_lock: bool = False, tag: str = ""):
     if _MOD is None:
         maj, min_ = torch.cuda.get_device_capability()
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{maj}.{min_}"
-        bdir = os.environ.get("HOSTAR_BUILD_DIR", os.path.expanduser("~/.cache/frieza_tp4_hierar_v3_build"))
+        bdir = os.environ.get("HOSTAR_BUILD_DIR", os.path.expanduser("~/.cache/frieza_tp4_hierar_v4_build"))
         if tag:
             bdir = f"{bdir}_{tag}"
         os.makedirs(bdir, exist_ok=True)
@@ -660,12 +778,13 @@ def _ext(clear_lock: bool = False, tag: str = ""):
             except OSError:
                 pass
         _MOD = load_inline(
-            name="tp4_hierar_ext_v3",
+            name="tp4_hierar_ext_v4",
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
             functions=[
                 "run_hostar4_nvlink",
                 "run_hier2_small",
+                "run_hier2_bar1",
                 "run_hierar4_ce",
                 "run_hostag4_nvlink",
                 "run_hostag4_ce",
@@ -674,11 +793,54 @@ def _ext(clear_lock: bool = False, tag: str = ""):
                 "open_ipc_handle",
                 "enable_p2p",
             ],
-            extra_cuda_cflags=["-O3", "--use_fast_math"],
+            extra_cuda_cflags=["-O3"],
             build_directory=bdir,
             verbose=False,
         )
     return _MOD
+
+
+def _madvise_hugepages(ptr: int, size: int) -> None:
+    """Best-effort 2 MiB THP hint on /dev/shm buffers prior to cudaHostRegister."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.madvise.restype = ctypes.c_int
+        align = 2 * 1024 * 1024
+        al = (ptr + align - 1) & ~(align - 1)
+        alen = (ptr + size - al) & ~(align - 1)
+        if alen >= align:
+            libc.madvise(al, alen, 14)  # MADV_HUGEPAGE
+            libc.madvise(al, alen, 25)  # MADV_COLLAPSE (best-effort on Linux 6.1+)
+    except Exception:
+        pass
+
+
+def _nvml_is_nvlink_pair(dev_a: int, dev_b: int) -> bool | None:
+    """Return True if CUDA visible devices dev_a/dev_b share a physical NVLink bridge."""
+    try:
+        pa = torch.cuda.get_device_properties(dev_a)
+        pb = torch.cuda.get_device_properties(dev_b)
+        bdf_a = f"{int(pa.pci_domain_id):04x}:{int(pa.pci_bus_id):02x}:{int(pa.pci_device_id):02x}.0".encode()
+        bdf_b = f"{int(pb.pci_domain_id):04x}:{int(pb.pci_bus_id):02x}:{int(pb.pci_device_id):02x}.0".encode()
+        lib = ctypes.CDLL("libnvidia-ml.so.1")
+        if lib.nvmlInit_v2() != 0:
+            return None
+        try:
+            ha, hb = ctypes.c_void_p(), ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByPciBusId_v2(bdf_a, ctypes.byref(ha)) != 0:
+                return None
+            if lib.nvmlDeviceGetHandleByPciBusId_v2(bdf_b, ctypes.byref(hb)) != 0:
+                return None
+            st = ctypes.c_int(-1)
+            # NVML_P2P_CAPS_INDEX_NVLINK == 2, NVML_P2P_STATUS_OK == 0
+            if lib.nvmlDeviceGetP2PStatus(ha, hb, 2, ctypes.byref(st)) != 0:
+                return None
+            return st.value == 0
+        finally:
+            lib.nvmlShutdown()
+    except Exception:
+        return None
 
 
 class TP4HierAllReduce:
@@ -724,17 +886,37 @@ class TP4HierAllReduce:
             0,
             min(_env_int("VLLM_TP4_AG_CE_MIN_BYTES", "SGLANG_TP4_AG_CE_MIN_BYTES", 262144), max_ag_sm_bytes),
         )
+        self.enable_bar1 = _env_flag("VLLM_TP4_BAR1", "SGLANG_TP4_BAR1", "1")
+        self.bar1_max_bytes = max(
+            0,
+            min(
+                _env_int("VLLM_TP4_BAR1_MAX_BYTES", "SGLANG_TP4_BAR1_MAX_BYTES", 20 * 1024 * 1024),
+                20 * 1024 * 1024,
+            ),
+        )
+        self.force_ag = _env_flag("VLLM_TP4_AG_FORCE", "SGLANG_TP4_AG_FORCE", "0")
         self.enable_hier = _env_flag("VLLM_TP4_HIER", "SGLANG_TP4_HIER", "1")
         self.enable_hier2sm = _env_flag("VLLM_TP4_HIER2SM", "SGLANG_TP4_HIER2SM", "1")
         self.enable_ce = _env_flag("VLLM_TP4_HIER_CE", "SGLANG_TP4_HIER_CE", "1")
         self.enable_direct = _env_flag("VLLM_TP4_DIRECT", "SGLANG_TP4_DIRECT", "1")
         self.enable_ag = _env_flag("VLLM_TP4_AG", "SGLANG_TP4_AG", "1")
         self.enable_ag_ce = _env_flag("VLLM_TP4_AG_CE", "SGLANG_TP4_AG_CE", "1")
+        max_conn = int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
+        if max_conn < 4 and (self.enable_ce or self.enable_ag_ce):
+            self.enable_ce = False
+            self.enable_ag_ce = False
+            if rank == 0:
+                print(
+                    f"[frieza] CUDA_DEVICE_MAX_CONNECTIONS={max_conn} < 4: disabling multi-stream CE paths to avoid deadlock.",
+                    flush=True,
+                )
 
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         devs = [None] * 4
         dist.all_gather_object(devs, dev_idx, group=group)
         peer_dev_idx = devs[self.pair_peer]
+        self.remote_peer = rank ^ 2
+        remote_dev_idx = devs[self.remote_peer]
         stage_tag = "g" + "_".join(str(d) for d in sorted(devs))
 
         if rank == 0:
@@ -745,11 +927,24 @@ class TP4HierAllReduce:
         dist.barrier(group=group)
 
         local_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, peer_dev_idx))
+        local_cross_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, remote_dev_idx))
         p2p_flags = [False] * 4
+        cross_flags = [False] * 4
         dist.all_gather_object(p2p_flags, local_p2p, group=group)
+        dist.all_gather_object(cross_flags, local_cross_p2p, group=group)
         self.has_pair_p2p = all(p2p_flags)
+        self.has_cross_p2p = self.has_pair_p2p and all(cross_flags)
+        self.pair_is_nvlink = _nvml_is_nvlink_pair(dev_idx, peer_dev_idx)
+        if rank == 0 and self.pair_is_nvlink is False:
+            print(
+                "[frieza] TP4 pair (0,1) does not share a physical NVLink bridge; "
+                "set CUDA_DEVICE_ORDER=PCI_BUS_ID and list NVLink pairs adjacent (e.g. 0,5,7,8).",
+                flush=True,
+            )
         if self.has_pair_p2p:
             ext.enable_p2p(dev_idx, peer_dev_idx)
+        if self.has_cross_p2p:
+            ext.enable_p2p(dev_idx, remote_dev_idx)
 
         tag = [f"tp4_v3_{os.getpid()}_{rank}"]
         tags = [None] * 4
@@ -757,8 +952,9 @@ class TP4HierAllReduce:
         base_name = tags[0]
 
         def _setup_shm(suffix, cap_bytes):
+            align_2m = 2 * 1024 * 1024
             size = 4 * 128 * 128 + 4 * 2 * cap_bytes
-            size = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+            size = (size + align_2m - 1) // align_2m * align_2m
             path = f"/dev/shm/{base_name}_{suffix}"
             if rank == 0:
                 with open(path, "wb") as f:
@@ -779,6 +975,7 @@ class TP4HierAllReduce:
                 except OSError:
                     pass
             ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            _madvise_hugepages(ptr, size)
             err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
             if int(err) != 0:
                 mm.close()
@@ -787,17 +984,33 @@ class TP4HierAllReduce:
 
         self.host_cap_sm = ((max_small_bytes // 2) + 4095) // 4096 * 4096
         self.host_cap_hier = ((max_hier_bytes // 2) + 4095) // 4096 * 4096
+        self.b1_sm_cap = 262144
+        self.b1_md_cap = 4 * 1024 * 1024
+        self.b1_lg_cap = 20 * 1024 * 1024
+        self.b1_sm_rm_cap = ((self.b1_sm_cap // 2) + 4095) // 4096 * 4096
+        self.b1_md_rm_cap = ((self.b1_md_cap // 2) + 4095) // 4096 * 4096
+        self.b1_lg_rm_cap = ((self.b1_lg_cap // 2) + 4095) // 4096 * 4096
 
-        self._mm_dir, self.ptr_dir = _setup_shm("dir", max_small_bytes)
-        self._mm_h2sm, self.ptr_h2sm = _setup_shm("h2sm", self.host_cap_sm)
-        self._mm_hier_sm, self.ptr_hier_sm = _setup_shm("hsm", self.host_cap_hier)
-        self._mm_ce, self.ptr_ce = _setup_shm("ce", self.host_cap_hier)
-        self._mm_ag, self.ptr_ag = _setup_shm("ag", max_ag_sm_bytes)
-        self._mm_agce, self.ptr_agce = _setup_shm("agce", max_ag_ce_bytes)
+        self._use_bar1_only = bool(self.has_cross_p2p and self.enable_bar1 and not self.force_ag)
+        if self._use_bar1_only:
+            self._mm_dir = self._mm_h2sm = self._mm_hier_sm = None
+            self._mm_ce = self._mm_ag = self._mm_agce = None
+            self.ptr_dir = self.ptr_h2sm = self.ptr_hier_sm = 0
+            self.ptr_ce = self.ptr_ag = self.ptr_agce = 0
+        else:
+            self._mm_dir, self.ptr_dir = _setup_shm("dir", max_small_bytes)
+            self._mm_h2sm, self.ptr_h2sm = _setup_shm("h2sm", self.host_cap_sm)
+            self._mm_hier_sm, self.ptr_hier_sm = _setup_shm("hsm", self.host_cap_hier)
+            self._mm_ce, self.ptr_ce = _setup_shm("ce", self.host_cap_hier)
+            self._mm_ag, self.ptr_ag = _setup_shm("ag", max_ag_sm_bytes)
+            self._mm_agce, self.ptr_agce = _setup_shm("agce", max_ag_ce_bytes)
 
         self.seq_dir = torch.zeros(128, dtype=torch.int32, device=device)
         self.seq_h2sm = torch.zeros(128, dtype=torch.int32, device=device)
         self.seq_hier_sm = torch.zeros(128, dtype=torch.int32, device=device)
+        self.seq_b1_sm = torch.zeros(128, dtype=torch.int32, device=device)
+        self.seq_b1_md = torch.zeros(128, dtype=torch.int32, device=device)
+        self.seq_b1_lg = torch.zeros(128, dtype=torch.int32, device=device)
         self.seq_ag = torch.zeros(128, dtype=torch.int32, device=device)
         self._ce_seq = 0
         self._agce_seq = 0
@@ -807,28 +1020,44 @@ class TP4HierAllReduce:
         self.my_ipc_ce = self.pr_ipc_ce = 0
         self.my_ipc_ag = self.pr_ipc_ag = 0
         self.my_ipc_agce = self.pr_ipc_agce = 0
+        self.my_b1_sm = self.pr_b1_sm = self.rm_b1_sm = 0
+        self.my_b1_md = self.pr_b1_md = self.rm_b1_md = 0
+        self.my_b1_lg = self.pr_b1_lg = self.rm_b1_lg = 0
         self._rem_buf = None
         if self.has_pair_p2p:
             def _align(x): return (x + 4095) // 4096 * 4096
-            sz_dir  = _align(128 * 128 + 2 * max_small_bytes)
-            sz_sm   = _align(2 * 128 * 128 + 4 * max_small_bytes)
-            sz_ce   = _align(2 * 128 * 128 + 4 * max_hier_bytes)
-            sz_ag   = _align(128 * 128 + 2 * max_ag_sm_bytes)
-            sz_agce = _align(128 * 128 + 2 * max_ag_ce_bytes)
-            total_ipc = sz_dir + sz_sm + sz_ce + sz_ag + sz_agce
+            if self._use_bar1_only:
+                sz_dir = sz_sm = sz_ce = sz_ag = sz_agce = 0
+            else:
+                sz_dir  = _align(128 * 128 + 2 * max_small_bytes)
+                sz_sm   = _align(2 * 128 * 128 + 4 * max_small_bytes)
+                sz_ce   = _align(2 * 128 * 128 + 4 * max_hier_bytes)
+                sz_ag   = _align(128 * 128 + 2 * max_ag_sm_bytes)
+                sz_agce = _align(128 * 128 + 2 * max_ag_ce_bytes)
+            sz_b1_sm = _align(3 * 128 * 128 + 4 * self.b1_sm_cap + 2 * self.b1_sm_rm_cap) if self.has_cross_p2p else 0
+            sz_b1_md = _align(3 * 128 * 128 + 4 * self.b1_md_cap + 2 * self.b1_md_rm_cap) if self.has_cross_p2p else 0
+            sz_b1_lg = _align(3 * 128 * 128 + 4 * self.b1_lg_cap + 2 * self.b1_lg_rm_cap) if self.has_cross_p2p else 0
+            total_ipc = sz_dir + sz_sm + sz_ce + sz_ag + sz_agce + sz_b1_sm + sz_b1_md + sz_b1_lg
             my_base = ext.alloc_ipc_raw(total_ipc, dev_idx)
             hs = [None] * 4
             dist.all_gather_object(hs, bytes(ext.get_ipc_handle(my_base)), group=group)
             pr_base = ext.open_ipc_handle(list(hs[self.pair_peer]), dev_idx)
+            rm_base = ext.open_ipc_handle(list(hs[self.remote_peer]), dev_idx) if self.has_cross_p2p else 0
             dist.barrier(group=group)
             self._ipc_base_ptr = my_base
             off = 0
-            self.my_ipc_dir,  self.pr_ipc_dir  = my_base + off, pr_base + off; off += sz_dir
-            self.my_ipc_sm,   self.pr_ipc_sm   = my_base + off, pr_base + off; off += sz_sm
-            self.my_ipc_ce,   self.pr_ipc_ce   = my_base + off, pr_base + off; off += sz_ce
-            self.my_ipc_ag,   self.pr_ipc_ag   = my_base + off, pr_base + off; off += sz_ag
-            self.my_ipc_agce, self.pr_ipc_agce = my_base + off, pr_base + off
-            self._rem_buf = torch.empty(self.host_cap_hier, dtype=torch.uint8, device=device)
+            if not self._use_bar1_only:
+                self.my_ipc_dir,  self.pr_ipc_dir  = my_base + off, pr_base + off; off += sz_dir
+                self.my_ipc_sm,   self.pr_ipc_sm   = my_base + off, pr_base + off; off += sz_sm
+                self.my_ipc_ce,   self.pr_ipc_ce   = my_base + off, pr_base + off; off += sz_ce
+                self.my_ipc_ag,   self.pr_ipc_ag   = my_base + off, pr_base + off; off += sz_ag
+                self.my_ipc_agce, self.pr_ipc_agce = my_base + off, pr_base + off; off += sz_agce
+            if self.has_cross_p2p:
+                self.my_b1_sm, self.pr_b1_sm, self.rm_b1_sm = my_base + off, pr_base + off, rm_base + off; off += sz_b1_sm
+                self.my_b1_md, self.pr_b1_md, self.rm_b1_md = my_base + off, pr_base + off, rm_base + off; off += sz_b1_md
+                self.my_b1_lg, self.pr_b1_lg, self.rm_b1_lg = my_base + off, pr_base + off, rm_base + off
+            if not self._use_bar1_only:
+                self._rem_buf = torch.empty(self.host_cap_hier, dtype=torch.uint8, device=device)
 
         self.blocks_dir = _env_int("VLLM_TP4_BLOCKS_DIR", "SGLANG_TP4_BLOCKS_DIR", 4)
         self.blocks_h2sm = _env_int("VLLM_TP4_BLOCKS_H2SM", "SGLANG_TP4_BLOCKS_H2SM", 2)
@@ -843,6 +1072,8 @@ class TP4HierAllReduce:
         nbytes = x.numel() * x.element_size()
         if nbytes == 0 or nbytes % 16 != 0:
             return False
+        if self.has_cross_p2p and self.enable_bar1:
+            return nbytes >= 32 and nbytes <= self.bar1_max_bytes
         if nbytes <= self.max_small_bytes and (self.enable_hier2sm or self.enable_direct):
             return True
         capturing = False
@@ -860,6 +1091,27 @@ class TP4HierAllReduce:
         ext = _ext()
         nbytes = x.numel() * x.element_size()
         out = torch.empty_like(x)
+
+        if self.has_cross_p2p and self.enable_bar1 and nbytes >= 32 and nbytes <= self.bar1_max_bytes:
+            if nbytes <= self.b1_sm_cap:
+                ext.run_hier2_bar1(
+                    x, out, self.my_b1_sm, self.pr_b1_sm, self.rm_b1_sm,
+                    self.b1_sm_cap, self.b1_sm_rm_cap, self.rank, self.seq_b1_sm, 8,
+                )
+            elif nbytes <= self.b1_md_cap:
+                ext.run_hier2_bar1(
+                    x, out, self.my_b1_md, self.pr_b1_md, self.rm_b1_md,
+                    self.b1_md_cap, self.b1_md_rm_cap, self.rank, self.seq_b1_md, 32,
+                )
+            else:
+                ext.run_hier2_bar1(
+                    x, out, self.my_b1_lg, self.pr_b1_lg, self.rm_b1_lg,
+                    self.b1_lg_cap, self.b1_lg_rm_cap, self.rank, self.seq_b1_lg, 64,
+                )
+            return out
+
+        if self._use_bar1_only:
+            raise ValueError("Tensor size outside BAR1-only range; check eligible_ar(x) first.")
 
         if nbytes <= self.max_small_bytes:
             if self.enable_hier2sm and nbytes >= 32:
@@ -900,6 +1152,9 @@ class TP4HierAllReduce:
     def eligible_ag(self, x: torch.Tensor) -> bool:
         if not self.enable_ag or not self.has_pair_p2p or not x.is_cuda or not x.is_contiguous():
             return False
+        # With full BAR1-P2P, NCCL_P2P_LEVEL=SYS beats /dev/shm AllGather across tested sizes.
+        if self.has_cross_p2p and not self.force_ag:
+            return False
         if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
             return False
         nbytes = x.numel() * x.element_size()
@@ -914,10 +1169,15 @@ class TP4HierAllReduce:
             return nbytes <= self.max_ag_ce_bytes
         return nbytes <= self.max_ag_sm_bytes
 
-    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
+    def all_gather(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         ext = _ext()
         nbytes = x.numel() * x.element_size()
-        out = torch.empty((4,) + tuple(x.shape), dtype=x.dtype, device=x.device)
+        if out is None:
+            dst = torch.empty((4,) + tuple(x.shape), dtype=x.dtype, device=x.device)
+        else:
+            if not (out.is_contiguous() and out.dtype == x.dtype and out.device == x.device and out.numel() == 4 * x.numel()):
+                raise ValueError("Invalid pre-allocated out tensor for TP4 all_gather")
+            dst = out
         capturing = False
         try:
             capturing = torch.cuda.is_current_stream_capturing()
@@ -927,12 +1187,12 @@ class TP4HierAllReduce:
             self._agce_seq += 1
             chunks = 1 if nbytes <= 3 * 1024 * 1024 else 2
             ext.run_hostag4_ce(
-                x, out, self.my_ipc_agce, self.pr_ipc_agce, self.ptr_agce,
+                x, dst, self.my_ipc_agce, self.pr_ipc_agce, self.ptr_agce,
                 self.max_ag_ce_bytes, self.rank, self._agce_seq, chunks,
             )
-            return out
+            return dst
         ext.run_hostag4_nvlink(
-            x, out, self.my_ipc_ag, self.pr_ipc_ag, self.ptr_ag,
+            x, dst, self.my_ipc_ag, self.pr_ipc_ag, self.ptr_ag,
             self.max_ag_sm_bytes, self.rank, self.seq_ag, self.blocks_ag,
         )
-        return out
+        return dst

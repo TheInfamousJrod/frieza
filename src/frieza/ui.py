@@ -346,6 +346,10 @@ class UI:
             return self.pill(f"{g.check} PASS", "green")
         if category == "UNLOCKED":
             return self.pill(f"{g.check} UNLOCKED", "green")
+        if category == "WARNING_SMALL_BAR1_HANG_RISK":
+            return self.pill("! WARNING", "amber")
+        if category == "WARNING":
+            return self.pill("! WARNING", "amber")
         if category == "FAIL":
             return self.pill(f"{g.cross} FAIL", "red")
         return self.pill(category, "muted")

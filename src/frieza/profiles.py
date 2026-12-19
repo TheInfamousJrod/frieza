@@ -7,8 +7,10 @@ import json
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
-from typing import Any
+import threading
+from typing import Any, Callable
 
 from frieza.nvml import NVMLClient
 from frieza.thermals import is_root, query_gpus, resolve_user_home
@@ -117,8 +119,33 @@ def _settings_enable_p0(settings: Any) -> bool:
     return False
 
 
+def _is_global_rule_pattern(pattern: Any) -> bool:
+    """Accept only unconditional or wildcard NVIDIA application-profile rules."""
+    if isinstance(pattern, str):
+        return pattern.strip().lower() == "true"
+    if not isinstance(pattern, dict):
+        return False
+    feature = str(pattern.get("feature", "")).strip().lower()
+    matches = str(pattern.get("matches", "")).strip()
+    if feature == "true":
+        return True
+    if feature in ("procname", "dso") and matches in ("", ".*", "^.*$", "*"):
+        return True
+    return False
+
+
+def _parse_driver_tuple(version: str) -> tuple[int, ...] | None:
+    parts = [p for p in version.strip().split(".") if p.isdigit()]
+    if not parts:
+        return None
+    nums = [int(p) for p in parts[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
 def file_enables_p0(path: Path) -> bool:
-    """Return True only when an NVIDIA app-profile rc JSON binds key 0x166c5e to integer 0."""
+    """Return True only when a global NVIDIA app-profile rc rule binds 0x166c5e to integer 0."""
     try:
         if not path.exists():
             return False
@@ -136,6 +163,8 @@ def file_enables_p0(path: Path) -> bool:
     for rule in data.get("rules") or []:
         if not isinstance(rule, dict):
             continue
+        if not _is_global_rule_pattern(rule.get("pattern")):
+            continue
         prof_ref = rule.get("profile")
         if isinstance(prof_ref, str) and prof_ref in p0_names:
             return True
@@ -144,12 +173,33 @@ def file_enables_p0(path: Path) -> bool:
     return False
 
 
-def detect_p0_active() -> bool:
+def detect_p0_active(driver_version: str = "") -> bool:
+    if driver_version:
+        parsed = _parse_driver_tuple(driver_version)
+        if parsed is not None and parsed < (595, 45, 4):
+            return False
     candidates = [
         Path("/etc/nvidia/nvidia-application-profiles-rc"),
         resolve_user_home() / ".nv/nvidia-application-profiles-rc",
     ]
     return any(file_enables_p0(p) for p in candidates)
+
+
+def load_binning_specs(path: Path | None = None) -> dict[int, tuple[int, int]]:
+    """Load per-GPU (best_gpc_mhz, best_mem_mhz) overrides from binning.json."""
+    target = path or (resolve_user_home() / ".config/frieza/binning.json")
+    if not target.exists():
+        raise FileNotFoundError(f"Binning file not found: {target} (run `frieza tune` first).")
+    data = json.loads(target.read_text(encoding="utf-8"))
+    gpus = data.get("gpus") if isinstance(data, dict) else None
+    if not isinstance(gpus, dict):
+        raise ValueError(f"Invalid binning JSON structure in {target}.")
+    out: dict[int, tuple[int, int]] = {}
+    for k, v in gpus.items():
+        if not isinstance(v, dict):
+            continue
+        out[int(k)] = (int(v.get("best_gpc_mhz", 0)), int(v.get("best_mem_mhz", 0)))
+    return out
 
 
 def parse_gpu_list(spec: str) -> tuple[int, ...]:
@@ -174,7 +224,8 @@ def validate_spec(
 ) -> list[str]:
     """Validate power, clock cap, GPC offset, and P0/P2 -500 MHz memory guardrails."""
     warnings: list[str] = []
-    max_w = MAIN_SPRINT_MAX_W if (role == "main" and is_sprint) else (MAIN_SIMUL_MAX_W if role == "main" else WORKER_MAX_W)
+    is_main = role == "main" or role.startswith("main(")
+    max_w = MAIN_SPRINT_MAX_W if (is_main and is_sprint) else (MAIN_SIMUL_MAX_W if is_main else WORKER_MAX_W)
     floor_w = LOW_POWER_HARD_MIN_W if allow_low_power else MIN_PL_W
     if not (floor_w <= spec.pl_w <= max_w):
         hint = " (pass --allow-low-power to test below 260W; 210W causes severe decode drop on RTX 3090)" if spec.pl_w < MIN_PL_W else ""
@@ -274,35 +325,161 @@ def build_apply_steps(gpu_ids: tuple[int, ...], spec: GroupSpec) -> list[dict[st
 
 
 def apply_group(
-    nvml: NVMLClient,
+    nvml: NVMLClient | None,
     gpu_ids: tuple[int, ...],
     spec: GroupSpec,
     dry_run: bool,
     also_pstate2: bool = False,
+    per_gpu_specs: dict[int, GroupSpec] | None = None,
 ) -> list[str]:
     notes: list[str] = []
-    steps = build_apply_steps(gpu_ids, spec)
-    for step in steps:
-        g = step["gpu"]
-        if dry_run:
+    for g in gpu_ids:
+        gspec = per_gpu_specs.get(g, spec) if per_gpu_specs else spec
+        steps = build_apply_steps((g,), gspec)
+        for step in steps:
+            if dry_run:
+                if step["op"] == "power_limit":
+                    cap_s = f"210,{gspec.cap_mhz} MHz" if gspec.cap_mhz > 0 else "unlocked"
+                    notes.append(f"GPU {g}: PL={gspec.pl_w}W -> CAP={cap_s} -> GPC=+{gspec.gpc_mhz} / MEM=+{gspec.mem_mhz} MHz")
+                continue
+            if nvml is None:
+                raise RuntimeError("NVMLClient is required when dry_run=False.")
             if step["op"] == "power_limit":
-                cap_s = f"210,{spec.cap_mhz} MHz" if spec.cap_mhz > 0 else "unlocked"
-                notes.append(f"GPU {g}: PL={spec.pl_w}W -> CAP={cap_s} -> GPC=+{spec.gpc_mhz} / MEM=+{spec.mem_mhz} MHz")
-            continue
-        if step["op"] == "power_limit":
-            subprocess.run(["nvidia-smi", "-i", str(g), "-pl", str(step["pl_w"])], check=True, stdout=subprocess.DEVNULL)
-        elif step["op"] == "lock_clocks":
-            subprocess.run(
-                ["nvidia-smi", "-i", str(g), "-lgc", f"{step['min_mhz']},{step['max_mhz']}"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-            )
-        elif step["op"] == "reset_clocks":
-            subprocess.run(["nvidia-smi", "-i", str(g), "-rgc"], check=True, stdout=subprocess.DEVNULL)
-        elif step["op"] == "offsets":
-            api = nvml.set_offsets(g, step["gpc_mhz"], step["mem_mhz"], also_pstate2=also_pstate2)
-            notes.append(f"GPU {g}: offsets applied via NVML {api} API (+{step['gpc_mhz']} / +{step['mem_mhz']} MHz)")
+                lo_w, hi_w = nvml.read_power_constraints_w(g)
+                if (lo_w is not None and step["pl_w"] < lo_w) or (hi_w is not None and step["pl_w"] > hi_w):
+                    raise ValueError(
+                        f"GPU {g}: power limit {step['pl_w']}W outside hardware constraints [{lo_w}..{hi_w}]W."
+                    )
+                nvml.set_power_limit_w(g, step["pl_w"])
+            elif step["op"] == "lock_clocks":
+                nvml.set_locked_gpu_clocks(g, step["min_mhz"], step["max_mhz"])
+            elif step["op"] == "reset_clocks":
+                nvml.reset_locked_gpu_clocks(g)
+            elif step["op"] == "offsets":
+                api = nvml.set_offsets(g, step["gpc_mhz"], step["mem_mhz"], also_pstate2=also_pstate2)
+                notes.append(f"GPU {g}: applied via NVML {api} API (PL={gspec.pl_w}W, +{step['gpc_mhz']} / +{step['mem_mhz']} MHz)")
     return notes
+
+
+def _interp_curve(temp: float, points: list[tuple[float, float]]) -> int:
+    if temp <= points[0][0]:
+        return int(round(points[0][1]))
+    for (t0, f0), (t1, f1) in zip(points, points[1:]):
+        if temp <= t1:
+            frac = (temp - t0) / max(1e-6, t1 - t0)
+            return int(round(f0 + frac * (f1 - f0)))
+    return int(round(points[-1][1]))
+
+
+def compute_fan_target_pct(core_c: float | None, junc_c: float | None) -> int:
+    """Progressive RTX 3090 fan curve balancing core and GDDR6X junction thermals."""
+    core_curve = [(45.0, 45.0), (55.0, 60.0), (65.0, 75.0), (75.0, 92.0), (80.0, 100.0)]
+    junc_curve = [(65.0, 45.0), (78.0, 65.0), (86.0, 85.0), (92.0, 100.0)]
+    targets = [40]
+    if core_c is not None:
+        targets.append(_interp_curve(float(core_c), core_curve))
+    if junc_c is not None:
+        targets.append(_interp_curve(float(junc_c), junc_curve))
+    return max(40, min(100, max(targets)))
+
+
+class FanGuard:
+    """Context manager applying progressive NVML fan speeds and restoring defaults on exit."""
+
+    def __init__(
+        self,
+        gpu_ids: tuple[int, ...],
+        interval_s: float = 2.0,
+        gddr6x_bin: str = "",
+        nvml_factory: Callable[[tuple[int, ...]], Any] | None = None,
+        query_fn: Callable[..., tuple[list[dict[str, Any]], dict[str, int]]] | None = None,
+    ):
+        self.gpu_ids = tuple(gpu_ids)
+        self.interval_s = max(0.5, float(interval_s))
+        self.gddr6x_bin = gddr6x_bin
+        self._nvml_factory = nvml_factory or NVMLClient
+        self._query_fn = query_fn or query_gpus
+        self._nvml: Any = None
+        self.controlled_gpus: list[int] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._prev_handlers: dict[int, Any] = {}
+        self._restored = False
+
+    def _restore_all(self) -> None:
+        if self._restored or self._nvml is None:
+            return
+        self._restored = True
+        for g in self.controlled_gpus:
+            try:
+                self._nvml.reset_fan_speed_default(g)
+            except Exception:
+                pass
+        try:
+            self._nvml.close()
+        except Exception:
+            pass
+
+    def _loop(self) -> None:
+        gpu_set = set(self.controlled_gpus)
+        while not self._stop.is_set():
+            try:
+                rows, _ = self._query_fn(gpu_filter=gpu_set, gddr6x_bin=self.gddr6x_bin)
+                for r in rows:
+                    idx = r.get("index")
+                    if idx not in gpu_set:
+                        continue
+                    target = compute_fan_target_pct(r.get("core_c"), r.get("junc_c"))
+                    self._nvml.set_fan_speed_pct(idx, target)
+            except Exception:
+                pass
+            self._stop.wait(self.interval_s)
+
+    def __enter__(self) -> "FanGuard":
+        if not self.gpu_ids:
+            return self
+        self._nvml = self._nvml_factory(self.gpu_ids)
+        for g in self.gpu_ids:
+            try:
+                nf = self._nvml.read_num_fans(g)
+            except Exception:
+                nf = None
+            if nf is not None and nf > 0:
+                self.controlled_gpus.append(g)
+        if not self.controlled_gpus:
+            return self
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    prev = signal.getsignal(sig)
+                    self._prev_handlers[sig] = prev
+
+                    def _handler(signum, frame, _prev=prev):
+                        self._stop.set()
+                        self._restore_all()
+                        if callable(_prev):
+                            _prev(signum, frame)
+                        elif _prev == signal.SIG_DFL:
+                            raise SystemExit(128 + signum)
+
+                    signal.signal(sig, _handler)
+                except (ValueError, OSError):
+                    pass
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        self._restore_all()
+        if threading.current_thread() is threading.main_thread():
+            for sig, prev in self._prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
 
 
 def collect_profile_status(
@@ -398,6 +575,8 @@ def generate_systemd_unit(
     worker_mem: int | None = None,
     main_cap: int | None = None,
     worker_cap: int | None = None,
+    main_pl: int | None = None,
+    from_binning: bool = False,
     force_mem: bool = False,
     allow_low_power: bool = False,
     force_unlocked_vf: bool = False,
@@ -419,6 +598,10 @@ def generate_systemd_unit(
             args += ["--worker-cap", str(worker_cap)]
     if main_cap is not None:
         args += ["--main-cap", str(main_cap)]
+    if main_pl is not None:
+        args += ["--pl", str(main_pl)]
+    if from_binning:
+        args.append("--from-binning")
     if force_mem:
         args.append("--force-mem")
     if allow_low_power:
@@ -431,6 +614,7 @@ def generate_systemd_unit(
     return (
         "[Unit]\n"
         "Description=Frieza RTX 3090 GPU Profile\n"
+        "Wants=nvidia-persistenced.service\n"
         "After=nvidia-persistenced.service multi-user.target\n"
         "\n"
         "[Service]\n"

@@ -86,8 +86,48 @@ class TestProfilesAndSafety(unittest.TestCase):
             p_bad.write_text(json.dumps({"profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 1}]}], "rules": [{"profile": "X"}]}), encoding="utf-8")
             self.assertFalse(file_enables_p0(p_bad))
             p_good = Path(td) / "good.rc"
-            p_good.write_text(json.dumps({"profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 0}]}], "rules": [{"profile": "X"}]}), encoding="utf-8")
+            p_good.write_text(
+                json.dumps({
+                    "profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 0}]}],
+                    "rules": [{"pattern": {"feature": "true", "matches": ""}, "profile": "X"}],
+                }),
+                encoding="utf-8",
+            )
             self.assertTrue(file_enables_p0(p_good))
+            p_str_true = Path(td) / "str_true.rc"
+            p_str_true.write_text(
+                json.dumps({
+                    "profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 0}]}],
+                    "rules": [{"pattern": "true", "profile": "X"}],
+                }),
+                encoding="utf-8",
+            )
+            self.assertTrue(file_enables_p0(p_str_true))
+            p_wild = Path(td) / "wild.rc"
+            p_wild.write_text(
+                json.dumps({
+                    "profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 0}]}],
+                    "rules": [{"pattern": {"feature": "procname", "matches": ".*"}, "profile": "X"}],
+                }),
+                encoding="utf-8",
+            )
+            self.assertTrue(file_enables_p0(p_wild))
+            for app in ("obs", "Discord", "wivrn-server"):
+                pa = Path(td) / f"app_{app}.rc"
+                pa.write_text(
+                    json.dumps({
+                        "profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 0}]}],
+                        "rules": [{"pattern": {"feature": "procname", "matches": app}, "profile": "X"}],
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertFalse(file_enables_p0(pa), f"Expected app-scoped rule {app} to be rejected")
+            p_no_pat = Path(td) / "nopat.rc"
+            p_no_pat.write_text(
+                json.dumps({"profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 0}]}], "rules": [{"profile": "X"}]}),
+                encoding="utf-8",
+            )
+            self.assertFalse(file_enables_p0(p_no_pat))
             p_comment = Path(td) / "comment.rc"
             p_comment.write_text("# 0x166c5e\n", encoding="utf-8")
             self.assertFalse(file_enables_p0(p_comment))
@@ -97,10 +137,60 @@ class TestProfilesAndSafety(unittest.TestCase):
         unit = generate_systemd_unit(
             "/usr/local/bin/frieza", "balanced", (0, 5), (1, 6),
             main_mem=1700, worker_mem=1700, main_cap=1950, worker_cap=1830,
+            main_pl=310, from_binning=True,
         )
+        self.assertIn("Wants=nvidia-persistenced.service", unit)
         self.assertIn("--main-mem 1700", unit)
         self.assertIn("--main-cap 1950", unit)
         self.assertIn("--worker-cap 1830", unit)
+        self.assertIn("--pl 310", unit)
+        self.assertIn("--from-binning", unit)
+
+    def test_driver_gate_main_per_gpu_validate_and_apply_group_nvml(self):
+        from unittest.mock import MagicMock, patch
+        from frieza.profiles import apply_group, detect_p0_active
+
+        # Old driver (< 595.45.4) must report P0 inactive even if rc file exists.
+        with patch("frieza.profiles.file_enables_p0", return_value=True):
+            self.assertFalse(detect_p0_active(driver_version="590.48.01"))
+            self.assertFalse(detect_p0_active(driver_version="595.45.3"))
+            self.assertTrue(detect_p0_active(driver_version="595.112.07"))
+
+        # Per-GPU main(G0) label must keep MAIN_SIMUL_MAX_W (330W), not fall back to worker 280W.
+        self.assertEqual(validate_spec("main(G0)", GroupSpec(310, 120, 1950, 1700), False, True), [])
+
+        fake_nvml = MagicMock()
+        fake_nvml.read_power_constraints_w.return_value = (100, 350)
+        fake_nvml.set_offsets.return_value = "modern"
+        notes = apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 1700), dry_run=False)
+        fake_nvml.set_power_limit_w.assert_called_once_with(0, 310)
+        fake_nvml.set_locked_gpu_clocks.assert_called_once_with(0, 210, 1950)
+        fake_nvml.set_offsets.assert_called_once_with(0, 120, 1700, also_pstate2=False)
+        self.assertTrue(notes)
+
+        fake_nvml.read_power_constraints_w.return_value = (100, 300)
+        with self.assertRaises(ValueError):
+            apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 1700), dry_run=False)
+
+    def test_fan_curve_and_fanguard_skips_zero_fan(self):
+        from unittest.mock import MagicMock
+        from frieza.profiles import FanGuard, compute_fan_target_pct
+
+        self.assertEqual(compute_fan_target_pct(40, 50), 45)
+        self.assertGreaterEqual(compute_fan_target_pct(75, 50), 90)
+        self.assertEqual(compute_fan_target_pct(60, 92), 100)
+        self.assertEqual(compute_fan_target_pct(None, None), 40)
+
+        fake_nvml = MagicMock()
+        fake_nvml.read_num_fans.side_effect = lambda idx: 2 if idx == 0 else 0
+        def fake_query(gpu_filter=None, gddr6x_bin=""):
+            return ([{"index": 0, "core_c": 70, "junc_c": 88}, {"index": 1, "core_c": 70, "junc_c": 88}], {})
+
+        with FanGuard((0, 1), interval_s=0.5, nvml_factory=lambda _ids: fake_nvml, query_fn=fake_query) as fg:
+            self.assertEqual(fg.controlled_gpus, [0])
+            import time as _t
+            _t.sleep(0.1)
+        fake_nvml.reset_fan_speed_default.assert_called_once_with(0)
 
     def test_soak_receipt_binding(self):
         import json

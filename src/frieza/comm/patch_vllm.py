@@ -11,7 +11,7 @@ import py_compile
 import shutil
 
 HERE = Path(__file__).resolve().parent
-MODULES = ("tp4_hierar.py", "tp2_nvlink.py", "pcie_comm.py")
+MODULES = ("tp4_hierar.py", "tp2_nvlink.py", "pcie_comm.py", "tp_pair_hier.py")
 MARKER_BEGIN = "# >>> frieza-comm"
 MARKER_END = "# <<< frieza-comm"
 
@@ -61,6 +61,7 @@ def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> d
     new_init = f"""        {MARKER_BEGIN} init
         self.tp4_hier = None
         self.tp2_nvl = None
+        self.tp_pair = None
         self.pcie_ce = None
         import os as _os_frz
         if (self.unique_name or "").startswith("tp"):
@@ -70,6 +71,12 @@ def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> d
                     from .pcie_comm import PCIeCEComm
                     self.pcie_ce = PCIeCEComm(self.cpu_group, _frz_rank, self.world_size, self.device)
                     enabled_ar_backends.insert(0, f"TP{{self.world_size}}_PCIE_CE")
+                elif self.world_size in (6, 8) and _os_frz.environ.get(f"VLLM_TP{{self.world_size}}_HIERAR", "0") == "1":
+                    from .tp_pair_hier import TPPairHierComm
+                    _hp = TPPairHierComm(self.cpu_group, _frz_rank, self.world_size, self.device)
+                    if _hp.has_full_p2p:
+                        self.tp_pair = _hp
+                        enabled_ar_backends.insert(0, f"TP{{self.world_size}}_PAIR_HIER")
                 elif self.world_size == 4 and _os_frz.environ.get("VLLM_TP4_HIERAR", "0") == "1":
                     from .tp4_hierar import TP4HierAllReduce
                     _h4 = TP4HierAllReduce(self.cpu_group, _frz_rank, self.device)
@@ -93,6 +100,7 @@ def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> d
             except Exception as _frz_e:
                 self.tp4_hier = None
                 self.tp2_nvl = None
+                self.tp_pair = None
                 self.pcie_ce = None
                 logger.warning("Frieza communicator setup failed on %s: %s", self.unique_name, _frz_e)
         {MARKER_END}
@@ -102,6 +110,9 @@ def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> d
     old_ar = "    def all_reduce(self, input_):"
     new_ar = f"""    def all_reduce(self, input_):
         {MARKER_BEGIN} all_reduce
+        tp_p = getattr(self, "tp_pair", None)
+        if tp_p is not None and tp_p.eligible_ar(input_):
+            return tp_p.all_reduce(input_)
         tp4_h = getattr(self, "tp4_hier", None)
         if tp4_h is not None and tp4_h.eligible_ar(input_):
             return tp4_h.all_reduce(input_)

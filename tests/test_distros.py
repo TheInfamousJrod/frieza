@@ -60,7 +60,19 @@ class TestDistros(unittest.TestCase):
             self.assertEqual(info.initramfs, "dracut")
             plan = plan_gpu_unlock_initramfs(info)
             self.assertIn('force_drivers+=" gpu_unlock "', plan.new_content or "")
-            self.assertTrue(any("softdep nvidia pre: gpu_unlock" in cmd for cmd in plan.commands))
+            self.assertFalse(any("softdep nvidia pre: gpu_unlock" in cmd for cmd in plan.commands))
+            self.assertTrue(any("sudo make install" in n for n in plan.notes))
+
+    def test_detect_nixos_declarative_note(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "etc").mkdir(parents=True)
+            (r / "etc/os-release").write_text('ID=nixos\nPRETTY_NAME="NixOS 26.05"\n', encoding="utf-8")
+            info = detect_distro(r)
+            self.assertEqual(info.family, "nixos")
+            self.assertEqual(info.initramfs, "declarative")
+            plan = plan_gpu_unlock_initramfs(info)
+            self.assertTrue(any("Sticzu/nixos-gpu-unlock" in n for n in plan.notes))
 
     def test_mkinitcpio_multiline_with_comments(self):
         conf = (

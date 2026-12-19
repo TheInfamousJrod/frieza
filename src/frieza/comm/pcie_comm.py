@@ -315,19 +315,20 @@ struct PCIeCEState {
   cudaEvent_t ev_s1 = nullptr, ev_d2h = nullptr, ev_h2d = nullptr;
   int dev = -1;
 };
-static PCIeCEState g_pce;
+static PCIeCEState g_pce[16];
 
 void init_pce_state(int dev) {
-  if (g_pce.dev == dev && g_pce.s_d2h != nullptr) return;
+  TORCH_CHECK(dev >= 0 && dev < 16, "PCIeCE device index out of range: ", dev);
+  if (g_pce[dev].dev == dev && g_pce[dev].s_d2h != nullptr) return;
   c10::cuda::CUDAGuard guard(dev);
   int lo_p = 0, hi_p = 0;
   cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
-  cudaStreamCreateWithPriority(&g_pce.s_d2h, cudaStreamNonBlocking, hi_p);
-  cudaStreamCreateWithPriority(&g_pce.s_h2d, cudaStreamNonBlocking, lo_p);
-  cudaEventCreateWithFlags(&g_pce.ev_s1, cudaEventDisableTiming);
-  cudaEventCreateWithFlags(&g_pce.ev_d2h, cudaEventDisableTiming);
-  cudaEventCreateWithFlags(&g_pce.ev_h2d, cudaEventDisableTiming);
-  g_pce.dev = dev;
+  cudaStreamCreateWithPriority(&g_pce[dev].s_d2h, cudaStreamNonBlocking, hi_p);
+  cudaStreamCreateWithPriority(&g_pce[dev].s_h2d, cudaStreamNonBlocking, lo_p);
+  cudaEventCreateWithFlags(&g_pce[dev].ev_s1, cudaEventDisableTiming);
+  cudaEventCreateWithFlags(&g_pce[dev].ev_d2h, cudaEventDisableTiming);
+  cudaEventCreateWithFlags(&g_pce[dev].ev_h2d, cudaEventDisableTiming);
+  g_pce[dev].dev = dev;
 }
 
 // =========================================================================
@@ -336,6 +337,8 @@ void init_pce_state(int dev) {
 void run_pcie_ar_sm(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
                     int64_t cap, int64_t rank, int64_t world_size,
                     torch::Tensor seq, int64_t blocks) {
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "pcie_ar_sm overflow prevented: ", nbytes);
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -356,6 +359,8 @@ void run_pcie_ar_sm(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
 void run_pcie_ag_sm(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
                     int64_t cap, int64_t rank, int64_t world_size,
                     torch::Tensor seq, int64_t blocks) {
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "pcie_ag_sm overflow prevented: ", nbytes);
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -379,7 +384,10 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
                     int64_t rank_i, int64_t world_size_i,
                     int64_t my_seq, int64_t num_chunks) {
   int dev = inp.device().index();
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap_rs && (nbytes % 16 == 0), "pcie_ar_ce overflow prevented: ", nbytes);
   init_pce_state(dev);
+  PCIeCEState& st = g_pce[dev];
   c10::cuda::CUDAGuard guard(dev);
   auto ms = c10::cuda::getCurrentCUDAStream(dev).stream();
 
@@ -387,7 +395,6 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
   const int W = (int)world_size_i;
   const unsigned my = (unsigned)my_seq;
   const int par = (int)(my & 1u);
-  const int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
   const int64_t nvec = nbytes >> 4;
   const char* src = (const char*)inp.data_ptr();
   char* dst = (char*)out.data_ptr();
@@ -403,9 +410,9 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
     char* h_mine = h_rs + rs_base + ((int64_t)rank * 2 + par) * cap_rs;
     char* h_peer = h_rs + rs_base + ((int64_t)peer * 2 + par) * cap_rs;
 
-    cudaEventRecord(g_pce.ev_s1, ms);
-    cudaStreamWaitEvent(g_pce.s_d2h, g_pce.ev_s1, 0);
-    cudaStreamWaitEvent(g_pce.s_h2d, g_pce.ev_s1, 0);
+    cudaEventRecord(st.ev_s1, ms);
+    cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
+    cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
 
     int P = max(1, min((int)num_chunks, MAX_CHUNKS));
     int64_t cbytes = ((nbytes / P) + 15) & ~15LL;
@@ -413,16 +420,16 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
       int64_t off = c * cbytes;
       int64_t len = (c == P - 1) ? (nbytes - off) : min(cbytes, nbytes - off);
       if (len <= 0) break;
-      cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, g_pce.s_d2h);
-      pcie_ce_set_flag_kernel<<<1, 1, 0, g_pce.s_d2h>>>(rs_flags + (rank * MAXF + c) * 32, my);
-      pcie_ce_wait_flag_kernel<<<1, 1, 0, g_pce.s_h2d>>>(rs_flags + (peer * MAXF + c) * 32, my);
-      cudaMemcpyAsync(rem + off, h_peer + off, len, cudaMemcpyHostToDevice, g_pce.s_h2d);
+      cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, st.s_d2h);
+      pcie_ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(rs_flags + (rank * MAXF + c) * 32, my);
+      pcie_ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(rs_flags + (peer * MAXF + c) * 32, my);
+      cudaMemcpyAsync(rem + off, h_peer + off, len, cudaMemcpyHostToDevice, st.s_h2d);
     }
 
-    cudaEventRecord(g_pce.ev_d2h, g_pce.s_d2h);
-    cudaEventRecord(g_pce.ev_h2d, g_pce.s_h2d);
-    cudaStreamWaitEvent(ms, g_pce.ev_h2d, 0);
-    cudaStreamWaitEvent(ms, g_pce.ev_d2h, 0);
+    cudaEventRecord(st.ev_d2h, st.s_d2h);
+    cudaEventRecord(st.ev_h2d, st.s_h2d);
+    cudaStreamWaitEvent(ms, st.ev_h2d, 0);
+    cudaStreamWaitEvent(ms, st.ev_d2h, 0);
 
     const uint4* rem_v4 = reinterpret_cast<const uint4*>(rem);
     if (inp.scalar_type() == torch::kBFloat16)
@@ -458,9 +465,9 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
   // Stage 1: Reduce-Scatter (each rank sends its (W-1) non-owned shards in rotated order,
   // and simultaneously receives the (W-1) peer copies of its own shard `rank`).
   int C = max(1, min((int)num_chunks, MAXF / max(1, W - 1)));
-  cudaEventRecord(g_pce.ev_s1, ms);
-  cudaStreamWaitEvent(g_pce.s_d2h, g_pce.ev_s1, 0);
-  cudaStreamWaitEvent(g_pce.s_h2d, g_pce.ev_s1, 0);
+  cudaEventRecord(st.ev_s1, ms);
+  cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
+  cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
 
   char* h_rs_mine = h_rs + rs_base + ((int64_t)rank * 2 + par) * cap_rs;
   for (int step = 1; step < W; ++step) {
@@ -484,24 +491,24 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
       int64_t dlen = (c == C - 1) ? (d_tot - doff) : min(d_cb, d_tot - doff);
       if (dlen > 0) {
         cudaMemcpyAsync(h_rs_mine + d_base + doff, src + d_base + doff, dlen,
-                        cudaMemcpyDeviceToHost, g_pce.s_d2h);
+                        cudaMemcpyDeviceToHost, st.s_d2h);
       }
-      pcie_ce_set_flag_kernel<<<1, 1, 0, g_pce.s_d2h>>>(rs_flags + (rank * MAXF + fidx) * 32, my);
+      pcie_ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(rs_flags + (rank * MAXF + fidx) * 32, my);
 
-      pcie_ce_wait_flag_kernel<<<1, 1, 0, g_pce.s_h2d>>>(rs_flags + (src_peer * MAXF + fidx) * 32, my);
+      pcie_ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(rs_flags + (src_peer * MAXF + fidx) * 32, my);
       int64_t roff = c * r_cb;
       int64_t rlen = (c == C - 1) ? (r_tot - roff) : min(r_cb, r_tot - roff);
       if (rlen > 0) {
         cudaMemcpyAsync(rem_slot + roff, h_rs_src + r_base + roff, rlen,
-                        cudaMemcpyHostToDevice, g_pce.s_h2d);
+                        cudaMemcpyHostToDevice, st.s_h2d);
       }
     }
   }
 
-  cudaEventRecord(g_pce.ev_d2h, g_pce.s_d2h);
-  cudaEventRecord(g_pce.ev_h2d, g_pce.s_h2d);
-  cudaStreamWaitEvent(ms, g_pce.ev_h2d, 0);
-  cudaStreamWaitEvent(ms, g_pce.ev_d2h, 0);
+  cudaEventRecord(st.ev_d2h, st.s_d2h);
+  cudaEventRecord(st.ev_h2d, st.s_h2d);
+  cudaStreamWaitEvent(ms, st.ev_h2d, 0);
+  cudaStreamWaitEvent(ms, st.ev_d2h, 0);
 
   // Reduce owned shard in strict FP32 rank order 0..W-1 -> write directly to out[s_off[rank]]
   const uint4* my_shard_v4  = reinterpret_cast<const uint4*>(src + s_off[rank]);
@@ -526,9 +533,9 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
   char* h_ag_mine = h_ag + ag_base + ((int64_t)rank * 2 + par) * cap_ag;
 
   int C2 = max(1, min((int)num_chunks, MAX_CHUNKS));
-  cudaEventRecord(g_pce.ev_s1, ms);
-  cudaStreamWaitEvent(g_pce.s_d2h, g_pce.ev_s1, 0);
-  cudaStreamWaitEvent(g_pce.s_h2d, g_pce.ev_s1, 0);
+  cudaEventRecord(st.ev_s1, ms);
+  cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
+  cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
 
   int64_t my_len = s_len[rank];
   int64_t my_cb  = ((my_len / C2) + 15) & ~15LL;
@@ -537,13 +544,13 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
     int64_t len = (c == C2 - 1) ? (my_len - off) : min(my_cb, my_len - off);
     if (len > 0) {
       cudaMemcpyAsync(h_ag_mine + off, dst + s_off[rank] + off, len,
-                      cudaMemcpyDeviceToHost, g_pce.s_d2h);
+                      cudaMemcpyDeviceToHost, st.s_d2h);
     }
-    pcie_ce_set_flag_kernel<<<1, 1, 0, g_pce.s_d2h>>>(ag_flags + (rank * MAXF + c) * 32, my);
+    pcie_ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(ag_flags + (rank * MAXF + c) * 32, my);
 
     for (int step = 1; step < W; ++step) {
       int p = (rank + step) % W;
-      pcie_ce_wait_flag_kernel<<<1, 1, 0, g_pce.s_h2d>>>(ag_flags + (p * MAXF + c) * 32, my);
+      pcie_ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(ag_flags + (p * MAXF + c) * 32, my);
       int64_t plen = s_len[p];
       int64_t pcb  = ((plen / C2) + 15) & ~15LL;
       int64_t poff = c * pcb;
@@ -551,22 +558,25 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
       if (clen > 0) {
         char* h_ag_p = h_ag + ag_base + ((int64_t)p * 2 + par) * cap_ag;
         cudaMemcpyAsync(dst + s_off[p] + poff, h_ag_p + poff, clen,
-                        cudaMemcpyHostToDevice, g_pce.s_h2d);
+                        cudaMemcpyHostToDevice, st.s_h2d);
       }
     }
   }
 
-  cudaEventRecord(g_pce.ev_d2h, g_pce.s_d2h);
-  cudaEventRecord(g_pce.ev_h2d, g_pce.s_h2d);
-  cudaStreamWaitEvent(ms, g_pce.ev_h2d, 0);
-  cudaStreamWaitEvent(ms, g_pce.ev_d2h, 0);
+  cudaEventRecord(st.ev_d2h, st.s_d2h);
+  cudaEventRecord(st.ev_h2d, st.s_h2d);
+  cudaStreamWaitEvent(ms, st.ev_h2d, 0);
+  cudaStreamWaitEvent(ms, st.ev_d2h, 0);
 }
 
 void run_pcie_ag_ce(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
                     int64_t cap, int64_t rank_i, int64_t world_size_i,
                     int64_t my_seq, int64_t num_chunks) {
   int dev = inp.device().index();
+  int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "pcie_ag_ce overflow prevented: ", nbytes);
   init_pce_state(dev);
+  PCIeCEState& st = g_pce[dev];
   c10::cuda::CUDAGuard guard(dev);
   auto ms = c10::cuda::getCurrentCUDAStream(dev).stream();
 
@@ -574,7 +584,6 @@ void run_pcie_ag_ce(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
   const int W = (int)world_size_i;
   const unsigned my = (unsigned)my_seq;
   const int par = (int)(my & 1u);
-  const int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
   const char* src = (const char*)inp.data_ptr();
   char* dst = (char*)out.data_ptr();
 
@@ -583,9 +592,9 @@ void run_pcie_ag_ce(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
   const int64_t h_base = (int64_t)W * MAXF * 128;
   char* h_mine = host + h_base + ((int64_t)rank * 2 + par) * cap;
 
-  cudaEventRecord(g_pce.ev_s1, ms);
-  cudaStreamWaitEvent(g_pce.s_d2h, g_pce.ev_s1, 0);
-  cudaStreamWaitEvent(g_pce.s_h2d, g_pce.ev_s1, 0);
+  cudaEventRecord(st.ev_s1, ms);
+  cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
+  cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
 
   // Local VRAM copy runs concurrently on ms
   cudaMemcpyAsync(dst + (int64_t)rank * nbytes, src, nbytes, cudaMemcpyDeviceToDevice, ms);
@@ -596,22 +605,22 @@ void run_pcie_ag_ce(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
     int64_t off = c * cbytes;
     int64_t len = (c == P - 1) ? (nbytes - off) : min(cbytes, nbytes - off);
     if (len <= 0) break;
-    cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, g_pce.s_d2h);
-    pcie_ce_set_flag_kernel<<<1, 1, 0, g_pce.s_d2h>>>(flags + (rank * MAXF + c) * 32, my);
+    cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, st.s_d2h);
+    pcie_ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(flags + (rank * MAXF + c) * 32, my);
 
     for (int step = 1; step < W; ++step) {
       int p = (rank + step) % W;
-      pcie_ce_wait_flag_kernel<<<1, 1, 0, g_pce.s_h2d>>>(flags + (p * MAXF + c) * 32, my);
+      pcie_ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(flags + (p * MAXF + c) * 32, my);
       char* h_p = host + h_base + ((int64_t)p * 2 + par) * cap;
       cudaMemcpyAsync(dst + (int64_t)p * nbytes + off, h_p + off, len,
-                      cudaMemcpyHostToDevice, g_pce.s_h2d);
+                      cudaMemcpyHostToDevice, st.s_h2d);
     }
   }
 
-  cudaEventRecord(g_pce.ev_d2h, g_pce.s_d2h);
-  cudaEventRecord(g_pce.ev_h2d, g_pce.s_h2d);
-  cudaStreamWaitEvent(ms, g_pce.ev_h2d, 0);
-  cudaStreamWaitEvent(ms, g_pce.ev_d2h, 0);
+  cudaEventRecord(st.ev_d2h, st.s_d2h);
+  cudaEventRecord(st.ev_h2d, st.s_h2d);
+  cudaStreamWaitEvent(ms, st.ev_h2d, 0);
+  cudaStreamWaitEvent(ms, st.ev_d2h, 0);
 }
 """
 
@@ -632,7 +641,7 @@ def _ext(clear_lock: bool = False, tag: str = ""):
     if _MOD is None:
         maj, min_ = torch.cuda.get_device_capability()
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{maj}.{min_}"
-        bdir = os.environ.get("PCIECE_BUILD_DIR", os.path.expanduser("~/.cache/frieza_pcie_ce_v1_build"))
+        bdir = os.environ.get("PCIECE_BUILD_DIR", os.path.expanduser("~/.cache/frieza_pcie_ce_v2_build"))
         if tag:
             bdir = f"{bdir}_{tag}"
         os.makedirs(bdir, exist_ok=True)
@@ -642,7 +651,7 @@ def _ext(clear_lock: bool = False, tag: str = ""):
             except OSError:
                 pass
         _MOD = load_inline(
-            name="pcie_ce_ext_v1",
+            name="pcie_ce_ext_v2",
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
             functions=[
@@ -651,11 +660,27 @@ def _ext(clear_lock: bool = False, tag: str = ""):
                 "run_pcie_ar_ce",
                 "run_pcie_ag_ce",
             ],
-            extra_cuda_cflags=["-O3", "--use_fast_math"],
+            extra_cuda_cflags=["-O3"],
             build_directory=bdir,
             verbose=False,
         )
     return _MOD
+
+
+def _madvise_hugepages(ptr: int, size: int) -> None:
+    """Best-effort 2 MiB THP hint on /dev/shm buffers prior to cudaHostRegister."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.madvise.restype = ctypes.c_int
+        align = 2 * 1024 * 1024
+        al = (ptr + align - 1) & ~(align - 1)
+        alen = (ptr + size - al) & ~(align - 1)
+        if alen >= align:
+            libc.madvise(al, alen, 14)  # MADV_HUGEPAGE
+            libc.madvise(al, alen, 25)  # MADV_COLLAPSE
+    except Exception:
+        pass
 
 
 class PCIeCEComm:
@@ -705,6 +730,15 @@ class PCIeCEComm:
         self.enable_ag_ce = _env_flag("VLLM_PCIE_AG_CE", "SGLANG_PCIE_AG_CE", "1")
         self.blocks_ar_sm = _env_int("VLLM_PCIE_BLOCKS_AR_SM", "SGLANG_PCIE_BLOCKS_AR_SM", default_blocks_ar)
         self.blocks_ag_sm = _env_int("VLLM_PCIE_BLOCKS_AG_SM", "SGLANG_PCIE_BLOCKS_AG_SM", 8)
+        max_conn = int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
+        if max_conn < 4 and (self.enable_ar_ce or self.enable_ag_ce):
+            self.enable_ar_ce = False
+            self.enable_ag_ce = False
+            if rank == 0:
+                print(
+                    f"[frieza] CUDA_DEVICE_MAX_CONNECTIONS={max_conn} < 4: disabling multi-stream CE paths to avoid deadlock.",
+                    flush=True,
+                )
 
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         devs = [None] * world_size
@@ -724,9 +758,10 @@ class PCIeCEComm:
         base_name = tags[0]
 
         def _setup_shm(suffix: str, flag_slots: int, cap_bytes: int):
+            align_2m = 2 * 1024 * 1024
             cap_aligned = (cap_bytes + 4095) // 4096 * 4096
             size = world_size * flag_slots * 128 + world_size * 2 * cap_aligned
-            size = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+            size = (size + align_2m - 1) // align_2m * align_2m
             path = f"/dev/shm/{base_name}_{suffix}"
             if rank == 0:
                 with open(path, "wb") as f:
@@ -747,6 +782,7 @@ class PCIeCEComm:
                 except OSError:
                     pass
             ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            _madvise_hugepages(ptr, size)
             err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
             if int(err) != 0:
                 mm.close()
@@ -839,10 +875,20 @@ class PCIeCEComm:
             return nbytes <= self.max_ag_ce_bytes
         return nbytes <= self.max_ag_sm_bytes
 
-    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
+    def all_gather(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         ext = _ext()
         nbytes = x.numel() * x.element_size()
-        out = torch.empty((self.world_size,) + tuple(x.shape), dtype=x.dtype, device=x.device)
+        if out is None:
+            dst = torch.empty((self.world_size,) + tuple(x.shape), dtype=x.dtype, device=x.device)
+        else:
+            if not (
+                out.is_contiguous()
+                and out.dtype == x.dtype
+                and out.device == x.device
+                and out.numel() == self.world_size * x.numel()
+            ):
+                raise ValueError("Invalid pre-allocated out tensor for PCIeCE all_gather")
+            dst = out
 
         capturing = False
         try:
@@ -854,13 +900,13 @@ class PCIeCEComm:
             self._ce_ag_seq += 1
             chunks = 1 if nbytes <= 2 * 1024 * 1024 else (2 if nbytes <= 8 * 1024 * 1024 else 4)
             ext.run_pcie_ag_ce(
-                x, out, self.ptr_ag_ce, self.cap_ag_ce,
+                x, dst, self.ptr_ag_ce, self.cap_ag_ce,
                 self.rank, self.world_size, self._ce_ag_seq, chunks,
             )
-            return out
+            return dst
 
         ext.run_pcie_ag_sm(
-            x, out, self.ptr_ag_sm, self.cap_ag_sm,
+            x, dst, self.ptr_ag_sm, self.cap_ag_sm,
             self.rank, self.world_size, self.seq_ag_sm, self.blocks_ag_sm,
         )
-        return out
+        return dst

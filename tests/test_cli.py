@@ -97,6 +97,52 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertEqual(json.loads(out2)["status"], "dry-run")
 
+    def test_env_and_docker_args_strip_expandable_segments(self):
+        fake_probe = {
+            "gpus": [{"index": i, "is_3090": True} for i in (0, 5, 7, 8)],
+            "topology": {"nvlink_pairs_count": 2, "p2p_ok_3090_pairs": 12, "p2p_total_3090_pairs": 12},
+            "p0_profile": {"active": True, "system_active": True},
+        }
+        with patch("frieza.cli.run_probe", return_value=fake_probe):
+            for eng, exp_key in (
+                ("vllm", "VLLM_TP4_HIERAR"),
+                ("sglang", "SGLANG_TP4_HIERAR"),
+                ("llama.cpp", None),
+                ("exllamav3", None),
+            ):
+                rc, out, _ = self._run(["--json", "env", "--engine", eng, "--tp", "4"])
+                self.assertEqual(rc, 0)
+                data = json.loads(out)
+                self.assertEqual(data["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+                self.assertEqual(data["env"]["NCCL_P2P_LEVEL"], "SYS")
+                self.assertIn("PYTORCH_CUDA_ALLOC_CONF", data["unset"])
+                if exp_key:
+                    self.assertEqual(data["env"][exp_key], "1")
+            rc_d, out_d, _ = self._run(["--json", "docker-args", "--tp", "4"])
+            self.assertEqual(rc_d, 0)
+            dd = json.loads(out_d)
+            self.assertTrue(any("NCCL_P2P_LEVEL=SYS" in f for f in dd["flags"]))
+            self.assertTrue(any("nvidia-application-profiles-rc" in f for f in dd["flags"]))
+            self.assertFalse(any("expandable_segments" in f for f in dd["flags"]))
+
+    def test_new_apply_targets_sudo_and_dry_run_and_plan_warning(self):
+        for tgt in ("persistence-mode", "shm-hugepages", "pcie-acs", "pcie-relaxed-ordering"):
+            rc, out, _ = self._run(["--json", "--sudo-mode", "none", "apply", tgt, "--yes"])
+            self.assertEqual(rc, 2)
+            self.assertIn("sudo-mode none", json.loads(out)["error"])
+            rc2, out2, _ = self._run(["--json", "apply", tgt, "--dry-run"])
+            self.assertEqual(rc2, 0)
+            self.assertIn(json.loads(out2)["status"], ("dry-run", "skipped_vm"))
+
+        from frieza.cli import _render_plan
+        from frieza.ui import UI
+        rendered = _render_plan(
+            UI(color=False, ascii_only=True),
+            {"optimizations": [{"id": "p2p_driver", "title": "BAR1 P2P", "status": "WARNING_SMALL_BAR1_HANG_RISK", "summary": "BAR1 < 24 GiB", "command": "frieza vbios-guide"}]},
+        )
+        self.assertIn("WARNING: ACTION REQUIRED", rendered)
+        self.assertIn("BAR1 < 24 GiB", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

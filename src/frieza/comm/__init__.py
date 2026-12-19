@@ -5,7 +5,7 @@ Uses lazy attribute loading so pure-stdlib commands (`frieza doctor`, `plan`,
 """
 from __future__ import annotations
 
-__all__ = ["TP4HierAllReduce", "TP2NVLinkComm", "PCIeCEComm"]
+__all__ = ["TP4HierAllReduce", "TP2NVLinkComm", "PCIeCEComm", "TPPairHierComm"]
 
 
 def __getattr__(name: str):
@@ -21,4 +21,8 @@ def __getattr__(name: str):
         from .pcie_comm import PCIeCEComm
 
         return PCIeCEComm
+    if name == "TPPairHierComm":
+        from .tp_pair_hier import TPPairHierComm
+
+        return TPPairHierComm
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

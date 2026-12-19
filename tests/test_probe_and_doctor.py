@@ -8,7 +8,9 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from frieza.probe import (
+    audit_host_env,
     build_eligibility_matrix,
+    parse_gpu_unlock_bdfs,
     parse_nvidia_smi_q_details,
     parse_p2p_matrix,
     parse_topo_nvlink_pairs,
@@ -111,6 +113,54 @@ class TestProbeAndDoctor(unittest.TestCase):
         )
         vf = next(o for o in opts if o["id"] == "vf_profile")
         self.assertEqual(vf["status"], "ALREADY_ACTIVE")
+
+    def test_small_bar1_p2p_hang_warning_and_gpu_unlock_bdf_check(self):
+        gpus = [
+            {"index": 0, "is_3090": True, "bar1_mib": 256, "pci_bus_id": "0000:01:00.0"},
+            {"index": 1, "is_3090": True, "bar1_mib": 32768, "pci_bus_id": "0000:02:00.0"},
+        ]
+        topo = {"nvlink_pairs_count": 1, "p2p_ok_3090_pairs": 2, "p2p_total_3090_pairs": 2}
+        bdfs = parse_gpu_unlock_bdfs(
+            "kernel: pci 0000:01:00.0: gpu_unlock: unlocked\n"
+            "kernel: pci 0000:02:00.0: gpu_unlock: unlocked\n"
+        )
+        self.assertEqual(bdfs, {"0000:01:00.0", "0000:02:00.0"})
+        opts = build_eligibility_matrix(
+            gpus,
+            topo,
+            driver={"version": "595.112.07"},
+            p0={"active": True},
+            gpu_unlock={"loaded": True, "unlocked_bdfs": ["0000:01:00.0"], "missing_bdfs": ["0000:02:00.0"]},
+            cpu={"governor": "performance", "epp": "performance"},
+            boot={"has_iommu_pt": True, "has_pcie_aspm_off": True, "has_pci_realloc": False, "uefi": True},
+        )
+        p2p = next(o for o in opts if o["id"] == "p2p_driver")
+        self.assertEqual(p2p["status"], "WARNING_SMALL_BAR1_HANG_RISK")
+        tu = next(o for o in opts if o["id"] == "tensor_unlock")
+        self.assertEqual(tu["status"], "ELIGIBLE_REBOOT_REQUIRED")
+        self.assertIn("0000:02:00.0", tu["summary"])
+
+    def test_audit_host_env_warnings(self):
+        gpus = [
+            {"index": 0, "is_3090": True, "pci_bus_id": "n/a", "persistence_mode": "Disabled", "pcie_gen": "4/4", "pcie_width": "x16/x16"},
+            {"index": 1, "is_3090": True, "pci_bus_id": "n/a", "persistence_mode": "Enabled", "pcie_gen": "4/4", "pcie_width": "x8/x16"},
+        ]
+        res = audit_host_env(
+            gpus,
+            env={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
+            mounts_text="tmpfs /dev/shm tmpfs rw,nosuid,nodev,inode64 0 0\n",
+            persistenced_args="/usr/bin/nvidia-persistenced --no-persistence-mode",
+            numa_balancing_text="0",
+            memlock_kib=8192,
+        )
+        joined = "\n".join(res["warnings"])
+        self.assertIn("Persistence mode disabled", joined)
+        self.assertIn("--no-persistence-mode", joined)
+        self.assertIn("huge=within_size", joined)
+        self.assertIn("RLIMIT_MEMLOCK", joined)
+        self.assertIn("expandable_segments:True", joined)
+        self.assertIn("CUDA_DEVICE_MAX_CONNECTIONS=1", joined)
+        self.assertIn("x8", joined)
 
 
 if __name__ == "__main__":
