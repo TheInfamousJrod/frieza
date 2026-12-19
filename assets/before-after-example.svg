@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="barAfter" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#16a34a"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="675" fill="url(#bg)"/>
+  <rect x="28" y="24" width="1144" height="627" rx="18" fill="#111827" stroke="#1e293b" stroke-width="2"/>
+  <rect x="28" y="24" width="1144" height="5" rx="2.5" fill="#38bdf8"/>
+  <text x="64" y="82" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="2">FRIEZA</text>
+  <text x="64" y="122" fill="#f1f5f9" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="34" font-weight="700">RTX 3090 Optimization Results</text>
+  <text x="64" y="152" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">6x RTX 3090 | 3 NVLink4 pairs  |  Stock 3090 Baseline -&gt; Tuned P0</text>
+  <rect x="980" y="68" width="152" height="36" rx="18" fill="#104024" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="1056" y="92" text-anchor="middle" fill="#22c55e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700">0 Xids</text>
+  <line x1="64" y1="176" x2="1136" y2="176" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="64" y="206" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="17" font-weight="600">BF16 Tensor Throughput</text>
+  <text x="564" y="206" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15">71.0 TFLOPS  -&gt;  <tspan fill="#f8fafc" font-weight="700">104.7 TFLOPS</tspan></text>
+  <rect x="64" y="218" width="500" height="10" rx="5" fill="#1e293b"/>
+  <rect x="64" y="218" width="339.1" height="10" rx="5" fill="#64748b"/>
+  <rect x="64" y="234" width="500" height="12" rx="6" fill="#1e293b"/>
+  <rect x="64" y="234" width="500.0" height="12" rx="6" fill="url(#barAfter)"/>
+  <rect x="596" y="212" width="130" height="34" rx="8" fill="#104024" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="661" y="235" text-anchor="middle" fill="#22c55e" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="700">1.47x</text>
+  <text x="64" y="280" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="17" font-weight="600">GDDR6X D2D Bandwidth</text>
+  <text x="564" y="280" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15">845.0 GB/s  -&gt;  <tspan fill="#f8fafc" font-weight="700">942.7 GB/s</tspan></text>
+  <rect x="64" y="292" width="500" height="10" rx="5" fill="#1e293b"/>
+  <rect x="64" y="292" width="448.2" height="10" rx="5" fill="#64748b"/>
+  <rect x="64" y="308" width="500" height="12" rx="6" fill="#1e293b"/>
+  <rect x="64" y="308" width="500.0" height="12" rx="6" fill="url(#barAfter)"/>
+  <rect x="596" y="286" width="130" height="34" rx="8" fill="#104024" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="661" y="309" text-anchor="middle" fill="#22c55e" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="700">+11.6%</text>
+  <text x="64" y="354" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="17" font-weight="600">PCIe BAR1 Aperture / GPU</text>
+  <text x="564" y="354" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15">256 MiB  -&gt;  <tspan fill="#f8fafc" font-weight="700">32 GiB</tspan></text>
+  <rect x="64" y="366" width="500" height="10" rx="5" fill="#1e293b"/>
+  <rect x="64" y="366" width="30.0" height="10" rx="5" fill="#64748b"/>
+  <rect x="64" y="382" width="500" height="12" rx="6" fill="#1e293b"/>
+  <rect x="64" y="382" width="500.0" height="12" rx="6" fill="url(#barAfter)"/>
+  <rect x="596" y="360" width="130" height="34" rx="8" fill="#104024" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="661" y="383" text-anchor="middle" fill="#22c55e" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="700">128x</text>
+  <text x="64" y="428" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="17" font-weight="600">Directed GPU P2P Matrix</text>
+  <text x="564" y="428" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15">6/30 OK  -&gt;  <tspan fill="#f8fafc" font-weight="700">30/30 OK</tspan></text>
+  <rect x="64" y="440" width="500" height="10" rx="5" fill="#1e293b"/>
+  <rect x="64" y="440" width="100.0" height="10" rx="5" fill="#64748b"/>
+  <rect x="64" y="456" width="500" height="12" rx="6" fill="#1e293b"/>
+  <rect x="64" y="456" width="500.0" height="12" rx="6" fill="url(#barAfter)"/>
+  <rect x="596" y="434" width="130" height="34" rx="8" fill="#104024" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="661" y="457" text-anchor="middle" fill="#22c55e" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="700">Full P2P</text>
+  <text x="64" y="502" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="17" font-weight="600">Peak VRAM Junction Temp</text>
+  <text x="564" y="502" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15">92 C  -&gt;  <tspan fill="#f8fafc" font-weight="700">78 C</tspan></text>
+  <rect x="64" y="514" width="500" height="10" rx="5" fill="#1e293b"/>
+  <rect x="64" y="514" width="460.0" height="10" rx="5" fill="#64748b"/>
+  <rect x="64" y="530" width="500" height="12" rx="6" fill="#1e293b"/>
+  <rect x="64" y="530" width="390.0" height="12" rx="6" fill="url(#barAfter)"/>
+  <rect x="596" y="508" width="130" height="34" rx="8" fill="#104024" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="661" y="531" text-anchor="middle" fill="#22c55e" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="700">-14 C</text>
+  <rect x="764" y="198" width="372" height="378" rx="14" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="792" y="236" fill="#38bdf8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="14" font-weight="700" letter-spacing="1.2">ACTIVE OPTIMIZATIONS</text>
+  <circle cx="802" cy="269" r="10" fill="#104024" stroke="#22c55e" stroke-width="1.5"/>
+  <path d="M 797 269 L 800.5 272.5 L 807 265" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="824" y="274" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="16">CPU Performance Governor<tspan fill="#4ade80" font-size="12" font-weight="700"></tspan></text>
+  <circle cx="802" cy="306" r="10" fill="#104024" stroke="#22c55e" stroke-width="1.5"/>
+  <path d="M 797 306 L 800.5 309.5 L 807 302" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="824" y="311" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="16">iommu=pt / pcie_aspm=off<tspan fill="#4ade80" font-size="12" font-weight="700"></tspan></text>
+  <circle cx="802" cy="343" r="10" fill="#104024" stroke="#22c55e" stroke-width="1.5"/>
+  <path d="M 797 343 L 800.5 346.5 L 807 339" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="824" y="348" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="16">CUDA P0 Memory Lock<tspan fill="#4ade80" font-size="12" font-weight="700"></tspan></text>
+  <circle cx="802" cy="380" r="10" fill="#104024" stroke="#22c55e" stroke-width="1.5"/>
+  <path d="M 797 380 L 800.5 383.5 L 807 376" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="824" y="385" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="16">BAR1 PCIe P2P + NVLink4<tspan fill="#4ade80" font-size="12" font-weight="700"></tspan></text>
+  <circle cx="802" cy="417" r="10" fill="#104024" stroke="#22c55e" stroke-width="1.5"/>
+  <path d="M 797 417 L 800.5 420.5 L 807 413" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="824" y="422" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="16">32 GiB Resizable BAR1<tspan fill="#4ade80" font-size="12" font-weight="700"></tspan></text>
+  <circle cx="802" cy="454" r="10" fill="#104024" stroke="#22c55e" stroke-width="1.5"/>
+  <path d="M 797 454 L 800.5 457.5 L 807 450" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="824" y="459" fill="#e2e8f0" font-family="Inter, system-ui, sans-serif" font-size="16">Tensor Core Unlock<tspan fill="#4ade80" font-size="12" font-weight="700"></tspan></text>
+  <line x1="64" y1="598" x2="1136" y2="598" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="64" y="628" fill="#38bdf8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="600">github.com/TheInfamousJrod/frieza</text>
+  <text x="1136" y="628" text-anchor="end" fill="#64748b" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">Apache-2.0  |  2026-12-19  |  Linux RTX 3090 Suite</text>
+</svg>

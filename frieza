@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Executable entrypoint for running Frieza directly from a source checkout."""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+SRC = os.path.join(ROOT, "src")
+if SRC not in sys.path:
+    sys.path.insert(0, SRC)
+
+from frieza.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

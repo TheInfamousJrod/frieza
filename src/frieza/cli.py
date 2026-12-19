@@ -1,0 +1,655 @@
+"""Frieza CLI: Linux RTX 3090 LLM Optimization Suite."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+from frieza import __version__
+from frieza.comm.patch_sglang import patch_sglang
+from frieza.comm.patch_vllm import patch_vllm
+from frieza.nvml import NVMLClient
+from frieza.probe import run_probe
+from frieza.profiles import (
+    SYSTEMD_SERVICE_PATH,
+    apply_group,
+    auto_detect_3090_indices,
+    build_profiles,
+    check_preapply_safety,
+    collect_profile_status,
+    detect_p0_active,
+    generate_systemd_unit,
+    has_valid_soak_receipt,
+    parse_gpu_list,
+    resolve_specs,
+    validate_spec,
+)
+from frieza.share import (
+    REPO_URL,
+    SNAPSHOT_DIR,
+    capture_snapshot,
+    compute_diff,
+    export_png,
+    format_share_text,
+    load_snapshot,
+    render_svg_card,
+    save_snapshot,
+    stock_reference_baseline,
+)
+from frieza.soak import parse_endpoint, run_soak
+from frieza.stress import run_bench, run_stress, run_tune
+from frieza.ui import UI, visible_len as visible_len_safe
+from frieza.unlocks import (
+    apply_cpu_governor,
+    apply_p0_unlock,
+    apply_rebar_modprobe,
+    build_vbios_guide,
+    plan_or_apply_kernel_flags,
+    plan_p2p_driver,
+    plan_tensor_unlock,
+)
+
+
+def _fmt_bar1(mib: int | None) -> str:
+    if mib is None:
+        return "n/a"
+    if mib >= 1024 and mib % 1024 == 0:
+        return f"{mib // 1024} GiB"
+    return f"{mib} MiB"
+
+
+def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
+    out: list[str] = []
+    distro = data["distro"]
+    boot = data["boot"]
+    cpu = data["cpu"]
+    drv = data["driver"]
+    topo = data["topology"]
+    g3090 = [g for g in data["gpus"] if g.get("is_3090")]
+    opts = data["optimizations"]
+    done = sum(1 for o in opts if o["status"] == "ALREADY_ACTIVE")
+
+    omarchy_tag = " (Omarchy)" if distro["is_omarchy"] else ""
+    meta = f"v{__version__} {ui.g.dot} Driver {drv['version'] or 'n/a'} {ui.g.dot} {'root' if data['is_root'] else 'user'}"
+    out.append(ui.hero("RTX 3090 Optimization Suite", f"{distro['name']}{omarchy_tag}", meta_right=meta))
+    out.append("")
+
+    # Score & System overview card
+    xid_n = data["xid_count"]
+    xid_pill = (
+        ui.pill(f"{ui.g.check} 0 Xids", "green")
+        if xid_n == 0
+        else (ui.pill(f"{xid_n} Xids", "red") if xid_n is not None else ui.pill("Xid n/a", "muted"))
+    )
+    sb_s = data["secure_boot"]
+    ram_s = f"{cpu['ram_gib']} GiB" if cpu["ram_gib"] else "n/a"
+    if cpu.get("dmi_ram"):
+        dr = cpu["dmi_ram"]
+        ram_s += f" ({dr['dimms']}x {dr['type']} @ {dr['configured_speed']})"
+    nvl_pairs = topo["nvlink_pairs_count"]
+    nvl_s = (
+        f"{nvl_pairs} NVLink4 pair{'s' if nvl_pairs != 1 else ''} {topo['nvlink_pairs']}"
+        if nvl_pairs
+        else "None (bridgeless PCIe)"
+    )
+    p2p_s = (
+        f"{topo['p2p_ok_3090_pairs']}/{topo['p2p_total_3090_pairs']} OK"
+        if topo["p2p_total_3090_pairs"]
+        else "n/a"
+    )
+    board_s = f"{cpu['board_vendor']} {cpu['board_name']}".strip()
+    if cpu.get("bios_version"):
+        board_s += f" (BIOS {cpu['bios_version']})"
+
+    overview = [
+        f"{ui.c('muted', 'Score')}       {ui.progress_bar(done, len(opts), bar_width=28)}   {xid_pill}",
+        "",
+        f"{ui.c('muted', 'Platform')}    {board_s or 'unknown'}",
+        f"{ui.c('muted', 'RAM / CPU')}   {ram_s}  {ui.g.dot}  gov: {cpu['governor']}  {ui.g.dot}  EPP: {cpu['epp']}",
+        f"{ui.c('muted', 'Boot')}        {boot['kind']}  {ui.g.dot}  initramfs: {distro['initramfs']}  {ui.g.dot}  SecureBoot: {sb_s}",
+        f"{ui.c('muted', 'Topology')}    {len(g3090)}x RTX 3090  {ui.g.dot}  NVLink: {nvl_s}  {ui.g.dot}  P2P: {p2p_s}",
+    ]
+    if boot.get("has_btrfs_snapshots"):
+        overview.append(f"{ui.c('muted', 'Snapshots')}   Snapper/Btrfs detected")
+    out.append(ui.card("SYSTEM OVERVIEW", overview, accent="green" if done == len(opts) else "border"))
+    out.append("")
+
+    # GPU table card
+    headers = ["GPU", "MODEL", "BUS", "BAR1", "PCIE", "VBIOS", "CORE", "VRAM", "PWR"]
+    trows = []
+    for g in data["gpus"]:
+        core_s = f"{g['core_c']}C" if g["core_c"] is not None else "n/a"
+        vram_val = f"{g['junc_c']:.0f}C" if g["junc_c"] is not None else "n/a"
+        if g["junc_c"] is not None and g["junc_c"] >= 92:
+            vram_val = ui.c("red", vram_val)
+        elif g["junc_c"] is not None and g["junc_c"] >= 82:
+            vram_val = ui.c("amber", vram_val)
+        elif g["junc_c"] is not None:
+            vram_val = ui.c("green", vram_val)
+        pwr_s = f"{g['power_w']:.0f}/{g['power_limit_w'] or '?'}W" if g["power_w"] is not None else "n/a"
+        bar1_s = _fmt_bar1(g["bar1_mib"])
+        if g["is_3090"] and g["bar1_mib"] and g["bar1_mib"] >= 16384:
+            bar1_s = ui.c("green", bar1_s)
+        short_name = g["name"].replace("NVIDIA GeForce ", "")
+        trows.append(
+            [
+                str(g["index"]),
+                short_name,
+                g["pci_bus_id"],
+                bar1_s,
+                f"G{g['pcie_gen']} {g['pcie_width']}",
+                g["vbios"],
+                core_s,
+                vram_val,
+                pwr_s,
+            ]
+        )
+    out.append(
+        ui.card(
+            "DETECTED GPUS",
+            ui.table(headers, trows, aligns=["r", "l", "l", "r", "l", "l", "r", "r", "r"]),
+            subtitle=f"{len(data['gpus'])} total {ui.g.dot} VRAM via rootless NvAPI",
+        )
+    )
+    out.append("")
+
+    # Optimization Eligibility Matrix (clean two-column layout, zero truncation)
+    opt_lines: list[str] = []
+    for o in opts:
+        pill = ui.status_pill(o["status"])
+        pad = " " * max(1, 15 - visible_len_safe(pill))
+        opt_lines.append(f"{pill}{pad}{ui.bold(o['title'])}")
+        opt_lines.append(f"               {ui.c('muted', o['summary'])}")
+    out.append(ui.card("OPTIMIZATION MATRIX", opt_lines, accent="cyan"))
+    out.append("")
+    out.append(
+        ui.c("muted", f"  Next: {ui.c('text', 'frieza plan')} to inspect actions  {ui.g.dot}  "
+                      f"{ui.c('text', 'frieza share')} to export a before/after card  {ui.g.dot}  "
+                      f"Monitor live with RigTop: https://github.com/TheInfamousJrod/rigtop")
+    )
+    return "\n".join(out)
+
+
+def _render_plan(ui: UI, data: dict[str, Any]) -> str:
+    groups = [
+        ("ELIGIBLE_NO_SUDO", "STEP 1: NO SUDO REQUIRED", "cyan"),
+        ("ELIGIBLE_RUNTIME_SUDO", "STEP 2: RUNTIME SUDO (NO REBOOT)", "border"),
+        ("ELIGIBLE_REBOOT_REQUIRED", "STEP 3: REBOOT REQUIRED", "border"),
+        ("MANUAL_BIOS_OR_VBIOS", "STEP 4: MANUAL BIOS / VBIOS", "border"),
+    ]
+    out = [ui.hero("Action Plan", "Dry-run preview ordered by safety and privilege tier")]
+    for status, title, acc in groups:
+        items = [o for o in data["optimizations"] if o["status"] == status]
+        if not items:
+            continue
+        lines: list[str] = []
+        for o in items:
+            lines.append(f"{ui.status_pill(status)}  {ui.bold(o['title'])}")
+            lines.append(f"   {ui.c('muted', o['summary'])}")
+            lines.append(f"   {ui.c('cyan', ui.g.arrow)} {o['command']}")
+            lines.append("")
+        out.append("")
+        out.append(ui.card(title, lines[:-1], accent=acc))
+    active = [o for o in data["optimizations"] if o["status"] == "ALREADY_ACTIVE"]
+    if active:
+        out.append("")
+        out.append(ui.banner_unlocked(f"{len(active)} Optimization(s) Already Active", [o["title"] for o in active], badge="ACTIVE"))
+    return "\n".join(out)
+
+
+def _render_profile_status(ui: UI, st: dict[str, Any]) -> str:
+    mode = "P0 unlocked" if st["p0_active"] else "P2 legacy"
+    rows = []
+    for g in st["gpus"]:
+        if g["needs_reset"]:
+            rows.append([str(g["index"]), g["role"], "ERR", "-", "-", "-", "[GPU requires reset]"])
+            continue
+        vram = f"{g['junc_c']:.0f}C" if g["junc_c"] is not None else "n/a"
+        pwr = f"{g['power_w']:.0f}/{g['power_limit_w'] or '?'}W" if g["power_w"] is not None else "n/a"
+        go = f"{g['gpc_offset_mhz']:+d}" if g["gpc_offset_mhz"] is not None else "n/a"
+        mo = f"{g['mem_offset_mhz']:+d}" if g["mem_offset_mhz"] is not None else "n/a"
+        rows.append(
+            [
+                str(g["index"]),
+                g["role"],
+                g["pstate"] or "-",
+                f"{g['core_c']}C" if g["core_c"] is not None else "n/a",
+                vram,
+                pwr,
+                f"{g['gr_mhz'] or 0}/{g['mem_mhz'] or 0} ({go}/{mo})",
+            ]
+        )
+    lines = ui.table(
+        ["GPU", "ROLE", "PST", "CORE", "VRAM", "POWER", "GR/MEM MHz (GPC/MEM OFF)"],
+        rows,
+        aligns=["r", "l", "c", "r", "r", "r", "l"],
+    )
+    if st["advisories"]:
+        lines.append("")
+        for a in st["advisories"]:
+            lines.append(f"{ui.pill('TIP', 'amber')} {a}")
+    return ui.card(
+        "GPU PROFILE STATUS",
+        lines,
+        subtitle=f"{mode} {ui.g.dot} Main {st['main_total_w']:.0f}W {ui.g.dot} Worker {st['worker_total_w']:.0f}W",
+    )
+
+
+def _interactive_menu(ui: UI) -> int:
+    while True:
+        print(
+            ui.hero(
+                "RTX 3090 Optimization Suite",
+                "Select an action (read-only options require no sudo)",
+                meta_right=f"v{__version__}",
+            )
+        )
+        print()
+        options = [
+            "1  Scan system & eligibility matrix (frieza doctor)",
+            "2  Show prioritized action plan (frieza plan)",
+            "3  Show live GPU profile & VRAM temps (frieza profile status)",
+            "4  Preview sudo-tier modes (frieza sudo-policy)",
+            "5  Multi-GPU communicator info for vLLM & SGLang (NVLink + bridgeless PCIe)",
+            "6  Capture anonymized snapshot & generate shareable card",
+            "7  Read-only VBIOS & BIOS checklist (frieza vbios-guide)",
+            "q  Quit",
+        ]
+        print(ui.card("MENU", options, accent="border"))
+        try:
+            choice = input("\nSelect option [1-7, q]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        print()
+        if choice in ("q", "quit", "exit"):
+            return 0
+        if choice == "1":
+            print(_render_doctor(ui, run_probe()))
+        elif choice == "2":
+            print(_render_plan(ui, run_probe()))
+        elif choice == "3":
+            mg = auto_detect_3090_indices()
+            print(_render_profile_status(ui, collect_profile_status(mg, ())))
+        elif choice == "4":
+            print(_render_sudo_policy(ui))
+        elif choice == "5":
+            print(_render_comm_info(ui))
+        elif choice == "6":
+            snap = capture_snapshot(run_probe(), label="current")
+            p = save_snapshot(snap)
+            diff = compute_diff(stock_reference_baseline(snap), snap)
+            svg_p = Path.cwd() / "frieza-results.svg"
+            svg_p.write_text(render_svg_card(diff), encoding="utf-8")
+            print(ui.banner_unlocked("Shareable Card Generated", [f"Snapshot: {p}", f"SVG card: {svg_p}", f"Link: {REPO_URL}"], badge="READY"))
+        elif choice == "7":
+            print(_render_vbios(ui, build_vbios_guide()))
+        print()
+
+
+def _render_sudo_policy(ui: UI) -> str:
+    lines = [
+        f"{ui.pill('none', 'green')}  Read-only doctor, user-level ~/.nv P0 unlock, vLLM/SGLang comm patch, snapshot/share.",
+        f"{ui.pill('prompt', 'amber')}  Default when applying system changes: prints exact sudo commands before asking.",
+        f"{ui.pill('scoped', 'amber')}  Optional time-limited sudoers rule for unattended tuning/soak tests (auto-expires).",
+        "",
+        ui.c("muted", "All mutating commands support --dry-run and create timestamped backups before editing."),
+    ]
+    return ui.card("SUDO PRIVACY TIERS", lines, accent="cyan")
+
+
+def _render_comm_info(ui: UI) -> str:
+    lines = [
+        ui.bold("Works for both NVLink4 pairs and bridgeless PCIe-only RTX 3090 rigs."),
+        "",
+        f"{ui.pill('BEST', 'green')}  NVLink4 pairs: TP2_NVLINK (single pair) and TP4_HIERAR (2x pairs over PCIe).",
+        f"{ui.pill('GOOD', 'cyan')}  Bridgeless PCIe: PCIE_COMM uses pinned /dev/shm + Copy-Engine DMA (zero bridges, zero P2P).",
+        "",
+        f"  vLLM   : frieza comm install --engine vllm   --target-dir /path/to/vllm",
+        f"  SGLang : frieza comm install --engine sglang --target-dir /path/to/sglang",
+        f"  Revert : frieza comm revert  --engine <vllm|sglang> --target-dir <path>",
+    ]
+    return ui.card("MULTI-GPU COMMUNICATOR", lines, accent="cyan")
+
+
+def _render_vbios(ui: UI, info: dict[str, Any]) -> str:
+    rows = []
+    for c in info["cards"]:
+        b_s = _fmt_bar1(c["bar1_mib"])
+        flag = ui.pill(f"{ui.g.check} REBAR", "green") if not c["needs_rebar_vbios"] else ui.pill("CHECK", "amber")
+        rows.append([str(c["index"]), c["pci_bus_id"], c["subsystem_id"] or "n/a", c["vbios"], b_s, flag])
+    lines = ui.table(["GPU", "BUS", "SUBSYSTEM ID", "VBIOS", "BAR1", "STATUS"], rows, aligns=["r", "l", "l", "l", "r", "c"])
+    lines.append("")
+    lines.extend(ui.c("muted", s) for s in info["steps"])
+    return ui.card("VBIOS & BIOS CHECKLIST (READ-ONLY)", lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
+    common.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS, help="Disable ANSI colors.")
+    common.add_argument("--ascii", action="store_true", default=argparse.SUPPRESS, help="Use ASCII-only box drawing and icons.")
+    common.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview changes without modifying the system.")
+    common.add_argument("--sudo-mode", choices=["none", "prompt", "scoped"], default=argparse.SUPPRESS)
+
+    ap = argparse.ArgumentParser(prog="frieza", description="Frieza: Linux RTX 3090 LLM Optimization Suite")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output.")
+    ap.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
+    ap.add_argument("--ascii", action="store_true", help="Use ASCII-only box drawing and icons.")
+    ap.add_argument("--dry-run", action="store_true", help="Preview changes without modifying the system.")
+    ap.add_argument("--sudo-mode", choices=["none", "prompt", "scoped"], default="prompt")
+
+    sub = ap.add_subparsers(dest="cmd")
+
+    sub.add_parser("doctor", parents=[common], help="Read-only system, GPU, topology, and eligibility scan.")
+    sub.add_parser("plan", parents=[common], help="Show prioritized optimization plan by privilege tier.")
+    sub.add_parser("sudo-policy", parents=[common], help="Explain none / prompt / scoped sudo modes.")
+    sub.add_parser("vbios-guide", parents=[common], help="Read-only Subsystem ID, VBIOS, and BAR1 checklist.")
+
+    p_apply = sub.add_parser("apply", parents=[common], help="Apply or preview an optimization (defaults to dry-run preview unless --yes).")
+    p_apply.add_argument(
+        "target",
+        choices=["p0-unlock", "rebar-modprobe", "cpu-governor", "kernel-flags", "tensor-unlock", "p2p-driver"],
+    )
+    p_apply.add_argument("--system", action="store_true", help="Apply P0 profile system-wide (/etc/nvidia) instead of ~/.nv.")
+    p_apply.add_argument("--persist", action="store_true", help="Install systemd unit where supported.")
+    p_apply.add_argument("--revert", action="store_true", help="Revert the selected optimization.")
+    p_apply.add_argument("--yes", action="store_true", help="Actually write changes instead of dry-run preview.")
+    p_apply.add_argument("--pci-realloc", action="store_true", help="Force pci=realloc=on for kernel-flags.")
+
+    p_prof = sub.add_parser("profile", parents=[common], help="Inspect or apply SM86 V/F + power profiles.")
+    p_prof.add_argument("action", choices=["status", "list", "stock", "eco", "balanced", "max", "sprint"])
+    p_prof.add_argument("--gpus", default="", help="Comma-separated GPU indices (auto-detects RTX 3090s).")
+    p_prof.add_argument("--main-gpus", default="")
+    p_prof.add_argument("--worker-gpus", default="")
+    p_prof.add_argument("--mem", type=int, default=None)
+    p_prof.add_argument("--main-mem", type=int, default=None)
+    p_prof.add_argument("--worker-mem", type=int, default=None)
+    p_prof.add_argument("--worker-cap", type=int, default=None)
+    p_prof.add_argument("--allow-low-power", action="store_true")
+    p_prof.add_argument("--force-mem", action="store_true")
+    p_prof.add_argument("--install-systemd", action="store_true")
+    p_prof.add_argument("--force-without-soak", action="store_true")
+
+    p_bench = sub.add_parser("bench", parents=[common], help="Measure BF16/FP16 TFLOPS, GDDR6X bandwidth, and P2P access (requires PyTorch).")
+    p_bench.add_argument("--gpus", default="")
+
+    p_tune = sub.add_parser("tune", parents=[common], help="Per-GPU V/F and GDDR6X binning sweep (requires root + PyTorch).")
+    p_tune.add_argument("--gpus", default="")
+    p_tune.add_argument("--duration-per-step", type=float, default=8.0)
+
+    p_soak = sub.add_parser("soak", parents=[common], help="Thermal equilibrium soak certifier (endpoints or --standalone).")
+    p_soak.add_argument("--endpoint", action="append", default=[])
+    p_soak.add_argument("--standalone", action="store_true")
+    p_soak.add_argument("--gpus", default="")
+    p_soak.add_argument("--duration", type=int, default=1800)
+    p_soak.add_argument("--abort-core-c", type=float, default=80.0)
+    p_soak.add_argument("--abort-junc-c", type=float, default=98.0)
+    p_soak.add_argument("--out-dir", default="./soak_logs")
+    p_soak.add_argument("--api-key-env", default="")
+
+    p_comm = sub.add_parser("comm", parents=[common], help="Install, revert, or inspect vLLM / SGLang multi-GPU communicators.")
+    p_comm.add_argument("action", choices=["info", "install", "revert"])
+    p_comm.add_argument("--engine", choices=["vllm", "sglang"], default="sglang")
+    p_comm.add_argument("--target-dir", default="")
+
+    p_snap = sub.add_parser("snapshot", parents=[common], help="Capture a privacy-sanitized before/after snapshot.")
+    p_snap.add_argument("--label", default="after")
+    p_snap.add_argument("--out", default="")
+    p_snap.add_argument("--bench-json", default="")
+    p_snap.add_argument("--soak-json", default="")
+    p_snap.add_argument("--tok-s", type=float, default=None)
+    p_snap.add_argument("--tok-s-label", default="")
+
+    p_share = sub.add_parser("share", parents=[common], help="Generate a shareable 16:9 SVG/PNG before/after results card.")
+    p_share.add_argument("--before", default="")
+    p_share.add_argument("--after", default="")
+    p_share.add_argument("--title", default="RTX 3090 Optimization Results")
+    p_share.add_argument("--out", default="./frieza-results")
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    ui = UI(color=False if (args.no_color or args.json) else None, ascii_only=args.ascii)
+
+    if args.cmd is None:
+        if sys.stdin.isatty() and not args.json:
+            return _interactive_menu(ui)
+        data = run_probe()
+        print(json.dumps(data, indent=2) if args.json else _render_doctor(ui, data))
+        return 0
+
+    if args.cmd == "doctor":
+        data = run_probe()
+        print(json.dumps(data, indent=2) if args.json else _render_doctor(ui, data))
+        return 0
+
+    if args.cmd == "plan":
+        data = run_probe()
+        print(json.dumps(data["optimizations"], indent=2) if args.json else _render_plan(ui, data))
+        return 0
+
+    if args.cmd == "sudo-policy":
+        print(json.dumps({"modes": ["none", "prompt", "scoped"]}) if args.json else _render_sudo_policy(ui))
+        return 0
+
+    if args.cmd == "vbios-guide":
+        info = build_vbios_guide()
+        print(json.dumps(info, indent=2) if args.json else _render_vbios(ui, info))
+        return 0
+
+    if args.cmd == "apply":
+        dry = args.dry_run or (not args.yes)
+        if args.target in ("tensor-unlock", "p2p-driver"):
+            res = plan_tensor_unlock() if args.target == "tensor-unlock" else plan_p2p_driver()
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                lines = [f"{ui.c('cyan', ui.g.arrow)} {cmd}" for cmd in res["commands"]]
+                lines.append("")
+                lines.extend(ui.c("muted", n) for n in res["notes"])
+                print(ui.card(f"UPSTREAM GUIDE: {args.target.upper()}", lines, accent="cyan"))
+            return 0
+        if args.target == "p0-unlock":
+            res = apply_p0_unlock(system=args.system, dry_run=dry, revert=args.revert)
+        elif args.target == "rebar-modprobe":
+            res = apply_rebar_modprobe(dry_run=dry, revert=args.revert)
+        elif args.target == "cpu-governor":
+            res = apply_cpu_governor(dry_run=dry, persist=args.persist)
+        else:
+            res = plan_or_apply_kernel_flags(dry_run=dry, include_pci_realloc=True if args.pci_realloc else None)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif res.get("status") == "unlocked":
+            print(ui.banner_unlocked(args.target, [f"Target: {res.get('target', 'system')}"] + res.get("notes", [])))
+        else:
+            lines = [f"Status : {res.get('status')}", f"Target : {res.get('target', '')}"]
+            if res.get("preview"):
+                lines.extend(["", *str(res["preview"]).splitlines()])
+            if res.get("notes"):
+                lines.extend(["", *(ui.c("muted", n) for n in res["notes"])])
+            if dry:
+                lines.extend(["", ui.c("amber", "Dry-run preview. Re-run with --yes to apply.")])
+            print(ui.card(f"APPLY {args.target.upper()}", lines, accent="cyan"))
+        return 0
+
+    if args.cmd == "profile":
+        p0 = detect_p0_active()
+        profs = build_profiles(p0)
+        if args.action == "list":
+            if args.json:
+                print(json.dumps({k: v.description for k, v in profs.items()}, indent=2))
+            else:
+                lines = [f"{ui.bold(k):10s}  {v.description}" for k, v in profs.items()]
+                print(ui.card("AVAILABLE PROFILES", lines, subtitle="P0 mode" if p0 else "P2 legacy"))
+            return 0
+
+        if args.main_gpus:
+            main_gpus = parse_gpu_list(args.main_gpus)
+        elif args.gpus:
+            main_gpus = parse_gpu_list(args.gpus)
+        else:
+            main_gpus = auto_detect_3090_indices()
+        worker_gpus = parse_gpu_list(args.worker_gpus)
+        if not main_gpus:
+            print("No RTX 3090 GPUs detected. Pass --main-gpus explicitly.", file=sys.stderr)
+            return 1
+
+        st = collect_profile_status(main_gpus, worker_gpus)
+        if args.action == "status":
+            print(json.dumps(st, indent=2) if args.json else _render_profile_status(ui, st))
+            return 0
+
+        prof = profs[args.action]
+        m_spec, w_spec = resolve_specs(prof, args.mem, args.main_mem, args.worker_mem, args.worker_cap)
+        warns = validate_spec("main", m_spec, prof.name == "sprint", p0, args.allow_low_power, args.force_mem)
+        if w_spec and worker_gpus:
+            warns += validate_spec("worker", w_spec, False, p0, args.allow_low_power, args.force_mem)
+        ok, msg = check_preapply_safety(st["gpus"], main_gpus, worker_gpus, prof)
+        if not ok:
+            print(ui.card("SAFETY REFUSAL", [ui.c("red", msg)], accent="red"), file=sys.stderr)
+            return 2
+
+        if args.install_systemd:
+            s_ok, s_msg = has_valid_soak_receipt()
+            if not s_ok and not args.force_without_soak:
+                print(ui.card("SOAK GATE", [ui.c("amber", s_msg)], accent="red"), file=sys.stderr)
+                return 2
+            unit = generate_systemd_unit(str(Path(sys.argv[0]).resolve()), prof.name, main_gpus, worker_gpus, args.mem, args.worker_cap)
+            if args.dry_run:
+                print(ui.card("SYSTEMD UNIT PREVIEW", unit.splitlines(), accent="cyan"))
+                return 0
+            SYSTEMD_SERVICE_PATH.write_text(unit, encoding="utf-8")
+
+        all_g = tuple(sorted(set(main_gpus + worker_gpus)))
+        if args.dry_run:
+            notes = apply_group(None, main_gpus, m_spec, dry_run=True)  # type: ignore[arg-type]
+            if w_spec and worker_gpus:
+                notes += apply_group(None, worker_gpus, w_spec, dry_run=True)  # type: ignore[arg-type]
+            print(ui.card(f"PROFILE DRY-RUN: {prof.name.upper()}", notes + warns, accent="cyan"))
+            return 0
+        with NVMLClient(all_g) as nvml:
+            notes = apply_group(nvml, main_gpus, m_spec, dry_run=False)
+            if w_spec and worker_gpus:
+                notes += apply_group(nvml, worker_gpus, w_spec, dry_run=False)
+        print(ui.banner_unlocked(f"Profile '{prof.name}' Applied", notes + warns, badge="APPLIED"))
+        return 0
+
+    if args.cmd == "bench":
+        gpus = parse_gpu_list(args.gpus)
+        res = run_bench(gpus)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            rows = []
+            for k, v in res["gpus"].items():
+                rows.append(
+                    [
+                        k,
+                        f"{v['bf16_tflops']:.1f}",
+                        f"{v['fp16_tflops']:.1f}",
+                        f"{v['d2d_gb_s']:.1f} GB/s",
+                        f"{v['mid_pstate'] or '-'} @ {v['mid_mem_mhz'] or 0}",
+                        f"{v['junc_c']:.0f}C" if v["junc_c"] is not None else "n/a",
+                    ]
+                )
+            lines = ui.table(["GPU", "BF16 TF", "FP16 TF", "D2D BW", "MID-LOAD MEM", "VRAM"], rows)
+            dma = res.get("pcie_dma", {})
+            if dma:
+                lines.append("")
+                lines.append(f"PCIe DMA: H2D {dma.get('h2d_gb_s', 0):.1f} GB/s  {ui.g.dot}  D2H {dma.get('d2h_gb_s', 0):.1f} GB/s  {ui.g.dot}  New Xids: {res['new_xids']}")
+            print(ui.banner_unlocked("Hardware Benchmark Complete", lines, badge="BENCH") if res["new_xids"] == 0 else ui.card("BENCH WARNING", lines, accent="red"))
+        return 0 if res["new_xids"] == 0 else 1
+
+    if args.cmd == "tune":
+        gpus = parse_gpu_list(args.gpus) or auto_detect_3090_indices()
+        res = run_tune(gpus, detect_p0_active(), duration_per_step=args.duration_per_step)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "soak":
+        eps = [parse_endpoint(s) for s in args.endpoint]
+        gpus = parse_gpu_list(args.gpus) or auto_detect_3090_indices()
+        res = run_soak(
+            gpu_ids=gpus,
+            duration_s=args.duration,
+            endpoints=eps,
+            standalone=args.standalone,
+            abort_core_c=args.abort_core_c,
+            abort_junc_c=args.abort_junc_c,
+            api_key_env=args.api_key_env,
+            out_dir=args.out_dir,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            lines = [f"Duration: {res['duration_s']}s  {ui.g.dot}  Avg/Peak: {res['combined_power_w']['avg']:.0f}/{res['combined_power_w']['peak']:.0f}W  {ui.g.dot}  New Xids: {res['new_xids']}"]
+            for idx, gs in res["gpus"].items():
+                j_s = f"VRAM {gs['last_5m_junc_c']:.0f}/{gs['peak_junc_c']:.0f}C" if gs["peak_junc_c"] is not None else "VRAM n/a"
+                lines.append(f"GPU {idx}: Core pk {gs['peak_core_c']}C (drift {gs['drift_last_10m_c']:+.2f}C)  {ui.g.dot}  {j_s}  {ui.g.dot}  {gs['busy_sm_mhz']:.0f} MHz")
+            print(ui.banner_unlocked("Thermal Soak Passed", lines, badge="PASS") if res["passed"] else ui.card("THERMAL SOAK FAILED", lines, accent="red"))
+        return 0 if res["passed"] else 1
+
+    if args.cmd == "comm":
+        if args.action == "info":
+            print(json.dumps({"engines": ["vllm", "sglang"], "modes": ["tp2_nvlink", "tp4_hierar", "pcie_ce"]}) if args.json else _render_comm_info(ui))
+            return 0
+        if not args.target_dir:
+            print("--target-dir is required for install/revert.", file=sys.stderr)
+            return 1
+        fn = patch_vllm if args.engine == "vllm" else patch_sglang
+        res = fn(Path(args.target_dir), revert=(args.action == "revert"))
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif res["status"] == "patched":
+            print(ui.banner_unlocked(f"{args.engine.upper()} Communicator Installed", [f"Target: {res['target']}", f"Backup: {res['backup']}", "Largest gains on NVLink4 pairs; bridgeless PCIe mode also included."]))
+        else:
+            print(ui.card("COMMUNICATOR REVERTED", [f"Restored {res['target']}"], accent="cyan"))
+        return 0
+
+    if args.cmd == "snapshot":
+        probe = run_probe()
+        bench = json.loads(Path(args.bench_json).read_text(encoding="utf-8")) if args.bench_json else None
+        soak = json.loads(Path(args.soak_json).read_text(encoding="utf-8")) if args.soak_json else None
+        snap = capture_snapshot(probe, bench_data=bench, label=args.label, soak_data=soak, tok_s=args.tok_s, tok_s_label=args.tok_s_label)
+        path = save_snapshot(snap, Path(args.out) if args.out else None)
+        if args.json:
+            print(json.dumps({"path": str(path), "snapshot": snap}, indent=2))
+        else:
+            print(ui.banner_unlocked("Privacy-Sanitized Snapshot Saved", [f"File: {path}", "Contains zero hostnames, IPs, usernames, or local paths."], badge="SAVED"))
+        return 0
+
+    if args.cmd == "share":
+        if args.after:
+            after = load_snapshot(args.after)
+        else:
+            after = capture_snapshot(run_probe(), label="after")
+        before = load_snapshot(args.before) if args.before else stock_reference_baseline(after)
+        diff = compute_diff(before, after)
+        out_base = Path(args.out)
+        if out_base.suffix.lower() in (".svg", ".png"):
+            out_base = out_base.with_suffix("")
+        out_base.parent.mkdir(parents=True, exist_ok=True)
+        svg_path = out_base.with_suffix(".svg")
+        png_path = out_base.with_suffix(".png")
+        svg_path.write_text(render_svg_card(diff, title=args.title), encoding="utf-8")
+        png_ok, png_msg = export_png(svg_path, png_path)
+        text_summary = format_share_text(diff)
+        if args.json:
+            print(json.dumps({"svg": str(svg_path), "png": str(png_path) if png_ok else None, "png_note": png_msg, "summary": text_summary}, indent=2))
+        else:
+            lines = [f"SVG card : {svg_path}", f"PNG card : {png_path if png_ok else png_msg}", f"GitHub   : {REPO_URL}", "", *text_summary.splitlines()]
+            print(ui.banner_unlocked("Shareable Results Card Ready", lines, badge="SHARE"))
+        return 0
+
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

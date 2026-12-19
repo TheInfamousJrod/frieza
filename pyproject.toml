@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frieza"
+version = "0.1.0"
+description = "Linux RTX 3090 LLM Optimization Suite"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+gpu = ["torch"]
+
+[project.scripts]
+frieza = "frieza.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["frieza*"]
