@@ -67,3 +67,26 @@ Description: Linux RTX 3090 (SM86) LLM optimization suite
  reversible vLLM/SGLang communicators, and exports sanitized shareable
  before/after results cards.
 
+Package: frieza
+Version: 0.1.3
+Architecture: all
+Maintainer: Jared <69087334+TheInfamousJrod@users.noreply.github.com>
+Installed-Size: 700
+Depends: python3 (>= 3.10)
+Recommends: pciutils, dmidecode
+Filename: pool/main/f/frieza/frieza_0.1.3_all.deb
+Size: 115726
+MD5sum: adcbf0799d5645899568f5fe886625a2
+SHA1: 1d9071c88af9425ecd387c9a330e9a13b0e2bc01
+SHA256: ed4589ca189e309764da4c3c862b2116e8d6b4bf7c445906d277bbce1f1e9c5c
+Section: utils
+Priority: optional
+Homepage: https://github.com/TheInfamousJrod/frieza
+Description: Linux RTX 3090 (SM86) LLM optimization suite
+ Scans Linux rigs for RTX 3090 eligibility (CUDA P0 memory lock, CPU
+ governor, V/F undervolt and power caps, kernel PCIe/IOMMU flags, ReBAR,
+ Tensor Core unlock, BAR1 PCIe P2P + NVLink4), enforces hardware safety
+ guardrails, runs stress and 30-minute thermal soak certification, installs
+ reversible vLLM/SGLang communicators, and exports sanitized shareable
+ before/after results cards.
+
