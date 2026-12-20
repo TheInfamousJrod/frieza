@@ -356,6 +356,8 @@ class UI:
             return self.pill("UPSTREAM GUIDE", "muted")
         if category == "UNSUPPORTED_DRIVER":
             return self.pill("DRV >= 595.45", "muted")
+        if category == "NOT_APPLICABLE":
+            return self.pill("- N/A", "muted")
         if category == "WARNING_SMALL_BAR1_HANG_RISK":
             return self.pill("! WARNING", "amber")
         if category == "WARNING":
@@ -425,24 +427,30 @@ class UI:
         vl = self.c(bcol, g.v)
         body: list[str] = []
         for ln in lines:
-            for wln in wrap_ansi(ln, inner):
-                body.append(f"{vl}  {self._pad_line(wln, inner)}  {vl}")
+            raw_parts = str(ln).splitlines() or [""]
+            for raw_ln in raw_parts:
+                for wln in wrap_ansi(raw_ln, inner):
+                    body.append(f"{vl}  {self._pad_line(wln, inner)}  {vl}")
         return "\n".join([top, *body, bot])
 
     def divider(self, width: int | None = None, accent: str = "border") -> str:
         w = width or self.width
         return self.c(accent, self.g.ml + self.g.h * (w - 2) + self.g.mr)
 
-    def banner_unlocked(self, title: str, lines: Sequence[str], badge: str = "UNLOCKED") -> str:
+    def banner_unlocked(self, title: str, lines: Sequence[str], badge: str = "UNLOCKED", raw_lines: bool = False) -> str:
         header = f"{self.g.check} {badge}: {title}"
         body = [""]
-        for ln in lines:
-            if not ln.strip():
-                body.append("")
-            elif ln.startswith("-") or ln.startswith("  ") or ln.startswith("Scanned ") or ln.startswith("RTX "):
-                body.append(f"   {ln}")
-            else:
-                body.append(f"{self.c('green', self.g.check)}  {ln}")
+        if raw_lines:
+            body.extend(str(ln) for ln in lines)
+        else:
+            for ln in lines:
+                plain = ANSI_RE.sub("", str(ln))
+                if not plain.strip():
+                    body.append("")
+                elif plain.startswith("-") or plain.startswith("  ") or plain.startswith("Scanned ") or plain.startswith("RTX "):
+                    body.append(f"   {ln}")
+                else:
+                    body.append(f"{self.c('green', self.g.check)}  {ln}")
         body.append("")
         return self.card(header, body, accent="green")
 

@@ -4,18 +4,20 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 from typing import Any, Callable
 
 from frieza.nvml import NVML_PSTATE_0, NVML_PSTATE_2, NVMLClient
 from frieza.thermals import is_root, query_gpus, resolve_user_home
 
-MAIN_SIMUL_MAX_W = 330
+MAIN_SIMUL_MAX_W = 350
 MAIN_SPRINT_MAX_W = 350
 WORKER_MAX_W = 280
 MIN_PL_W = 260
@@ -74,8 +76,8 @@ def build_profiles(p0_active: bool) -> dict[str, ProfileDef]:
     return {
         "stock": ProfileDef(
             name="stock",
-            description="Stock V/F and memory clocks (330W cap; optional secondary tier 260W).",
-            main=GroupSpec(pl_w=330, gpc_mhz=0, cap_mhz=0, mem_mhz=0),
+            description="Stock V/F and memory clocks (factory PL by default; optional --keep-pl or --pl).",
+            main=GroupSpec(pl_w=350, gpc_mhz=0, cap_mhz=0, mem_mhz=0),
             worker=GroupSpec(pl_w=260, gpc_mhz=0, cap_mhz=0, mem_mhz=0),
             is_oc=False,
         ),
@@ -181,9 +183,25 @@ def _read_proc_driver_version() -> str:
     try:
         txt = Path("/proc/driver/nvidia/version").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return ""
-    m = re.search(r"Module\s+(\d+\.\d+(?:\.\d+)?)", txt)
-    return m.group(1) if m else ""
+        txt = ""
+    m = re.search(r"Module(?:\s+for\s+\S+)?\s+(\d+\.\d+(?:\.\d+)?)", txt)
+    if m:
+        return m.group(1)
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            first = r.stdout.strip().splitlines()[0].strip()
+            if re.match(r"^\d+\.\d+(?:\.\d+)?$", first):
+                return first
+    except Exception:
+        pass
+    return ""
 
 
 def detect_p0_active(driver_version: str = "") -> bool:
@@ -247,6 +265,8 @@ def validate_spec(
         raise ValueError(f"{role} power limit {spec.pl_w}W outside [{floor_w}..{max_w}]W{hint}")
     if spec.pl_w < MIN_PL_W:
         warnings.append(f"{role} PL {spec.pl_w}W is below the 260W efficiency floor.")
+    if is_main and not single_gpu and not is_sprint and spec.pl_w > 330:
+        warnings.append(f"{role} PL {spec.pl_w}W exceeds 330W on a multi-GPU rig; monitor air-cooled VRAM junction temps (<= 98 C).")
     if not (0 <= spec.gpc_mhz <= MAX_GPC_OFFSET):
         raise ValueError(f"{role} GPC offset +{spec.gpc_mhz} MHz outside [0..+{MAX_GPC_OFFSET}]")
 
@@ -311,7 +331,7 @@ def check_preapply_safety(
                 if apps or util is None or pwr is None or util > WORKER_IDLE_MAX_UTIL or pwr >= WORKER_IDLE_MAX_W:
                     return (
                         False,
-                        f"sprint refused: Worker GPU {g['index']} is not idle (apps={len(apps)}, util={util}%, power={pwr}W).",
+                        f"sprint refused: Secondary GPU {g['index']} is not idle (apps={len(apps)}, util={util}%, power={pwr}W).",
                     )
 
     if prof.is_oc:
@@ -363,6 +383,8 @@ def apply_group(
                     pst_s = "" if p0_active else " (P2)"
                     notes.append(f"GPU {g}: PL={applied_pl_s} -> CAP={cap_s} -> GPC=+{gspec.gpc_mhz} / MEM=+{gspec.mem_mhz} MHz{pst_s}")
                 continue
+            if not is_root():
+                raise PermissionError("Applying GPU power/clock profiles requires root (sudo). Re-run with sudo or add --dry-run to preview.")
             if nvml is None:
                 raise RuntimeError("NVMLClient is required when dry_run=False.")
             if step["op"] == "power_limit":
@@ -438,6 +460,7 @@ class FanGuard:
         self._thread: threading.Thread | None = None
         self._prev_handlers: dict[int, Any] = {}
         self._restored = False
+        self._fan_err_reported = False
 
     def _restore_all(self) -> None:
         if self._restored or self._nvml is None:
@@ -464,13 +487,17 @@ class FanGuard:
                         continue
                     target = compute_fan_target_pct(r.get("core_c"), r.get("junc_c"))
                     self._nvml.set_fan_speed_pct(idx, target)
-            except Exception:
-                pass
+            except Exception as ex:
+                if not self._fan_err_reported:
+                    self._fan_err_reported = True
+                    print(f"[frieza] FanGuard warning: failed to set fan speed ({ex})", file=sys.stderr, flush=True)
             self._stop.wait(self.interval_s)
 
     def __enter__(self) -> "FanGuard":
         if not self.gpu_ids:
             return self
+        if self._nvml_factory is NVMLClient and not is_root():
+            raise PermissionError("--fan-guard requires root (sudo) to set NVML fan speeds.")
         self._nvml = self._nvml_factory(self.gpu_ids)
         for g in self.gpu_ids:
             try:
@@ -488,11 +515,13 @@ class FanGuard:
                     self._prev_handlers[sig] = prev
 
                     def _handler(signum, frame, _prev=prev):
+                        # Only signal stop here; __exit__ joins _thread before resetting fans/closing NVML.
                         self._stop.set()
-                        self._restore_all()
                         if callable(_prev):
                             _prev(signum, frame)
-                        elif _prev == signal.SIG_DFL:
+                        elif signum == signal.SIGINT:
+                            raise KeyboardInterrupt
+                        else:
                             raise SystemExit(128 + signum)
 
                     signal.signal(sig, _handler)
@@ -527,13 +556,15 @@ def collect_profile_status(
         nvml = NVMLClient(all_gpus)
     except Exception:
         nvml = None
+    p0_active = detect_p0_active()
+    read_pstate = NVML_PSTATE_0 if p0_active else NVML_PSTATE_2
     try:
         wset = set(worker_gpus)
         advisories: list[str] = []
         for r in rows:
             r["role"] = "worker" if r["index"] in wset else "main"
             if nvml is not None and not r["needs_reset"]:
-                go, mo, pl = nvml.read_offsets(r["index"])
+                go, mo, pl = nvml.read_offsets(r["index"], pstate=read_pstate)
                 r["gpc_offset_mhz"] = go
                 r["mem_offset_mhz"] = mo
                 r["pl_nvml_w"] = pl
@@ -542,13 +573,15 @@ def collect_profile_status(
                 r["mem_offset_mhz"] = None
                 r["pl_nvml_w"] = None
             if r.get("pwr_cap_active") and (r.get("util_pct") or 0) >= 80:
+                rec_cap = 1830 if r["role"] == "worker" else 1950
                 advisories.append(
-                    f"GPU {r['index']} is hitting its software power cap (SW_PWR_CAP); consider clamping clock cap to 1830 MHz to drop VRAM junction heat."
+                    f"GPU {r['index']} ({'secondary' if r['role'] == 'worker' else 'primary'}) is hitting SW_PWR_CAP; "
+                    f"consider clamping clock cap to {rec_cap} MHz (1950 primary / 1830 secondary) to drop VRAM junction heat."
                 )
         main_w = round(sum(r["power_w"] or 0.0 for r in rows if r["role"] == "main"), 1)
         worker_w = round(sum(r["power_w"] or 0.0 for r in rows if r["role"] == "worker"), 1)
         return {
-            "p0_active": detect_p0_active(),
+            "p0_active": p0_active,
             "main_total_w": main_w,
             "worker_total_w": worker_w,
             "total_w": round(main_w + worker_w, 1),
@@ -583,17 +616,31 @@ def resolve_specs(
 
 
 def validate_systemd_binary(frieza_bin: str) -> Path:
-    """Require a root-owned, non-group/world-writable binary for root systemd boot units."""
+    """Require a root-owned, executable, non-group/world-writable binary for root systemd boot units."""
     p = Path(frieza_bin).resolve()
+    if p.name == "cli.py" or (p.suffix == ".py" and os.name != "nt" and not os.access(p, os.X_OK)):
+        which_f = shutil.which("frieza")
+        if which_f:
+            p = Path(which_f).resolve()
+        else:
+            raise ValueError(
+                f"Cannot use non-executable module path {p} as systemd ExecStart. "
+                "Install Frieza system-wide via `sudo apt install frieza` or `sudo pip install --no-deps --break-system-packages .` first."
+            )
     if not p.is_file():
         raise ValueError(f"systemd ExecStart binary not found: {p}")
+    if os.name != "nt" and not os.access(p, os.X_OK):
+        raise PermissionError(
+            f"systemd ExecStart binary is not executable: {p}. "
+            "Install Frieza system-wide via `sudo apt install frieza` or `sudo pip install --no-deps --break-system-packages .` first."
+        )
     if hasattr(p, "stat"):
         st = p.stat()
         if hasattr(st, "st_uid") and is_root():
             if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
                 raise PermissionError(
                     f"Refusing to install root systemd unit pointing to writable/non-root binary {p}. "
-                    "Install frieza into /usr/local/bin/frieza (chown root:root, chmod 0755) first."
+                    "Install Frieza system-wide via `sudo apt install frieza` or `sudo pip install --no-deps --break-system-packages .` first."
                 )
     return p
 
@@ -612,6 +659,7 @@ def generate_systemd_unit(
     from_binning: bool = False,
     binning_path: str = "",
     keep_pl: bool = False,
+    factory_pl: bool = False,
     force_mem: bool = False,
     allow_low_power: bool = False,
     force_unlocked_vf: bool = False,
@@ -624,6 +672,8 @@ def generate_systemd_unit(
         args += ["--worker-gpus", ",".join(str(g) for g in worker_gpus)]
     if keep_pl:
         args.append("--keep-pl")
+    elif factory_pl:
+        args.append("--factory-pl")
     if main_mem is not None:
         args += ["--main-mem", str(main_mem)]
     elif mem_mhz is not None:

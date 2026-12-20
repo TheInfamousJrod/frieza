@@ -48,16 +48,17 @@ def parse_os_release(text: str) -> dict[str, str]:
 
 def detect_initramfs(root: str | Path = "/", distro_id: str = "", family: str = "") -> str:
     r = Path(root)
+    is_live = str(root) == "/"
     if family == "nixos" or distro_id == "nixos":
         return "declarative"
-    if (r / "etc/mkinitcpio.conf").exists() or (root == "/" and shutil.which("mkinitcpio")):
+    if (r / "etc/mkinitcpio.conf").exists() or (is_live and shutil.which("mkinitcpio")):
         return "mkinitcpio"
-    if (r / "etc/initramfs-tools").exists() or (root == "/" and shutil.which("update-initramfs")):
+    if (r / "etc/initramfs-tools").exists() or (is_live and shutil.which("update-initramfs")):
         return "initramfs-tools"
     if (
         (r / "etc/dracut.conf").exists()
         or (r / "etc/dracut.conf.d").exists()
-        or (root == "/" and shutil.which("dracut"))
+        or (is_live and shutil.which("dracut"))
     ):
         return "dracut"
     return "unknown"
@@ -146,32 +147,56 @@ def _parse_mkinitcpio_tokens(body: str) -> list[str]:
     return tokens
 
 
+def _find_mkinitcpio_modules_span(conf_text: str) -> tuple[int, int, str, str, str] | None:
+    """Locate MODULES=(...) allowing ')' inside # comments on single- or multi-line blocks."""
+    m = re.search(r"^([ \t]*MODULES=\()", conf_text, re.MULTILINE)
+    if not m:
+        return None
+    pos = m.end()
+    n = len(conf_text)
+    in_comment = False
+    while pos < n:
+        ch = conf_text[pos]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+        elif ch == "#":
+            in_comment = True
+        elif ch == ")":
+            line_end = conf_text.find("\n", pos)
+            if line_end == -1:
+                line_end = n
+            return m.start(), line_end, m.group(1), conf_text[m.end() : pos], conf_text[pos:line_end]
+        pos += 1
+    return None
+
+
 def patch_mkinitcpio_modules(conf_text: str, module: str = "gpu_unlock") -> str:
     """Insert `module` strictly before any nvidia KMS modules in MODULES=(...)."""
-    pattern = re.compile(r"^(\s*MODULES=\()([^)]*)(\).*)$", re.MULTILINE)
-    m = pattern.search(conf_text)
-    if not m:
+    span = _find_mkinitcpio_modules_span(conf_text)
+    if span is None:
         addition = f"MODULES=({module})\n"
         return conf_text.rstrip() + "\n" + addition if conf_text.strip() else addition
 
-    existing = [tok for tok in _parse_mkinitcpio_tokens(m.group(2)) if tok != module]
+    start, end, prefix, body, suffix = span
+    existing = [tok for tok in _parse_mkinitcpio_tokens(body) if tok != module]
     first_nvidia = next((i for i, tok in enumerate(existing) if tok in NVIDIA_KMS_MODULES), None)
     if first_nvidia is None:
         updated = existing + [module]
     else:
         updated = existing[:first_nvidia] + [module] + existing[first_nvidia:]
-    new_line = f"{m.group(1)}{' '.join(updated)}{m.group(3)}"
-    return conf_text[: m.start()] + new_line + conf_text[m.end() :]
+    new_line = f"{prefix}{' '.join(updated)}{suffix}"
+    return conf_text[:start] + new_line + conf_text[end:]
 
 
 def remove_mkinitcpio_module(conf_text: str, module: str = "gpu_unlock") -> str:
-    pattern = re.compile(r"^(\s*MODULES=\()([^)]*)(\).*)$", re.MULTILINE)
-    m = pattern.search(conf_text)
-    if not m:
+    span = _find_mkinitcpio_modules_span(conf_text)
+    if span is None:
         return conf_text
-    filtered = [tok for tok in _parse_mkinitcpio_tokens(m.group(2)) if tok != module]
-    new_line = f"{m.group(1)}{' '.join(filtered)}{m.group(3)}"
-    return conf_text[: m.start()] + new_line + conf_text[m.end() :]
+    start, end, prefix, body, suffix = span
+    filtered = [tok for tok in _parse_mkinitcpio_tokens(body) if tok != module]
+    new_line = f"{prefix}{' '.join(filtered)}{suffix}"
+    return conf_text[:start] + new_line + conf_text[end:]
 
 
 def plan_gpu_unlock_initramfs(

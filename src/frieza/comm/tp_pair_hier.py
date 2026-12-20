@@ -390,12 +390,28 @@ class TPPairHierComm:
         dist.all_gather_object(devs, dev_idx, group=group)
         stage_tag = "g" + "_".join(str(d) for d in sorted(devs))
 
+        def _check_ok(local_err: str | None) -> None:
+            errs = [None] * world_size
+            dist.all_gather_object(errs, local_err, group=group)
+            bad = [f"rank {i}: {e}" for i, e in enumerate(errs) if e]
+            if bad:
+                raise RuntimeError(f"TPPairHierComm init failed: " + "; ".join(bad))
+
+        ext = None
+        local_err: str | None = None
         if rank == 0:
-            ext = _ext(clear_lock=True, tag=stage_tag)
-        dist.barrier(group=group)
+            try:
+                ext = _ext(clear_lock=True, tag=stage_tag)
+            except Exception as ex:
+                local_err = f"{type(ex).__name__}: {ex}"
+        _check_ok(local_err)
+        local_err = None
         if rank != 0:
-            ext = _ext(clear_lock=False, tag=stage_tag)
-        dist.barrier(group=group)
+            try:
+                ext = _ext(clear_lock=False, tag=stage_tag)
+            except Exception as ex:
+                local_err = f"{type(ex).__name__}: {ex}"
+        _check_ok(local_err)
 
         # Require collective full P2P across sibling and same-parity cross-pair peers.
         needed_peers = {self.pair_peer} | {kp * 2 + self.is_odd for kp in range(self.num_pairs) if kp != self.my_pair}
@@ -424,13 +440,25 @@ class TPPairHierComm:
             def _al(x): return (x + 4095) // 4096 * 4096
             sz_sm = _al((2 + 4) * 128 * 128 + 4 * self.sm_cap + self.num_pairs * 2 * self.sm_rm_cap)
             sz_lg = _al((2 + 4) * 128 * 128 + 4 * self.max_bytes + self.num_pairs * 2 * self.lg_rm_cap)
-            my_base = ext.alloc_ipc_raw(sz_sm + sz_lg, dev_idx)
+            my_base = 0
+            handle_bytes = None
+            a_err: str | None = None
+            try:
+                my_base = ext.alloc_ipc_raw(sz_sm + sz_lg, dev_idx)
+                handle_bytes = bytes(ext.get_ipc_handle(my_base))
+            except Exception as ex:
+                a_err = f"alloc_ipc_raw: {type(ex).__name__}: {ex}"
+            _check_ok(a_err)
             hs = [None] * world_size
-            dist.all_gather_object(hs, bytes(ext.get_ipc_handle(my_base)), group=group)
+            dist.all_gather_object(hs, handle_bytes, group=group)
             opened: dict[int, int] = {rank: my_base}
-            for p in needed_peers:
-                opened[p] = ext.open_ipc_handle(list(hs[p]), dev_idx)
-            dist.barrier(group=group)
+            o_err: str | None = None
+            try:
+                for p in needed_peers:
+                    opened[p] = ext.open_ipc_handle(list(hs[p]), dev_idx)
+            except Exception as ex:
+                o_err = f"open_ipc_handle: {type(ex).__name__}: {ex}"
+            _check_ok(o_err)
             self._ipc_base = my_base
             self.peers_sm = [opened[kp * 2 + self.is_odd] for kp in range(self.num_pairs)]
             self.peers_lg = [opened[kp * 2 + self.is_odd] + sz_sm for kp in range(self.num_pairs)]

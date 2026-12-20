@@ -40,7 +40,9 @@ If an upstream SGLang or vLLM update changed an anchor line, `frieza comm instal
 
 ## Upgrading `humming-kernels` in existing vLLM Docker images
 
-If `frieza doctor` or `frieza comm install --engine vllm` detects `humming-kernels` below `0.1.21.post1`, upgrading eliminates per-launch C++ lookup and attribute overhead (`+1-4%` SM86 decode step rate and `-35%` prefill TTFT in multi-GPU vLLM A/B tests). You can overlay a newer prebuilt `humming` directory without rebuilding the Docker image:
+`humming-kernels` applies specifically to **vLLM W4A16 quantized models** (for example Marlin/Humming FP4/INT4 linear kernels) and does not affect BF16, FP8, or SGLang workloads. If `frieza doctor` or `frieza comm install --engine vllm` detects `humming-kernels` below `0.1.21.post1`, upgrading eliminates per-launch C++ lookup and attribute overhead (`+1-4%` SM86 decode step rate and `-35%` prefill TTFT in multi-GPU vLLM A/B tests).
+
+Install `humming-kernels` from PyPI or build from the upstream `vLLM` / `humming-kernels` release matching your container's CUDA and Python ABI (`pip download humming-kernels==0.1.21.post1` or unpack the matching wheel into a host directory), then overlay it without rebuilding the Docker image:
 
 ```bash
 chmod 755 /path/to/humming-0.1.21.post1/humming/_native/x86_64/nvrtc_compile
@@ -63,3 +65,17 @@ Redirecting `FLASHINFER_WORKSPACE_BASE` to an empty directory forces a full cold
 - Some distributions launch `nvidia-persistenced` with `--no-persistence-mode`, which can drop persistence mode on idle cards. Preview or apply a drop-in override with `./frieza apply persistence-mode --persist` (add `--yes` to write).
 - If `frieza doctor` flags `/dev/shm` as `huge=never` or low `RLIMIT_MEMLOCK`, preview `./frieza apply shm-hugepages` (`huge=within_size` + `memlock unlimited`).
 - If `frieza doctor` or `frieza plan` shows `WARNING_SMALL_BAR1_HANG_RISK`, one or more RTX 3090 cards have P2P active with BAR1 `< 24 GiB`. Enable Above 4G Decoding, Re-Size BAR, and an exact Subsystem-ID-matching OEM ReBAR VBIOS before running sustained P2P workloads.
+
+## Checking for Frieza updates
+
+Frieza never contacts the network automatically. To check GitHub Releases manually, run:
+
+```bash
+frieza --check-update
+```
+
+Or press `u` from the interactive main menu. On Ubuntu/Debian systems installed from the signed APT repository, update Frieza automatically with:
+
+```bash
+sudo apt update && sudo apt upgrade frieza
+```

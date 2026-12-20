@@ -162,15 +162,17 @@ class TestProfilesAndSafety(unittest.TestCase):
         fake_nvml = MagicMock()
         fake_nvml.read_power_constraints_w.return_value = (100, 350)
         fake_nvml.set_offsets.return_value = "modern"
-        notes = apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 1700), dry_run=False)
+        with patch("frieza.profiles.is_root", return_value=True):
+            notes = apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 1700), dry_run=False)
         fake_nvml.set_power_limit_w.assert_called_once_with(0, 310)
         fake_nvml.set_locked_gpu_clocks.assert_called_once_with(0, 210, 1950)
         fake_nvml.set_offsets.assert_called_once_with(0, 120, 1700, also_pstate2=False)
         self.assertTrue(notes)
 
         fake_nvml.read_power_constraints_w.return_value = (100, 300)
-        with self.assertRaises(ValueError):
-            apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 1700), dry_run=False)
+        with patch("frieza.profiles.is_root", return_value=True):
+            with self.assertRaises(ValueError):
+                apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 1700), dry_run=False)
 
     def test_fan_curve_and_fanguard_skips_zero_fan(self):
         from unittest.mock import MagicMock
@@ -235,7 +237,7 @@ class TestProfilesAndSafety(unittest.TestCase):
     def test_single_gpu_350w_keep_factory_pl_p2_pstate_and_receipt_offsets(self):
         import json
         import tempfile
-        from unittest.mock import MagicMock
+        from unittest.mock import MagicMock, patch
         from frieza.nvml import NVML_PSTATE_2
         from frieza.profiles import apply_group, generate_systemd_unit, has_valid_soak_receipt
 
@@ -248,14 +250,16 @@ class TestProfilesAndSafety(unittest.TestCase):
         fake_nvml.set_offsets.return_value = "modern"
 
         # keep_pl leaves power limit untouched, p0_active=False targets NVML_PSTATE_2.
-        notes_k = apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 2200), dry_run=False, p0_active=False, keep_pl=True)
+        with patch("frieza.profiles.is_root", return_value=True):
+            notes_k = apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 2200), dry_run=False, p0_active=False, keep_pl=True)
         fake_nvml.set_power_limit_w.assert_not_called()
         fake_nvml.set_offsets.assert_called_once_with(0, 120, 2200, pstate=NVML_PSTATE_2, also_pstate2=False)
         self.assertIn("PL=keep", notes_k[0])
 
         # factory_pl queries NVML default PL and applies it.
         fake_nvml.reset_mock()
-        notes_f = apply_group(fake_nvml, (0,), GroupSpec(330, 0, 0, 0), dry_run=False, factory_pl=True)
+        with patch("frieza.profiles.is_root", return_value=True):
+            notes_f = apply_group(fake_nvml, (0,), GroupSpec(330, 0, 0, 0), dry_run=False, factory_pl=True)
         fake_nvml.read_default_power_limit_w.assert_called_once_with(0)
         fake_nvml.set_power_limit_w.assert_called_once_with(0, 350)
         self.assertIn("350W (factory)", notes_f[0])
@@ -296,6 +300,89 @@ class TestProfilesAndSafety(unittest.TestCase):
             self.assertFalse(ok_low)
             self.assertIn("below requested", msg_low)
             self.assertTrue(has_valid_soak_receipt(rp, target_gpus=(0,), p0_active=True, expected_offsets={0: (0, 0)})[0])
+
+    def test_open_driver_regex_nvml_fallback_nonroot_guards_and_stock_350w(self):
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from frieza.nvml import (
+            NVML_ERROR_NOT_SUPPORTED,
+            NVML_PSTATE_0,
+            NVML_PSTATE_2,
+            NVML_SUCCESS,
+            NVMLClient,
+        )
+        from frieza.profiles import FanGuard, _read_proc_driver_version, apply_group, validate_systemd_binary
+
+        # Open Kernel Module regex match
+        sample_proc = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  570.124.06  Release Build\n"
+        with patch.object(Path, "read_text", return_value=sample_proc), patch.object(Path, "exists", return_value=True):
+            self.assertEqual(_read_proc_driver_version(), "570.124.06")
+
+        # NVMLClient.set_offsets: P2->P0 reset + partial NOT_SUPPORTED fallback -> "mixed"
+        client = object.__new__(NVMLClient)
+        client.lib = MagicMock()
+        client._has_modern_set = True
+        client._has_legacy_set_gpc = True
+        client._has_legacy_set_mem = True
+        client.ensure_handle = MagicMock(return_value=1)
+        client.lib.nvmlDeviceSetClockOffsets.side_effect = [NVML_SUCCESS, NVML_SUCCESS, NVML_SUCCESS, NVML_SUCCESS]
+        self.assertEqual(client.set_offsets(0, 0, 0, pstate=NVML_PSTATE_2, also_pstate2=True), "modern")
+        # Opposite P-state (P0) must be cleared.
+        called_pstates = [call.args[1]._obj.pstate for call in client.lib.nvmlDeviceSetClockOffsets.call_args_list]
+        self.assertIn(NVML_PSTATE_2, called_pstates)
+        self.assertIn(NVML_PSTATE_0, called_pstates)
+
+        client.lib.nvmlDeviceSetClockOffsets.side_effect = [NVML_ERROR_NOT_SUPPORTED, NVML_SUCCESS]
+        client.lib.nvmlDeviceSetGpcClkVfOffset.return_value = NVML_SUCCESS
+        self.assertEqual(client.set_offsets(0, 120, 1700, pstate=NVML_PSTATE_0, also_pstate2=False), "mixed")
+
+        # apply_group refuses non-root when dry_run=False
+        with patch("frieza.profiles.is_root", return_value=False):
+            with self.assertRaises(PermissionError):
+                apply_group(MagicMock(), (0,), GroupSpec(310, 120, 1950, 1700), dry_run=False)
+
+        # FanGuard refuses non-root with default NVMLClient factory
+        with patch("frieza.profiles.is_root", return_value=False):
+            fg = FanGuard((0,))
+            with self.assertRaises(PermissionError):
+                fg.__enter__()
+
+        # FanGuard signal handler only sets _stop and raises without calling _restore_all directly
+        import signal as _sig
+
+        fake_nvml_fg = MagicMock()
+        fake_nvml_fg.read_num_fans.return_value = 2
+        captured_handlers: dict[int, object] = {}
+        fg2 = FanGuard((0,), interval_s=0.5, nvml_factory=lambda _ids: fake_nvml_fg, query_fn=lambda **kw: ([], {}))
+        called_restore: list[bool] = []
+        fg2._restore_all = lambda: called_restore.append(True)
+        with (
+            patch("frieza.profiles.signal.getsignal", return_value=_sig.SIG_DFL),
+            patch("frieza.profiles.signal.signal", side_effect=lambda s, h: captured_handlers.__setitem__(int(s), h)),
+        ):
+            fg2.__enter__()
+            try:
+                handler = captured_handlers[int(_sig.SIGINT)]
+                self.assertTrue(callable(handler))
+                with self.assertRaises(KeyboardInterrupt):
+                    handler(_sig.SIGINT, None)
+                self.assertTrue(fg2._stop.is_set())
+                self.assertEqual(called_restore, [])
+            finally:
+                fg2.__exit__(None, None, None)
+
+        # validate_systemd_binary rejects non-executable cli.py
+        with tempfile.TemporaryDirectory() as td:
+            cli_py = Path(td) / "cli.py"
+            cli_py.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                validate_systemd_binary(str(cli_py))
+
+        # stock preset uses pl_w=350 and multi-GPU >330W emits warning
+        profs = build_profiles(p0_active=True)
+        self.assertEqual(profs["stock"].main.pl_w, 350)
+        warns = validate_spec("main", GroupSpec(350, 0, 0, 0), False, p0_active=True, single_gpu=False)
+        self.assertTrue(any("330" in w or "thermal" in w.lower() for w in warns))
 
 
 if __name__ == "__main__":

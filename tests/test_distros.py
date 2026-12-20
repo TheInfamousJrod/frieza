@@ -88,6 +88,26 @@ class TestDistros(unittest.TestCase):
         reverted = remove_mkinitcpio_module(patched, "gpu_unlock")
         self.assertIn("MODULES=(btrfs nvidia nvidia_modeset)", reverted)
 
+    def test_detect_initramfs_live_uses_shutil_which_and_comment_paren(self):
+        from unittest.mock import patch
+        from frieza.distros import detect_initramfs
+
+        with patch("frieza.distros.shutil.which", side_effect=lambda name: "/usr/bin/mkinitcpio" if name == "mkinitcpio" else None) as mock_which:
+            # Even when /etc/mkinitcpio.conf isn't queried on a synthetic host check, live root invokes shutil.which.
+            with patch.object(Path, "exists", return_value=False):
+                self.assertEqual(detect_initramfs("/"), "mkinitcpio")
+                mock_which.assert_any_call("mkinitcpio")
+
+        conf_paren = (
+            "MODULES=(\n"
+            "  btrfs # note (do not truncate here)\n"
+            "  nvidia\n"
+            ")\n"
+        )
+        patched = patch_mkinitcpio_modules(conf_paren, "gpu_unlock")
+        self.assertIn("MODULES=(btrfs gpu_unlock nvidia)", patched)
+        self.assertIn(")", patched)
+
 
 if __name__ == "__main__":
     unittest.main()

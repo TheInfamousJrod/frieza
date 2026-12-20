@@ -10,7 +10,7 @@ import subprocess
 from typing import Any
 
 from frieza import __version__
-from frieza.thermals import is_root, resolve_user_home
+from frieza.thermals import chown_to_invoking_user, is_root, resolve_user_home
 
 REPO_URL = "https://github.com/TheInfamousJrod/frieza"
 REPO_DISPLAY = "github.com/TheInfamousJrod/frieza"
@@ -82,8 +82,16 @@ def capture_snapshot(
     bf16_tflops = None
     mem_bw_gbs = None
     if bench_data:
-        bf16_tflops = _avg([v.get("bf16_tflops") for v in bench_data.get("gpus", {}).values()])
-        mem_bw_gbs = _avg([v.get("d2d_gb_s") for v in bench_data.get("gpus", {}).values()])
+        has_3090_flag = any(g.get("is_3090") for g in probe_data.get("gpus", []))
+        idx_3090 = {str(g["index"]) for g in gpus_3090}
+        b_gpus = bench_data.get("gpus", {})
+        if has_3090_flag and idx_3090:
+            filtered = [v for k, v in b_gpus.items() if str(k) in idx_3090]
+            vals_src = filtered or list(b_gpus.values())
+        else:
+            vals_src = list(b_gpus.values())
+        bf16_tflops = _avg([v.get("bf16_tflops") for v in vals_src])
+        mem_bw_gbs = _avg([v.get("d2d_gb_s") for v in vals_src])
 
     topo = probe_data.get("topology", {})
     bar1_mib = _min([g.get("bar1_mib") for g in gpus_3090])
@@ -150,23 +158,24 @@ def stock_reference_baseline(after: dict[str, Any]) -> dict[str, Any]:
     n = max(1, int(after.get("gpu_count", 1)))
     p2p_total = int(after.get("p2p_total_pairs") or (n * (n - 1)))
     nvlink_pairs = int(after.get("nvlink_pairs", 0))
+    is_3090 = "3090" in str(after.get("gpu_model", "RTX 3090"))
     return {
         "schema_version": 1,
-        "label": "Stock 3090 Reference",
+        "label": "Stock 3090 Reference" if is_3090 else "Reference Baseline",
         "captured_utc": after.get("captured_utc", ""),
         "gpu_count": n,
         "gpu_model": after.get("gpu_model", "RTX 3090"),
         "nvlink_pairs": nvlink_pairs,
         "p2p_ok_pairs": nvlink_pairs * 2,
         "p2p_total_pairs": p2p_total,
-        "bar1_mib": 256,
-        "bf16_tflops": 71.0 if after.get("bf16_tflops") is not None else None,
-        "mem_bw_gbs": 845.0 if after.get("mem_bw_gbs") is not None else None,
-        "mem_pstate": "P2",
-        "mem_mhz": 9501,
+        "bar1_mib": 256 if is_3090 else None,
+        "bf16_tflops": (71.0 if (is_3090 and after.get("bf16_tflops") is not None) else None),
+        "mem_bw_gbs": (845.0 if (is_3090 and after.get("mem_bw_gbs") is not None) else None),
+        "mem_pstate": "P2" if is_3090 else after.get("mem_pstate", "P2"),
+        "mem_mhz": 9501 if is_3090 else None,
         "core_peak_c": None,
         "vram_peak_c": None,
-        "power_limit_avg_w": 350.0,
+        "power_limit_avg_w": 350.0 if is_3090 else None,
         "driver_version": after.get("driver_version", ""),
         "distro_family": after.get("distro_family", "linux"),
         "xid_count": 0,
@@ -190,11 +199,17 @@ def save_snapshot(snap: dict[str, Any], path: str | Path | None = None) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+    chown_to_invoking_user(out)
     return out
 
 
 def load_snapshot(path: str | Path) -> dict[str, Any]:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    p = Path(path).expanduser()
+    if not p.exists() and not p.is_absolute() and p.parent == Path("."):
+        cand = snapshot_dir() / p.name
+        if cand.is_file():
+            p = cand
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def _fmt_bar1(mib: int | None) -> str:
@@ -270,7 +285,14 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
 
     if before.get("bar1_mib") and after.get("bar1_mib"):
         b, a = int(before["bar1_mib"]), int(after["bar1_mib"])
-        delta = f"{a // b}x" if (b > 0 and a >= b * 2) else ("Active" if a >= 16384 else f"{a - b:+} MiB")
+        if a == b:
+            delta = "Unchanged"
+        elif b > 0 and a >= b * 2:
+            delta = f"{a // b}x"
+        elif a >= 16384:
+            delta = "Active"
+        else:
+            delta = f"{a - b:+} MiB"
         metrics.append(
             {
                 "label": "PCIe BAR1 Aperture / GPU",
@@ -356,7 +378,12 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
 
     gpu_n = int(after.get("gpu_count", 1))
     nvl = int(after.get("nvlink_pairs", 0))
-    topo_summary = f"{nvl} NVLink4 pair{'s' if nvl != 1 else ''}" if nvl > 0 else "Bridgeless PCIe"
+    if gpu_n <= 1:
+        topo_summary = "Single GPU"
+    elif nvl > 0:
+        topo_summary = f"{nvl} NVLink4 pair{'s' if nvl != 1 else ''}"
+    else:
+        topo_summary = "Bridgeless PCIe"
 
     xid_val = after.get("xid_count")
     xid_out: int | None = int(xid_val) if (xid_val is not None and not isinstance(xid_val, bool)) else None
@@ -384,6 +411,10 @@ def render_svg_card(diff: dict[str, Any], title: str = "RTX 3090 Optimization Re
     raw_title = str(title)
     if len(raw_title) > 46:
         raw_title = raw_title[:43].rstrip() + "..."
+    ref_tag = " (reference)" if diff.get("reference_baseline") else ""
+    raw_sub = f"{diff.get('hardware_summary', 'RTX 3090')}  |  {diff.get('before_label', 'Before')}{ref_tag} -> {diff.get('after_label', 'After')}"
+    if len(raw_sub) > 88:
+        raw_sub = raw_sub[:85].rstrip() + "..."
     xids = diff.get("xid_count")
     date_s = escape(str(diff.get("captured_utc", "")))
     if xids is None:
@@ -412,7 +443,7 @@ def render_svg_card(diff: dict[str, Any], title: str = "RTX 3090 Optimization Re
         # Header
         '  <text x="64" y="82" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="2">FRIEZA</text>',
         f'  <text x="64" y="122" fill="#f1f5f9" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="34" font-weight="700">{escape(raw_title)}</text>',
-        f'  <text x="64" y="152" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">{hw}  |  {b_lbl}{" (reference)" if diff.get("reference_baseline") else ""} -&gt; {a_lbl}</text>',
+        f'  <text x="64" y="152" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">{escape(raw_sub)}</text>',
         # Xid status pill
         f'  <rect x="980" y="68" width="152" height="36" rx="18" fill="{xid_bg}" stroke="{xid_color}" stroke-width="1.5"/>',
         f'  <text x="1056" y="92" text-anchor="middle" fill="{xid_color}" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700">{xid_txt}</text>',
@@ -510,24 +541,32 @@ def export_png(svg_path: str | Path, png_path: str | Path) -> tuple[bool, str]:
     png_p = Path(png_path).resolve()
 
     if shutil.which("rsvg-convert"):
-        r = subprocess.run(
-            ["rsvg-convert", "-w", "1200", "-h", "675", str(svg_p), "-o", str(png_p)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if r.returncode == 0 and png_p.exists():
-            return True, "rsvg-convert"
+        try:
+            r = subprocess.run(
+                ["rsvg-convert", "-w", "1200", "-h", "675", str(svg_p), "-o", str(png_p)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if r.returncode == 0 and png_p.exists():
+                return True, "rsvg-convert"
+        except (subprocess.SubprocessError, OSError):
+            pass
 
     if shutil.which("inkscape"):
-        r = subprocess.run(
-            ["inkscape", str(svg_p), "--export-type=png", f"--export-filename={png_p}", "-w", "1200"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if r.returncode == 0 and png_p.exists():
-            return True, "inkscape"
+        try:
+            r = subprocess.run(
+                ["inkscape", str(svg_p), "--export-type=png", f"--export-filename={png_p}", "-w", "1200"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if r.returncode == 0 and png_p.exists():
+                return True, "inkscape"
+        except (subprocess.SubprocessError, OSError):
+            pass
 
     try:
         import cairosvg  # type: ignore
@@ -552,15 +591,18 @@ def export_png(svg_path: str | Path, png_path: str | Path) -> tuple[bool, str]:
             ]
             if is_root():
                 cmd.insert(1, "--no-sandbox")
-            r = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if r.returncode == 0 and png_p.exists():
-                return True, browser
+            try:
+                r = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if r.returncode == 0 and png_p.exists():
+                    return True, browser
+            except (subprocess.SubprocessError, OSError):
+                continue
 
     return False, "No local SVG renderer found (rsvg-convert, inkscape, cairosvg, or chromium); SVG saved cleanly."
 

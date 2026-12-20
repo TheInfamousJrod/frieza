@@ -5,11 +5,34 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "frieza"
 version = "0.1.0"
-description = "Linux RTX 3090 LLM Optimization Suite"
+description = "Linux RTX 3090 (SM86) LLM Optimization Suite"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
+authors = [{ name = "Jared", email = "69087334+TheInfamousJrod@users.noreply.github.com" }]
+keywords = ["gpu", "nvidia", "rtx-3090", "sm86", "nvlink", "undervolt", "vllm", "sglang", "llm", "homelab"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Hardware",
+  "Topic :: System :: Systems Administration",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/TheInfamousJrod/frieza"
+Repository = "https://github.com/TheInfamousJrod/frieza"
+Issues = "https://github.com/TheInfamousJrod/frieza/issues"
+APT = "https://theinfamousjrod.github.io/frieza/"
 
 [project.optional-dependencies]
 gpu = ["torch"]

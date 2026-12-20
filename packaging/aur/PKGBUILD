@@ -1,0 +1,35 @@
+# Maintainer: Jared <69087334+TheInfamousJrod@users.noreply.github.com>
+pkgname=frieza
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Linux RTX 3090 (SM86) LLM optimization suite"
+arch=('any')
+url="https://github.com/TheInfamousJrod/frieza"
+license=('Apache-2.0')
+depends=('python>=3.10')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+optdepends=(
+  'nvidia-utils: NVIDIA GPU telemetry, NVML tuning, and optional NvAPI VRAM temps'
+  'pciutils: PCIe ACS and topology inspection'
+  'dmidecode: motherboard and BIOS inventory'
+  'python-pytorch: GPU stress, binning, benchmarks, and multi-GPU communicators'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "${pkgname}-${pkgver}"
+  python -m unittest discover -s tests -v
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  python -m installer --destdir="${pkgdir}" dist/*.whl
+  install -Dm644 packaging/frieza.1 "${pkgdir}/usr/share/man/man1/frieza.1"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

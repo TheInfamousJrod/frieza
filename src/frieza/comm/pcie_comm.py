@@ -745,12 +745,31 @@ class PCIeCEComm:
         dist.all_gather_object(devs, dev_idx, group=group)
         stage_tag = "g" + "_".join(str(d) for d in sorted(devs))
 
+        self._shm_maps: list[tuple[mmap.mmap, int]] = []
+
+        def _check_ok(local_err: str | None) -> None:
+            errs = [None] * world_size
+            dist.all_gather_object(errs, local_err, group=group)
+            bad = [f"rank {i}: {e}" for i, e in enumerate(errs) if e]
+            if bad:
+                self.close()
+                raise RuntimeError("PCIeCEComm init failed: " + "; ".join(bad))
+
+        ext = None
+        local_err: str | None = None
         if rank == 0:
-            _ext(clear_lock=True, tag=stage_tag)
-        dist.barrier(group=group)
+            try:
+                ext = _ext(clear_lock=True, tag=stage_tag)
+            except Exception as ex:
+                local_err = f"{type(ex).__name__}: {ex}"
+        _check_ok(local_err)
+        local_err = None
         if rank != 0:
-            _ext(clear_lock=False, tag=stage_tag)
-        dist.barrier(group=group)
+            try:
+                ext = _ext(clear_lock=False, tag=stage_tag)
+            except Exception as ex:
+                local_err = f"{type(ex).__name__}: {ex}"
+        _check_ok(local_err)
 
         tag = [f"pcie_ce_v1_{os.getpid()}_{rank}"]
         tags = [None] * world_size
@@ -763,30 +782,54 @@ class PCIeCEComm:
             size = world_size * flag_slots * 128 + world_size * 2 * cap_aligned
             size = (size + align_2m - 1) // align_2m * align_2m
             path = f"/dev/shm/{base_name}_{suffix}"
+            c_err: str | None = None
             if rank == 0:
-                with open(path, "wb") as f:
-                    f.truncate(size)
-            dist.barrier(group=group)
+                try:
+                    with open(path, "wb") as f:
+                        f.truncate(size)
+                except Exception as ex:
+                    c_err = f"{suffix} create: {type(ex).__name__}: {ex}"
+            _check_ok(c_err)
             fd = None
             mm = None
+            o_err: str | None = None
             try:
                 fd = os.open(path, os.O_RDWR)
                 mm = mmap.mmap(fd, size)
+            except Exception as ex:
+                o_err = f"{suffix} mmap: {type(ex).__name__}: {ex}"
             finally:
                 if fd is not None:
                     os.close(fd)
-            dist.barrier(group=group)
+            errs = [None] * world_size
+            dist.all_gather_object(errs, o_err, group=group)
             if rank == 0:
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
-            ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
-            _madvise_hugepages(ptr, size)
-            err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
-            if int(err) != 0:
-                mm.close()
-                raise RuntimeError(f"cudaHostRegister failed ({suffix}): {err}")
+            bad = [f"rank {i}: {e}" for i, e in enumerate(errs) if e]
+            if bad:
+                if mm is not None:
+                    mm.close()
+                self.close()
+                raise RuntimeError("PCIeCEComm shm failed: " + "; ".join(bad))
+            ptr = 0
+            r_err: str | None = None
+            try:
+                ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+                _madvise_hugepages(ptr, size)
+                err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
+                if int(err) != 0:
+                    raise RuntimeError(f"cudaHostRegister failed ({suffix}): {err}")
+                self._shm_maps.append((mm, ptr))
+            except Exception as ex:
+                r_err = f"{suffix} register: {type(ex).__name__}: {ex}"
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            _check_ok(r_err)
             return mm, ptr, cap_aligned
 
         self._mm_ar_sm, self.ptr_ar_sm, self.cap_ar_sm = _setup_shm("ar_sm", 64, max_small_bytes)
@@ -910,3 +953,29 @@ class PCIeCEComm:
             self.rank, self.world_size, self.seq_ag_sm, self.blocks_ag_sm,
         )
         return dst
+
+    def close(self) -> None:
+        maps = getattr(self, "_shm_maps", None)
+        if not maps:
+            return
+        self._shm_maps = []
+        try:
+            cudart = torch.cuda.cudart()
+        except Exception:
+            cudart = None
+        for mm, ptr in maps:
+            if cudart is not None and ptr:
+                try:
+                    cudart.cudaHostUnregister(ptr)
+                except Exception:
+                    pass
+            try:
+                mm.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

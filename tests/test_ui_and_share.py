@@ -117,6 +117,47 @@ class TestUIAndShare(unittest.TestCase):
             self.assertLessEqual(visible_len(ln), 24)
             self.assertIn("\x1b[0m", ln)
 
+    def test_single_gpu_unchanged_bar1_mixed_bench_filter_and_subtitle_truncation(self):
+        one = capture_snapshot(
+            {
+                "gpus": [{"index": 0, "is_3090": True, "bar1_mib": 32768, "core_c": 50, "junc_c": 66.0, "power_limit_w": 310, "pstate": "P0", "mem_mhz": 10601}],
+                "topology": {"nvlink_pairs_count": 0, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 0},
+                "driver": {"version": "595.112.07"},
+                "distro": {"family": "ubuntu-debian"},
+                "xid_count": 0,
+                "optimizations": [],
+            },
+            label="after",
+        )
+        diff_same = compute_diff(one, one)
+        self.assertIn("Single GPU", render_svg_card(diff_same, title="Single"))
+        self.assertIn("Single GPU", format_share_text(diff_same))
+        bar1_row = next(r for r in diff_same["metrics"] if "BAR1" in r["label"])
+        self.assertEqual(bar1_row["delta"], "Unchanged")
+
+        mixed = capture_snapshot(
+            {
+                "gpus": [
+                    {"index": 0, "is_3090": True, "bar1_mib": 32768, "core_c": 50, "junc_c": 66.0, "power_limit_w": 310, "pstate": "P0", "mem_mhz": 10601},
+                    {"index": 1, "is_3090": False, "bar1_mib": 16384, "core_c": 45, "junc_c": 55.0, "power_limit_w": 180, "pstate": "P0", "mem_mhz": 14001},
+                ],
+                "topology": {"nvlink_pairs_count": 0, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 0},
+                "driver": {"version": "595.112.07"},
+                "distro": {"family": "ubuntu-debian"},
+                "xid_count": 0,
+                "optimizations": [],
+            },
+            bench_data={"gpus": {"0": {"bf16_tflops": 142.0, "d2d_gb_s": 940.0}, "1": {"bf16_tflops": 50.0, "d2d_gb_s": 390.0}}, "new_xids": 0},
+        )
+        self.assertEqual(mixed["bf16_tflops"], 142.0)
+        self.assertEqual(mixed["mem_bw_gbs"], 940.0)
+
+        # Very long SVG subtitle truncates cleanly
+        long_sub = compute_diff(dict(one, label="a" * 120), dict(one, label="b" * 120))
+        svg = render_svg_card(long_sub, title="Test")
+        ET.fromstring(svg)
+        self.assertIn("...", svg)
+
 
 if __name__ == "__main__":
     unittest.main()

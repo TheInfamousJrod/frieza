@@ -35,6 +35,7 @@ class KernelParamPlan:
     commands: tuple[str, ...]
     backup_note: str
     notes: tuple[str, ...] = ()
+    target_params: tuple[str, ...] = ()
 
 
 def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id: str = "") -> BootloaderInfo:
@@ -85,14 +86,19 @@ def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id
             update_command=("sudo", "kernelstub"),
             has_btrfs_snapshots=has_snapper,
         )
-    if (r / "boot/loader/loader.conf").exists():
-        cfg = "/etc/kernel/cmdline" if (r / "etc/kernel/cmdline").exists() else "/boot/loader/entries"
-        return BootloaderInfo(
-            kind="systemd-boot",
-            config_path=cfg,
-            update_command=(),
-            has_btrfs_snapshots=has_snapper,
-        )
+    for loader_rel, entries_rel in (
+        ("boot/loader/loader.conf", "/boot/loader/entries"),
+        ("efi/loader/loader.conf", "/efi/loader/entries"),
+        ("boot/efi/loader/loader.conf", "/boot/efi/loader/entries"),
+    ):
+        if (r / loader_rel).exists():
+            cfg = "/etc/kernel/cmdline" if (r / "etc/kernel/cmdline").exists() else entries_rel
+            return BootloaderInfo(
+                kind="systemd-boot",
+                config_path=cfg,
+                update_command=(),
+                has_btrfs_snapshots=has_snapper,
+            )
     if distro_family == "fedora" and ((r / "usr/sbin/grubby").exists() or (is_live and shutil.which("grubby"))):
         return BootloaderInfo(
             kind="grubby",
@@ -101,13 +107,15 @@ def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id
             has_btrfs_snapshots=has_snapper,
         )
     if (r / "etc/default/grub").exists() or (r / "etc/default/grub.d").exists():
-        if (r / "usr/sbin/update-grub").exists() or (is_live and shutil.which("update-grub")):
+        has_update_grub = (r / "usr/sbin/update-grub").exists() or (is_live and bool(shutil.which("update-grub")))
+        if has_update_grub:
             upd = ("sudo", "update-grub")
         elif (r / "usr/bin/grub-mkconfig").exists():
             upd = ("sudo", "grub-mkconfig", "-o", "/boot/grub/grub.cfg")
         else:
             upd = ("sudo", "grub2-mkconfig", "-o", "/boot/grub2/grub.cfg")
-        cfg = "/etc/default/grub.d/99-frieza.cfg" if (r / "etc/default/grub.d").exists() else "/etc/default/grub"
+        use_grub_d = (distro_family == "ubuntu-debian" or has_update_grub) and (r / "etc/default/grub.d").exists()
+        cfg = "/etc/default/grub.d/99-frieza.cfg" if use_grub_d else "/etc/default/grub"
         return BootloaderInfo(
             kind="grub2",
             config_path=cfg,
@@ -117,19 +125,26 @@ def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id
     return BootloaderInfo(kind="unknown", config_path="(manual)", update_command=(), has_btrfs_snapshots=has_snapper)
 
 
+def _cmdline_match_key(token: str) -> str:
+    """Return replacement key, preserving unrelated subkeys on multi-'=' params like pci=realloc=on."""
+    if token.count("=") >= 2:
+        return token.rsplit("=", 1)[0]
+    return token.split("=", 1)[0]
+
+
 def merge_cmdline_tokens(existing: str, add_params: tuple[str, ...]) -> str:
-    """Merge kernel args idempotently, replacing matching key=... tokens."""
+    """Merge kernel args idempotently, replacing matching key=... (or subkey=...) tokens."""
     tokens = existing.strip().split()
-    keys_to_replace = {p.split("=", 1)[0] for p in add_params if "=" in p}
-    out = [t for t in tokens if t.split("=", 1)[0] not in keys_to_replace and t not in add_params]
+    keys_to_replace = {_cmdline_match_key(p) for p in add_params if "=" in p}
+    out = [t for t in tokens if _cmdline_match_key(t) not in keys_to_replace and t not in add_params]
     out.extend(add_params)
     return " ".join(out)
 
 
 def remove_cmdline_tokens(existing: str, params_to_remove: tuple[str, ...]) -> str:
-    keys = {p.split("=", 1)[0] for p in params_to_remove if "=" in p}
+    keys = {_cmdline_match_key(p) for p in params_to_remove if "=" in p}
     exact = set(params_to_remove)
-    out = [t for t in existing.strip().split() if t not in exact and t.split("=", 1)[0] not in keys]
+    out = [t for t in existing.strip().split() if t not in exact and _cmdline_match_key(t) not in keys]
     return " ".join(out)
 
 
@@ -275,7 +290,7 @@ def plan_kernel_params(
             cmds = ("sudo reinstall-kernels  # or your distro UKI/systemd-boot rebuild command",)
         else:
             content = patch_systemd_boot_entry(existing_file_text, add_params)
-            cmds = ("# Verify updated options line in /boot/loader/entries/*.conf before rebooting",)
+            cmds = (f"# Verify updated options line in {bootloader.config_path}/*.conf before rebooting",)
         return KernelParamPlan(
             bootloader=bootloader,
             add_params=missing,
@@ -283,6 +298,7 @@ def plan_kernel_params(
             preview_content=content,
             commands=cmds,
             backup_note="Backup saved with UTC timestamp before editing.",
+            target_params=add_params,
         )
 
     if bootloader.kind == "grubby":
@@ -295,11 +311,12 @@ def plan_kernel_params(
             preview_content=cmd + "\n",
             commands=(cmd,),
             backup_note='Revert with: sudo grubby --update-kernel=ALL --remove-args="..."',
+            target_params=add_params,
         )
 
     if bootloader.kind == "kernelstub":
-        adds = " ".join(f'-a "{p}"' for p in add_params)
-        cmd = f"sudo kernelstub {adds}"
+        joined = " ".join(add_params)
+        cmd = f'sudo kernelstub -a "{joined}"'
         return KernelParamPlan(
             bootloader=bootloader,
             add_params=missing,
@@ -307,6 +324,7 @@ def plan_kernel_params(
             preview_content=cmd + "\n",
             commands=(cmd,),
             backup_note='Revert with: sudo kernelstub -d "..."',
+            target_params=add_params,
         )
 
     return KernelParamPlan(
@@ -351,12 +369,16 @@ def apply_kernel_params(
         confs = sorted(target.glob("*.conf"))
         if not confs:
             raise FileNotFoundError(f"No *.conf boot entries found inside {target}")
+        params_to_apply = plan.target_params or plan.add_params
         backups: list[str] = []
         for conf in confs:
+            original = conf.read_text(encoding="utf-8", errors="replace")
+            patched = patch_systemd_boot_entry(original, params_to_apply)
+            if patched == original:
+                continue
             bpath = bdir / f"{conf.name}.{ts}.bak"
             shutil.copy2(conf, bpath)
             backups.append(str(bpath))
-            patched = patch_systemd_boot_entry(conf.read_text(encoding="utf-8", errors="replace"), plan.add_params)
             conf.write_text(patched, encoding="utf-8")
         return {"status": "applied", "target": str(target), "backup": ",".join(backups)}
 
@@ -394,8 +416,8 @@ def revert_kernel_params(
         cmd = f'sudo grubby --update-kernel=ALL --remove-args="{joined}"'
         return {"status": "preview", "target": bootloader.config_path, "preview": cmd + "\n", "commands": cmd}
     if bootloader.kind == "kernelstub":
-        dels = " ".join(f'-d "{p}"' for p in remove_params)
-        cmd = f"sudo kernelstub {dels}"
+        joined = " ".join(remove_params)
+        cmd = f'sudo kernelstub -d "{joined}"'
         return {"status": "preview", "target": bootloader.config_path, "preview": cmd + "\n", "commands": cmd}
     if bootloader.kind == "unknown":
         return {

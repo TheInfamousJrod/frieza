@@ -89,6 +89,18 @@ def _strip_p0_json(existing_text: str) -> tuple[str | None, bool]:
     return json.dumps(data, indent=2) + "\n", found
 
 
+def _initramfs_rebuild_cmd(initramfs: str) -> str:
+    if initramfs == "mkinitcpio":
+        return "sudo mkinitcpio -P"
+    if initramfs == "dracut":
+        return "sudo dracut --regenerate-all --force"
+    if initramfs == "initramfs-tools":
+        return "sudo update-initramfs -u -k $(uname -r)"
+    if initramfs == "declarative":
+        return "# NixOS: rebuild declaratively with sudo nixos-rebuild switch"
+    return "# Rebuild your distro initramfs before rebooting"
+
+
 def apply_p0_unlock(system: bool = False, dry_run: bool = True, revert: bool = False) -> dict[str, Any]:
     target = (
         Path("/etc/nvidia/nvidia-application-profiles-rc")
@@ -145,16 +157,16 @@ def apply_p0_unlock(system: bool = False, dry_run: bool = True, revert: bool = F
         shutil.copy2(target, target.with_suffix(f".{ts}.bak"))
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(merged_json, encoding="utf-8")
+    if not system:
+        from frieza.thermals import chown_to_invoking_user
+
+        chown_to_invoking_user(target)
     return {"status": "unlocked", "target": str(target), "requires_sudo": system, "notes": notes}
 
 
 def apply_rebar_modprobe(dry_run: bool = True, revert: bool = False) -> dict[str, Any]:
     distro = detect_distro("/")
-    init_cmd = (
-        "sudo mkinitcpio -P"
-        if distro.initramfs == "mkinitcpio"
-        else ("sudo dracut --regenerate-all --force" if distro.initramfs == "dracut" else "sudo update-initramfs -u -k $(uname -r)")
-    )
+    init_cmd = _initramfs_rebuild_cmd(distro.initramfs)
     if revert:
         if dry_run:
             return {
@@ -256,16 +268,21 @@ def apply_cpu_governor(dry_run: bool = True, persist: bool = False, revert: bool
         }
     if not is_root():
         raise PermissionError("Setting CPU scaling governor requires root.")
+    written = 0
     for p in gov_paths:
         try:
             p.write_text("performance\n", encoding="utf-8")
+            written += 1
         except OSError:
             pass
     for p in epp_paths:
         try:
             p.write_text("performance\n", encoding="utf-8")
+            written += 1
         except OSError:
             pass
+    if written == 0:
+        raise RuntimeError("No writable CPU frequency governor nodes found (normal inside containers or VMs).")
     if persist:
         CPU_PERF_SERVICE_PATH.write_text(unit_text, encoding="utf-8")
         subprocess.run(["systemctl", "daemon-reload"], check=True)
@@ -318,10 +335,14 @@ def plan_tensor_unlock(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     cmds = [
         build_prereqs_command(distro),
         "WORKDIR=$(mktemp -d) && git clone https://github.com/Zagitta/gpu-unlock.git \"$WORKDIR/gpu-unlock\"",
-        "cd \"$WORKDIR/gpu-unlock\" && sudo make install  # Installs DKMS and early-load configuration per upstream README",
+        "(cd \"$WORKDIR/gpu-unlock\" && sudo make install)  # Installs DKMS and early-load configuration per upstream README",
         "# Kernel parameter (recommended upstream): gpu_unlock.targets=all",
     ]
-    cmds.extend(init_plan.commands)
+    if distro.initramfs == "initramfs-tools":
+        cmds.append("grep -qxF gpu_unlock /etc/initramfs-tools/modules || echo gpu_unlock | sudo tee -a /etc/initramfs-tools/modules")
+        cmds.append("sudo update-initramfs -u -k $(uname -r)")
+    else:
+        cmds.extend(init_plan.commands)
     cmds.append('rm -rf "$WORKDIR"')
     notes = list(init_plan.notes)
     if explicit_targets:
@@ -345,11 +366,7 @@ def plan_p2p_driver(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     data = probe or run_probe()
     distro = detect_distro("/")
     ver = data.get("driver", {}).get("version") or "<YOUR_DRIVER_VERSION>"
-    init_cmd = (
-        "sudo mkinitcpio -P"
-        if distro.initramfs == "mkinitcpio"
-        else ("sudo dracut --regenerate-all --force" if distro.initramfs == "dracut" else "sudo update-initramfs -u -k $(uname -r)")
-    )
+    init_cmd = _initramfs_rebuild_cmd(distro.initramfs)
     dkms_conf = (
         f'PACKAGE_NAME="nvidia-frieza-p2p"\n'
         f'PACKAGE_VERSION="{ver}"\n'
@@ -384,11 +401,22 @@ def plan_p2p_driver(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+def _has_persistenced_user() -> bool:
+    try:
+        import pwd
+
+        pwd.getpwnam("nvidia-persistenced")
+        return True
+    except (ImportError, KeyError):
+        return False
+
+
 def apply_persistence_mode(dry_run: bool = True, persist: bool = False, revert: bool = False) -> dict[str, Any]:
+    user_flag = " --user nvidia-persistenced" if _has_persistenced_user() else ""
     dropin = (
         "[Service]\n"
         "ExecStart=\n"
-        "ExecStart=/usr/bin/nvidia-persistenced --user nvidia-persistenced --persistence-mode --verbose\n"
+        f"ExecStart=/usr/bin/nvidia-persistenced{user_flag} --persistence-mode --verbose\n"
     )
     if revert:
         if dry_run:
@@ -396,13 +424,14 @@ def apply_persistence_mode(dry_run: bool = True, persist: bool = False, revert: 
                 "status": "dry-run",
                 "action": "revert",
                 "target": str(PERSISTENCED_DROPIN_PATH),
-                "preview": "Remove 99-frieza-persistence.conf drop-in and run nvidia-smi -pm 0.",
+                "preview": "Remove 99-frieza-persistence.conf drop-in, restart nvidia-persistenced, and run nvidia-smi -pm 0.",
             }
         if not is_root():
             raise PermissionError("Reverting GPU persistence mode requires root.")
         if PERSISTENCED_DROPIN_PATH.exists():
             PERSISTENCED_DROPIN_PATH.unlink()
             subprocess.run(["systemctl", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "restart", "nvidia-persistenced.service"], check=False)
         subprocess.run(["nvidia-smi", "-pm", "0"], check=False, stdout=subprocess.DEVNULL)
         return {"status": "reverted", "target": str(PERSISTENCED_DROPIN_PATH)}
 
@@ -424,6 +453,7 @@ def apply_persistence_mode(dry_run: bool = True, persist: bool = False, revert: 
         PERSISTENCED_DROPIN_PATH.parent.mkdir(parents=True, exist_ok=True)
         PERSISTENCED_DROPIN_PATH.write_text(dropin, encoding="utf-8")
         subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "enable", "--now", "nvidia-persistenced.service"], check=False)
         subprocess.run(["systemctl", "restart", "nvidia-persistenced.service"], check=False)
     return {"status": "unlocked", "target": str(PERSISTENCED_DROPIN_PATH) if persist else "nvidia-smi -pm 1", "persisted": persist, "notes": notes}
 
@@ -522,6 +552,8 @@ def apply_pcie_acs_disable(dry_run: bool = True, revert: bool = False) -> dict[s
         return {"status": "dry-run", "target": "PCIe ACS", "preview": "\n".join(cmds), "notes": notes}
     if not is_root():
         raise PermissionError("Modifying PCIe ACSCtl requires root (sudo).")
+    if not shutil.which("setpci"):
+        raise FileNotFoundError("setpci not found; install pciutils before modifying PCIe ACS.")
     applied = 0
     if revert:
         for b in bdfs:
@@ -562,11 +594,7 @@ def apply_pcie_acs_disable(dry_run: bool = True, revert: bool = False) -> dict[s
 
 def apply_pcie_relaxed_ordering(dry_run: bool = True, revert: bool = False) -> dict[str, Any]:
     distro = detect_distro("/")
-    init_cmd = (
-        "sudo mkinitcpio -P"
-        if distro.initramfs == "mkinitcpio"
-        else ("sudo dracut --regenerate-all --force" if distro.initramfs == "dracut" else "sudo update-initramfs -u -k $(uname -r)")
-    )
+    init_cmd = _initramfs_rebuild_cmd(distro.initramfs)
     if revert:
         if dry_run:
             return {

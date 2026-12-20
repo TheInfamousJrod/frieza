@@ -142,6 +142,65 @@ class TestBootloaders(unittest.TestCase):
             res = apply_kernel_params(plan, dry_run=True)
             self.assertEqual(res["status"], "dry-run")
 
+    def test_pci_subkeys_preserved_pop_single_flag_arch_grub_and_efi_loader(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from frieza.bootloaders import revert_kernel_params
+
+        base = "quiet splash pci=noaer pci=nocrs pci=realloc=off"
+        merged = merge_cmdline_tokens(base, ("iommu=pt", "pcie_aspm=off", "pci=realloc=on"))
+        toks = merged.split()
+        self.assertIn("pci=noaer", toks)
+        self.assertIn("pci=nocrs", toks)
+        self.assertIn("pci=realloc=on", toks)
+        self.assertNotIn("pci=realloc=off", toks)
+        reverted = remove_cmdline_tokens(merged, ("pci=realloc=on",))
+        self.assertIn("pci=noaer", reverted.split())
+        self.assertIn("pci=nocrs", reverted.split())
+        self.assertNotIn("pci=realloc=on", reverted.split())
+
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "usr/bin").mkdir(parents=True)
+            (r / "usr/bin/kernelstub").write_text("", encoding="utf-8")
+            bl_pop = detect_bootloader(r, distro_family="ubuntu-debian", distro_id="pop")
+            plan_pop = plan_kernel_params(bl_pop, "quiet", ("iommu=pt", "pcie_aspm=off"))
+            self.assertIn('kernelstub -a "iommu=pt pcie_aspm=off"', plan_pop.preview_content)
+            rev_pop = revert_kernel_params(bl_pop, ("iommu=pt", "pcie_aspm=off"))
+            self.assertIn('kernelstub -d "iommu=pt pcie_aspm=off"', rev_pop["preview"])
+            self.assertEqual(plan_pop.target_params, ("iommu=pt", "pcie_aspm=off"))
+
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "etc/default/grub.d").mkdir(parents=True)
+            (r / "etc/default/grub").write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', encoding="utf-8")
+            (r / "usr/bin").mkdir(parents=True)
+            (r / "usr/bin/grub-mkconfig").write_text("", encoding="utf-8")
+            bl_arch = detect_bootloader(r, distro_family="arch", distro_id="arch")
+            self.assertEqual(bl_arch.kind, "grub2")
+            self.assertEqual(bl_arch.config_path, "/etc/default/grub")
+
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "efi/loader").mkdir(parents=True)
+            (r / "efi/loader/loader.conf").write_text("default entry.conf\n", encoding="utf-8")
+            bl_efi = detect_bootloader(r, distro_family="arch", distro_id="arch")
+            self.assertEqual(bl_efi.kind, "systemd-boot")
+            self.assertEqual(bl_efi.config_path, "/efi/loader/entries")
+
+            entries = r / "efi/loader/entries"
+            entries.mkdir(parents=True)
+            conf = entries / "entry.conf"
+            conf.write_text("title Arch\noptions root=PARTUUID=1 rw\n", encoding="utf-8")
+            plan_sd = replace(
+                plan_kernel_params(bl_efi, "iommu=pt pcie_aspm=off", ("iommu=pt", "pcie_aspm=off")),
+                target_file=str(entries),
+            )
+            with patch("frieza.bootloaders.is_root", return_value=True):
+                res_sd = apply_kernel_params(plan_sd, dry_run=False, backup_dir=r / "backups")
+            self.assertEqual(res_sd["status"], "applied")
+            self.assertIn("iommu=pt pcie_aspm=off", conf.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

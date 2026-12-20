@@ -306,12 +306,28 @@ class TP2NVLinkComm:
         peer_dev_idx = devs[self.peer]
         stage_tag = f"g{min(devs)}_{max(devs)}"
 
+        def _check_ok(local_err: str | None) -> None:
+            errs = [None, None]
+            dist.all_gather_object(errs, local_err, group=group)
+            bad = [f"rank {i}: {e}" for i, e in enumerate(errs) if e]
+            if bad:
+                raise RuntimeError("TP2NVLinkComm init failed: " + "; ".join(bad))
+
+        ext = None
+        local_err: str | None = None
         if rank == 0:
-            ext = _ext(clear_lock=True, tag=stage_tag)
-        dist.barrier(group=group)
+            try:
+                ext = _ext(clear_lock=True, tag=stage_tag)
+            except Exception as ex:
+                local_err = f"{type(ex).__name__}: {ex}"
+        _check_ok(local_err)
+        local_err = None
         if rank != 0:
-            ext = _ext(clear_lock=False, tag=stage_tag)
-        dist.barrier(group=group)
+            try:
+                ext = _ext(clear_lock=False, tag=stage_tag)
+            except Exception as ex:
+                local_err = f"{type(ex).__name__}: {ex}"
+        _check_ok(local_err)
 
         local_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, peer_dev_idx))
         p2p_flags = [False, False]
@@ -339,11 +355,24 @@ class TP2NVLinkComm:
             sz_ar_lg = _al(128 * 128 + 2 * max_ar_bytes)
             sz_ag_sm = _al(128 * 128 + 2 * self.small_ag_cap)
             sz_ag_lg = _al(128 * 128 + 2 * max_ag_bytes)
-            my_base = ext.alloc_ipc_raw(sz_ar_sm + sz_ar_lg + sz_ag_sm + sz_ag_lg, dev_idx)
+            my_base = 0
+            handle_bytes = None
+            a_err: str | None = None
+            try:
+                my_base = ext.alloc_ipc_raw(sz_ar_sm + sz_ar_lg + sz_ag_sm + sz_ag_lg, dev_idx)
+                handle_bytes = bytes(ext.get_ipc_handle(my_base))
+            except Exception as ex:
+                a_err = f"alloc_ipc_raw: {type(ex).__name__}: {ex}"
+            _check_ok(a_err)
             hs = [None, None]
-            dist.all_gather_object(hs, bytes(ext.get_ipc_handle(my_base)), group=group)
-            pr_base = ext.open_ipc_handle(list(hs[self.peer]), dev_idx)
-            dist.barrier(group=group)
+            dist.all_gather_object(hs, handle_bytes, group=group)
+            pr_base = 0
+            o_err: str | None = None
+            try:
+                pr_base = ext.open_ipc_handle(list(hs[self.peer]), dev_idx)
+            except Exception as ex:
+                o_err = f"open_ipc_handle: {type(ex).__name__}: {ex}"
+            _check_ok(o_err)
             self._ipc_base = my_base
             self.my_ar_sm, self.pr_ar_sm = my_base, pr_base
             self.my_ar_lg, self.pr_ar_lg = my_base + sz_ar_sm, pr_base + sz_ar_sm

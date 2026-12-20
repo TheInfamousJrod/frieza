@@ -12,6 +12,49 @@ Frieza scans your Linux system, maps every RTX 3090 hardware and software optimi
 
 ## Quick Start
 
+### Ubuntu / Debian (`apt` with automatic updates)
+
+Add the signed APT repository once and install `frieza`:
+
+```bash
+curl -fsSL https://theinfamousjrod.github.io/frieza/frieza.gpg | sudo tee /usr/share/keyrings/frieza.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/frieza.gpg] https://theinfamousjrod.github.io/frieza stable main" | sudo tee /etc/apt/sources.list.d/frieza.list >/dev/null
+sudo apt update && sudo apt install frieza
+```
+
+- The signing GPG fingerprint is published on `https://theinfamousjrod.github.io/frieza/` on initial release.
+- Future releases update automatically whenever you run `sudo apt update && sudo apt upgrade`.
+- **Uninstall:** `sudo apt remove frieza && sudo rm -f /etc/apt/sources.list.d/frieza.list /usr/share/keyrings/frieza.gpg`
+
+### Universal Python (`uvx` / `pipx` / `pip`)
+
+*(Directly from Git today, or inside an existing `vLLM`/`SGLang` venv for `bench`/`tune`/`comm`)*
+
+```bash
+# Zero-install run from Git:
+uvx --from git+https://github.com/TheInfamousJrod/frieza frieza doctor
+
+# Or install into an isolated environment:
+pipx install git+https://github.com/TheInfamousJrod/frieza
+
+# Or install into an existing GPU venv (or system-wide for systemd units):
+pip install --no-deps git+https://github.com/TheInfamousJrod/frieza
+# System-wide for boot-time systemd profile units:
+sudo pip install --no-deps --break-system-packages git+https://github.com/TheInfamousJrod/frieza
+```
+
+### Nix / NixOS
+
+```bash
+nix run github:TheInfamousJrod/frieza
+```
+
+### Arch Linux / Omarchy (`PKGBUILD` included)
+
+A ready-to-build `PKGBUILD` lives at [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD) (`depends=('python>=3.10')`).
+
+### From Source (Any Linux Distro)
+
 ```bash
 git clone https://github.com/TheInfamousJrod/frieza.git
 cd frieza
@@ -19,19 +62,52 @@ chmod +x frieza
 ./frieza doctor
 ```
 
-Run `./frieza` with no arguments on a terminal to open the interactive menu and Guided Optimizer Wizard (or `./frieza wizard` to jump straight into the wizard). Zero-sudo optimizations run directly in-process after a dry-run preview; root optimizations show a dry-run preview plus the exact copy-paste `sudo` command with `[r] Run with sudo now`, `[c] Keep command only`, or `[s] Skip` (respecting `--sudo-mode prompt|none`). Legacy `--sudo-mode scoped` is still accepted and maps to `prompt`.
+Run `frieza` (or `./frieza`) with no arguments on a terminal to open the interactive menu and Guided Optimizer Wizard (or `frieza wizard` to jump straight into the wizard). Zero-sudo optimizations run directly in-process after a dry-run preview; root optimizations show a dry-run preview plus the exact copy-paste `sudo` command with `[r] Run with sudo now`, `[c] Keep command only`, or `[s] Skip` (respecting `--sudo-mode prompt|none`). Legacy `--sudo-mode scoped` is still accepted and maps to `prompt`.
 
-Useful read-only commands (no root required):
+### Common Commands
+
+Read-only commands (no root required):
 
 ```bash
-./frieza doctor              # Full hardware, BAR1, NVLink/P2P, VRAM temp, and eligibility scan
-./frieza plan                # Ordered action plan grouped by privilege tier
-./frieza profile status      # Live power, clocks, offsets, and rootless NvAPI VRAM temps
-./frieza env --engine sglang # Recommended env vars (strips expandable_segments on TP >= 2)
-./frieza docker-args --tp 4  # Recommended docker run flags for P0 + P2P containers
-./frieza vbios-guide         # Read-only PCI Subsystem ID, VBIOS, and BAR1 checklist
-./frieza sudo-policy         # Privilege model (prompt / none)
+frieza --version              # Print version and exit
+frieza --check-update         # Opt-in check against GitHub Releases (never phones home automatically)
+frieza doctor                 # Full hardware, BAR1, NVLink/P2P, VRAM temp, and eligibility scan
+frieza plan                   # Ordered action plan grouped by privilege tier
+frieza profile status         # Live power, clocks, offsets, and rootless NvAPI VRAM temps
+frieza env --engine sglang    # Recommended env vars (strips expandable_segments on TP >= 2)
+frieza docker-args --tp 4     # Recommended docker run flags for P0 + P2P containers
+frieza vbios-guide            # Read-only PCI Subsystem ID, VBIOS, and BAR1 checklist
+frieza sudo-policy            # Privilege model (prompt / none)
 ```
+
+Applying, tuning, benchmarking, and soaking:
+
+```bash
+frieza apply p0-unlock --dry-run                 # Preview zero-sudo user CUDA P0 lock
+frieza apply p0-unlock --yes                     # Write ~/.nv/nvidia-application-profiles-rc
+sudo frieza profile balanced --gpus 0,1          # Apply P0-safe V/F undervolt + power cap
+frieza bench --gpus 0,1                          # Compute, D2D, PCIe DMA, and P2P benchmark
+sudo frieza tune --gpus 0,1 --dry-run            # Preview per-card V/F + memory binning sweep
+sudo frieza soak --gpus 0,1 --standalone         # 30-min thermal + Xid soak certification
+```
+
+### Upgrading
+
+- **Ubuntu / Debian (`apt`):** `sudo apt update && sudo apt upgrade`
+- **Source clone:** `git pull` inside the cloned directory
+- **Python (`pipx` / `pip`):** `pipx upgrade frieza` or `pip install --no-deps --upgrade git+https://github.com/TheInfamousJrod/frieza`
+- **Re-check patched engines:** After upgrading `vLLM` or `SGLang`, re-run `frieza comm install --engine <vllm|sglang> --target-dir <path>` so the communicator patch matches the updated package and refreshes its `.frieza_comm_orig` backup.
+
+### Quick Glossary
+
+- **`P0` / `P2`:** NVIDIA CUDA memory power states. Stock RTX 3090 drivers drop CUDA workloads to `P2` (`9,501 MHz` base); Frieza's `0x166c5e=0` profile lifts them to `P0` (`9,751 MHz` base, `+250 MHz` real / `+500 MHz` effective), so existing P2 memory offsets must drop by `500 MHz`.
+- **`BAR1` vs `24 GiB VRAM`:** `24 GiB` is the card's GDDR6X memory; `BAR1` is the PCIe aperture mapped for CPU and peer-to-peer GPU access. Stock RTX 3090 VBIOS often exposes only `256 MiB` BAR1; Resizable BAR expands it to `32 GiB`, which BAR1-P2P workloads require to avoid hangs.
+- **`Xid`:** Kernel-logged NVIDIA GPU error events (`NVRM: Xid`). Frieza checks boot Xid counts before and after benchmarks and soaks and fails closed on any new Xid.
+- **`EPP`:** Energy Performance Preference (CPU frequency scaling hint alongside `governor`). `performance` reduces host dispatch jitter during small-batch decode.
+- **`ACS`:** PCIe Access Control Services. Disabling ACS on PCIe bridges lets peer-to-peer GPU traffic bypass the CPU root complex where supported.
+- **`MOK`:** Machine Owner Key. Required to enroll custom-built kernel modules (`gpu-unlock`, patched `open-gpu-kernel-modules`) when UEFI Secure Boot is enabled.
+
+See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for Docker P0 bind mounts, `mkinitcpio` ordering, `humming-kernels` overlays, and recovery steps.
 
 ---
 
@@ -169,7 +245,7 @@ If you already unlocked your rig before capturing a baseline, omit `--before` to
 
 - **Runtime-only (reset on reboot):** GPU power limits, graphics clock caps, GPC/memory offsets, live `pcie-acs` disables (original register values are backed up to `/var/lib/frieza/acs_orig.json` for `--revert`), non-persistent CPU governor changes, non-persistent persistence mode, and live `/dev/shm` remounts.
 - **Persistent on disk:** User/system CUDA P0 profiles (`~/.nv/nvidia-application-profiles-rc` or `/etc/nvidia/nvidia-application-profiles-rc`), `--persist` systemd drop-ins (`cpu-governor`, `persistence-mode`, `profile systemd`), `/etc/security/limits.d/99-frieza-memlock.conf`, bootloader flags (`kernel-flags`, `pcie-relaxed-ordering`, `rebar`), and engine communicator patches (`.frieza_comm_orig` backups).
-- **Undo commands:** Run `./frieza apply <target> --revert` (add `sudo` for system targets), `./frieza comm revert --engine <vllm|sglang> --target-dir <path>`, or `sudo ./frieza profile stock --gpus <ids> --factory-pl` to reset power limits back to NVML factory defaults. Use `--keep-pl` when tuning offsets without changing existing power caps.
+- **Undo commands:** Run `frieza apply <target> --revert --yes` (add `sudo` for system targets), `frieza comm revert --engine <vllm|sglang> --target-dir <path>`, `sudo frieza profile remove-systemd`, or `sudo frieza profile stock --gpus <ids> --factory-pl` to reset power limits back to NVML factory defaults. Use `--keep-pl` when tuning offsets without changing existing power caps.
 
 ---
 
@@ -193,8 +269,8 @@ If you already unlocked your rig before capturing a baseline, omit `--before` to
 | --- | --- | --- |
 | Ubuntu 24.04 / 26.04 (GRUB2) | `initramfs-tools` | Live-tested on multi-GPU RTX 3090 hardware |
 | Arch / Omarchy (Limine & `systemd-boot`) | `mkinitcpio` (`gpu_unlock` before `nvidia`) | Supported & unit-tested |
-| Fedora / RHEL (`grubby`) | `dracut` | Supported & unit-tested |
-| Pop!_OS (`kernelstub`) | `initramfs-tools` | Supported & unit-tested |
+| Fedora / RHEL (`grubby`) | `dracut` | Supported (`kernel-flags` print-only snippet; unit-tested) |
+| Pop!_OS (`kernelstub`) | `initramfs-tools` | Supported (`kernel-flags` print-only snippet; unit-tested) |
 | NixOS / immutable OSTree | Declarative print-only snippets | Supported & unit-tested |
 
 ---

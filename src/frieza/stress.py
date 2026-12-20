@@ -94,7 +94,7 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
             t0 = time.perf_counter()
             iters = 0
             c_bf = att = None
-            while time.perf_counter() < t0 + duration:
+            while iters == 0 or time.perf_counter() < t0 + duration:
                 for _ in range(6):
                     c_bf = a_bf @ b_bf
                 for _ in range(2):
@@ -145,7 +145,7 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
             t0 = time.perf_counter()
             gemm_out = None
             gather_out = None
-            while time.perf_counter() < t0 + duration:
+            while blocks == 0 or time.perf_counter() < t0 + duration:
                 tb = time.perf_counter()
                 for _ in range(10):
                     b.copy_(a)
@@ -237,8 +237,15 @@ def run_stress(gpu_ids: tuple[int, ...], mode: str = "combined", duration: float
                 p.terminate()
                 p.join(timeout=5)
 
-    while not q.empty():
-        r = q.get_nowait()
+    import queue as _queue
+
+    remaining = len(procs)
+    while remaining > 0:
+        try:
+            r = q.get(timeout=0.5)
+        except _queue.Empty:
+            break
+        remaining -= 1
         nvml_idx = torch_to_nvml.get(r["dev"], r["dev"])
         r["dev"] = nvml_idx
         results[str(nvml_idx)] = r
@@ -298,7 +305,13 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
     nvml_ids = tuple(n for n, _ in pairs)
     xids_before = read_xid_count()
     cnt_before = _snapshot_hw_counters(nvml_ids)
-    out: dict[str, Any] = {"gpus": {}, "pcie_dma": {}, "pcie_dma_per_gpu": {}, "p2p_pairs": []}
+    out: dict[str, Any] = {
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "gpus": {},
+        "pcie_dma": {},
+        "pcie_dma_per_gpu": {},
+        "p2p_pairs": [],
+    }
 
     for nvml_idx, d in pairs:
         torch.cuda.set_device(d)
@@ -321,15 +334,24 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
         bf16_ms = s.elapsed_time(e) / 20.0
         bf16_tflops = (2.0 * 8192**3) / (bf16_ms * 1e9)
 
-        # FP16 with FP32 accumulation (sanity check)
+        # FP16 with strict FP32 accumulation (sanity check)
         ah = a.half()
         bh = b.half()
-        torch.cuda.synchronize(dev)
-        s.record()
-        for _ in range(20):
-            _ = ah @ bh
-        e.record()
-        torch.cuda.synchronize(dev)
+        prev_fp16_red = getattr(torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", True)
+        try:
+            if hasattr(torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction"):
+                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+            for _ in range(5):
+                _ = ah @ bh
+            torch.cuda.synchronize(dev)
+            s.record()
+            for _ in range(20):
+                _ = ah @ bh
+            e.record()
+            torch.cuda.synchronize(dev)
+        finally:
+            if hasattr(torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction"):
+                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = prev_fp16_red
         fp16_ms = s.elapsed_time(e) / 20.0
         fp16_tflops = (2.0 * 8192**3) / (fp16_ms * 1e9)
         del a, b, ah, bh
@@ -484,6 +506,7 @@ def run_tune(
     duration_per_step: float = 8.0,
     dry_run: bool = False,
     allow_non_3090: bool = False,
+    allow_busy: bool = False,
 ) -> dict[str, Any]:
     """Automated per-GPU V/F and memory sweep saving binning.json (restores baseline after sweep)."""
     import subprocess
@@ -506,6 +529,11 @@ def run_tune(
 
     if not is_root():
         raise PermissionError("`frieza tune` changes NVML offsets and requires root (sudo).")
+    if read_xid_count() is None:
+        raise RuntimeError(
+            "Cannot read kernel Xid log via journalctl or dmesg (required for safe tuning). "
+            "Verify systemd-journal/dmesg access before running `frieza tune`."
+        )
     torch = _require_torch()
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available in this Python environment.")
@@ -521,6 +549,18 @@ def run_tune(
     )
     if not ok_safe:
         raise RuntimeError(reason)
+    if not allow_busy:
+        busy_msgs = []
+        for r in status_rows:
+            apps = r.get("compute_apps") or []
+            if apps:
+                pids = ", ".join(f"{a.get('name', 'proc')}({a.get('pid', '?')})" for a in apps[:3])
+                busy_msgs.append(f"GPU {r['index']}: {pids}")
+        if busy_msgs:
+            raise RuntimeError(
+                "Target GPU(s) are busy; stop active workloads before running `frieza tune` "
+                f"(or pass --allow-busy to override): {'; '.join(busy_msgs)}"
+            )
     # Verify NVML indices match visible CUDA devices strictly by PCI BDF before modifying clocks.
     map_nvml_to_torch_devices(torch, gpu_ids)
     meta_by_idx = {r["index"]: r for r in status_rows}
@@ -558,6 +598,8 @@ def run_tune(
                 base_spread = float(base_data.get("iqr_spread_pct") or 0.0)
                 best_bw = base_bw
                 history.append({"stage": "mem_base", "offset_mhz": 0, "ok": base_st["ok"], "data": base_data})
+                if not base_st["ok"]:
+                    continue
                 for moff in mem_steps:
                     rep0 = nvml.read_pcie_replay_counter(g)
                     nvml.set_offsets(g, best_gpc, moff, pstate=target_pstate)

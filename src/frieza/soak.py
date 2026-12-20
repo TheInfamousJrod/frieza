@@ -18,10 +18,10 @@ from typing import Any
 import urllib.request
 import uuid
 
-from frieza.nvml import NVMLClient
+from frieza.nvml import NVML_PSTATE_0, NVML_PSTATE_2, NVMLClient
 from frieza.profiles import FanGuard, detect_p0_active
 from frieza.stress import _diff_hw_counters, _snapshot_hw_counters, map_nvml_to_torch_devices
-from frieza.thermals import MemoryChannels, chown_to_invoking_user, query_gpus, read_xid_count, resolve_user_home
+from frieza.thermals import MemoryChannels, chown_to_invoking_user, is_root, query_gpus, read_xid_count, resolve_user_home
 
 VOCAB_CHUNK = (
     "distributed systems thermal equilibrium tensor parallel memory bandwidth kernel fusion "
@@ -121,10 +121,15 @@ def run_soak(
     out_dir: str | Path = "./soak_logs",
     fan_guard: bool = False,
     stream: bool = True,
+    allow_unverified_xids: bool = False,
     print_fn=print,
 ) -> dict[str, Any]:
+    if duration_s <= 0:
+        raise ValueError("duration_s must be > 0.")
     if not endpoints and not standalone:
         raise ValueError("Specify at least one --endpoint or pass --standalone.")
+    if fan_guard and not is_root():
+        raise PermissionError("--fan-guard requires root (sudo) to control NVML fan speeds.")
     if standalone:
         try:
             import torch  # type: ignore
@@ -134,8 +139,17 @@ def run_soak(
         except ImportError as ex:
             raise RuntimeError("PyTorch with CUDA is required for --standalone soak.") from ex
 
+    xids_before = read_xid_count()
+    if xids_before is None and not allow_unverified_xids:
+        raise RuntimeError(
+            "Cannot read kernel Xid log via journalctl or dmesg (required for 0-Xid soak certification). "
+            "Re-run with sudo, add your user to the systemd-journal or adm group and re-login, "
+            "or pass --allow-unverified-xids to run without Xid certification."
+        )
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+    chown_to_invoking_user(out_path)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     csv_path = out_path / f"soak_{ts}.csv"
     summary_path = out_path / f"soak_{ts}_summary.json"
@@ -146,7 +160,6 @@ def run_soak(
         if not _wait_health(ep, api_key):
             raise RuntimeError(f"Endpoint {ep['name']} ({ep['url']}) did not become healthy.")
 
-    xids_before = read_xid_count()
     cnt_before = _snapshot_hw_counters(gpu_ids) if gpu_ids else {}
     stop_evt = threading.Event()
     stats_lock = threading.Lock()
@@ -276,9 +289,9 @@ def run_soak(
     total_power: list[float] = []
 
     fan_ctx = FanGuard(gpu_ids, gddr6x_bin=gddr6x_bin) if (fan_guard and gpu_ids) else None
-    if fan_ctx is not None:
-        fan_ctx.__enter__()
     try:
+        if fan_ctx is not None:
+            fan_ctx.__enter__()
         with csv_path.open("w", newline="", encoding="utf-8") as cf:
             writer = csv.writer(cf)
             writer.writerow(
@@ -516,13 +529,14 @@ def run_soak(
         }
 
     p0_active = detect_p0_active()
+    read_pstate = NVML_PSTATE_0 if p0_active else NVML_PSTATE_2
     target_list = sorted(gpu_ids) if gpu_ids else sorted(samples.keys())
     applied_offsets: dict[str, dict[str, int | None]] = {}
     if target_list:
         try:
             with NVMLClient(tuple(target_list)) as nvml_off:
                 for idx in target_list:
-                    og, om, opl = nvml_off.read_offsets(idx)
+                    og, om, opl = nvml_off.read_offsets(idx, pstate=read_pstate)
                     applied_offsets[str(idx)] = {"gpc_mhz": og, "mem_mhz": om, "pl_w": opl}
         except Exception:
             pass
@@ -549,6 +563,7 @@ def run_soak(
         "csv_path": str(csv_path),
         "summary_path": str(summary_path),
     }
+    chown_to_invoking_user(csv_path)
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     chown_to_invoking_user(summary_path)
 

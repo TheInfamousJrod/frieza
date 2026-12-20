@@ -156,6 +156,18 @@ class TestCommPatchers(unittest.TestCase):
             self.assertIn("CUDA_DEVICE_MAX_CONNECTIONS", src, f"{name} missing CE DMA guard")
         self.assertIn("_use_bar1_only", (comm_dir / "tp4_hierar.py").read_text(encoding="utf-8"))
 
+    def test_comm_error_propagation_and_tp4_shm_guard(self):
+        comm_dir = Path(__file__).resolve().parents[1] / "src/frieza/comm"
+        for name in ("tp4_hierar.py", "tp2_nvlink.py", "pcie_comm.py", "tp_pair_hier.py"):
+            src = (comm_dir / name).read_text(encoding="utf-8")
+            self.assertIn("all_gather_object", src, f"{name} missing collective error propagation")
+            self.assertIn("def _check_ok", src, f"{name} missing _check_ok helper")
+        tp4 = (comm_dir / "tp4_hierar.py").read_text(encoding="utf-8")
+        self.assertIn("if self.has_pair_p2p and not self._use_bar1_only:", tp4)
+        self.assertIn("cudaHostUnregister", tp4)
+        pcie = (comm_dir / "pcie_comm.py").read_text(encoding="utf-8")
+        self.assertIn("cudaHostUnregister", pcie)
+
 
 if __name__ == "__main__":
     unittest.main()

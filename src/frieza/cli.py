@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
+import urllib.error
+import urllib.request
 
 from frieza import __version__
 from frieza.comm.patch_sglang import patch_sglang
 from frieza.comm.patch_vllm import patch_vllm
 from frieza.nvml import NVMLClient
 from frieza.probe import detect_humming_version, run_probe
-from dataclasses import asdict, replace
 from frieza.profiles import (
     SYSTEMD_SERVICE_PATH,
     apply_group,
@@ -40,10 +43,12 @@ from frieza.share import (
     load_snapshot,
     render_svg_card,
     save_snapshot,
+    snapshot_dir,
     stock_reference_baseline,
 )
 from frieza.soak import parse_endpoint, run_soak
 from frieza.stress import run_bench, run_tune
+from frieza.thermals import chown_to_invoking_user, resolve_user_home
 from frieza.ui import UI, visible_len as visible_len_safe
 from frieza.unlocks import (
     apply_cpu_governor,
@@ -58,6 +63,69 @@ from frieza.unlocks import (
     plan_p2p_driver,
     plan_tensor_unlock,
 )
+
+_RELEASE_API = "https://api.github.com/repos/TheInfamousJrod/frieza/releases/latest"
+
+
+def _check_update(as_json: bool = False) -> int:
+    """Opt-in network check against GitHub Releases latest tag (never runs automatically)."""
+    req = urllib.request.Request(
+        _RELEASE_API,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": f"frieza/{__version__}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        msg = f"Update check failed: {exc}"
+        if as_json:
+            print(json.dumps({"error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+    latest = str(data.get("tag_name") or "").lstrip("v")
+    url = str(data.get("html_url") or f"{REPO_URL}/releases")
+    if not latest:
+        msg = f"frieza v{__version__} (could not parse latest release tag)"
+        if as_json:
+            print(json.dumps({"current": __version__, "error": msg}, indent=2))
+        else:
+            print(msg)
+        return 1
+
+    def _ver_tuple(s: str) -> tuple[int, ...]:
+        out: list[int] = []
+        for p in s.split("."):
+            digits = ""
+            for ch in p:
+                if ch.isdigit():
+                    digits += ch
+                else:
+                    break
+            out.append(int(digits) if digits else 0)
+        return tuple(out)
+
+    newer = _ver_tuple(latest) > _ver_tuple(__version__)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "current": __version__,
+                    "latest": latest,
+                    "update_available": newer,
+                    "release_url": url,
+                    "apt_command": "sudo apt update && sudo apt upgrade frieza",
+                },
+                indent=2,
+            )
+        )
+    elif newer:
+        print(f"Update available: v{__version__} -> v{latest}")
+        print("Ubuntu/Debian APT: sudo apt update && sudo apt upgrade frieza")
+        print(f"Release page: {url}")
+    else:
+        print(f"frieza v{__version__} is up to date (latest: v{latest}).")
+    return 0
 
 
 def _fmt_bar1(mib: int | None) -> str:
@@ -77,7 +145,7 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
     topo = data["topology"]
     g3090 = [g for g in data["gpus"] if g.get("is_3090")]
     opts = data["optimizations"]
-    scored_opts = [o for o in opts if o["status"] not in ("OPTIONAL_ENGINE", "UNSUPPORTED_DRIVER")]
+    scored_opts = [o for o in opts if o["status"] not in ("OPTIONAL_ENGINE", "UNSUPPORTED_DRIVER", "NOT_APPLICABLE")]
     done = sum(1 for o in scored_opts if o["status"] == "ALREADY_ACTIVE")
     total_scored = max(1, len(scored_opts))
 
@@ -85,6 +153,15 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
     meta = f"v{__version__} {ui.g.dot} Driver {drv['version'] or 'n/a'} {ui.g.dot} {'root' if data['is_root'] else 'user'}"
     out.append(ui.hero("RTX 3090 Optimization Suite", f"{distro['name']}{omarchy_tag}", meta_right=meta))
     out.append("")
+    if not g3090:
+        out.append(
+            ui.card(
+                "NO RTX 3090 DETECTED",
+                ["Frieza targets Linux RTX 3090 (SM86) rigs. Host-level checks still ran; 3090-specific items are marked N/A."],
+                accent="amber",
+            )
+        )
+        out.append("")
 
     # Score & System overview card
     xid_n = data["xid_count"]
@@ -99,14 +176,15 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
         dr = cpu["dmi_ram"]
         ram_s += f" ({dr['dimms']}x {dr['type']} @ {dr['configured_speed']})"
     nvl_pairs = topo["nvlink_pairs_count"]
-    nvl_s = (
-        f"{nvl_pairs} NVLink4 pair{'s' if nvl_pairs != 1 else ''} {topo['nvlink_pairs']}"
-        if nvl_pairs
-        else "None (bridgeless PCIe)"
-    )
+    if len(g3090) == 1:
+        nvl_s = "Single GPU"
+    elif nvl_pairs:
+        nvl_s = f"{nvl_pairs} NVLink4 pair{'s' if nvl_pairs != 1 else ''} {topo['nvlink_pairs']}"
+    else:
+        nvl_s = "None (bridgeless PCIe)"
     p2p_s = (
         f"{topo['p2p_ok_3090_pairs']}/{topo['p2p_total_3090_pairs']} OK"
-        if topo["p2p_total_3090_pairs"]
+        if (len(g3090) >= 2 and topo["p2p_total_3090_pairs"])
         else "n/a"
     )
     board_s = f"{cpu['board_vendor']} {cpu['board_name']}".strip()
@@ -129,8 +207,14 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
     out.append(ui.card("SYSTEM OVERVIEW", overview, accent="green" if done == total_scored else "border"))
     out.append("")
 
-    # GPU table card
-    headers = ["GPU", "MODEL", "BUS", "BAR1", "PCIE", "VBIOS", "CORE", "VRAM", "PWR"]
+    # GPU table card (compact column set on narrow <= 95-col terminals)
+    compact = ui.width < 96
+    if compact:
+        headers = ["GPU", "MODEL", "BAR1", "PCIE", "CORE", "VRAM", "PWR"]
+        aligns = ["r", "l", "r", "l", "r", "r", "r"]
+    else:
+        headers = ["GPU", "MODEL", "BUS", "BAR1", "PCIE", "VBIOS", "CORE", "VRAM", "PWR"]
+        aligns = ["r", "l", "l", "r", "l", "l", "r", "r", "r"]
     trows = []
     for g in data["gpus"]:
         core_s = f"{g['core_c']}C" if g["core_c"] is not None else "n/a"
@@ -146,23 +230,28 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
         if g["is_3090"] and g["bar1_mib"] and g["bar1_mib"] >= 16384:
             bar1_s = ui.c("green", bar1_s)
         short_name = g["name"].replace("NVIDIA GeForce ", "")
-        trows.append(
-            [
-                str(g["index"]),
-                short_name,
-                g["pci_bus_id"],
-                bar1_s,
-                f"G{g['pcie_gen']} {g['pcie_width']}",
-                g["vbios"],
-                core_s,
-                vram_val,
-                pwr_s,
-            ]
-        )
+        if compact:
+            g_cur = str(g["pcie_gen"]).split("/", 1)[0]
+            w_cur = str(g["pcie_width"]).split("/", 1)[0]
+            trows.append([str(g["index"]), short_name, bar1_s, f"G{g_cur} {w_cur}", core_s, vram_val, pwr_s])
+        else:
+            trows.append(
+                [
+                    str(g["index"]),
+                    short_name,
+                    g["pci_bus_id"],
+                    bar1_s,
+                    f"G{g['pcie_gen']} {g['pcie_width']}",
+                    g["vbios"],
+                    core_s,
+                    vram_val,
+                    pwr_s,
+                ]
+            )
     out.append(
         ui.card(
             "DETECTED GPUS",
-            ui.table(headers, trows, aligns=["r", "l", "l", "r", "l", "l", "r", "r", "r"]),
+            ui.table(headers, trows, aligns=aligns),
             subtitle=f"{len(data['gpus'])} total {ui.g.dot} VRAM via rootless NvAPI",
         )
     )
@@ -190,11 +279,15 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
         nlines = [f"{ui.pill('INFO', 'cyan')} {n}" for n in ha_notes]
         out.append(ui.card("HOST NOTES", nlines, accent="cyan"))
     out.append("")
-    out.append(
-        f"  {ui.c('muted', 'Next:')} {ui.c('text', 'frieza plan')} {ui.c('muted', 'to inspect actions')}  {ui.c('muted', ui.g.dot)}  "
-        f"{ui.c('text', 'frieza share')} {ui.c('muted', 'to export a before/after card')}  {ui.c('muted', ui.g.dot)}  "
-        f"{ui.c('muted', 'Monitor live with RigTop: https://github.com/TheInfamousJrod/rigtop')}"
+    from frieza.ui import wrap_ansi
+
+    foot1 = (
+        f"Next: ./frieza wizard (guided setup)  {ui.g.dot}  ./frieza plan (tiers)  {ui.g.dot}  ./frieza share (card)"
     )
+    foot2 = "Monitor live with RigTop: https://github.com/TheInfamousJrod/rigtop"
+    for fl in (foot1, foot2):
+        for wln in wrap_ansi(fl, max(40, ui.width - 4)):
+            out.append(f"  {ui.c('muted', wln)}")
     return "\n".join(out)
 
 
@@ -297,7 +390,7 @@ def _render_upstream_guide(ui: UI, target: str, res: dict[str, Any]) -> str:
     return ui.card(f"UPSTREAM GUIDE: {target.upper()}", lines, accent="cyan")
 
 
-def _render_apply_result(ui: UI, target: str, res: dict[str, Any], dry: bool) -> str:
+def _render_apply_result(ui: UI, target: str, res: dict[str, Any], dry: bool, needs_root: bool = False) -> str:
     if res.get("status") == "unlocked":
         return ui.banner_unlocked(target, [f"Target: {res.get('target', 'system')}"] + res.get("notes", []))
     lines = [f"Status : {res.get('status')}", f"Target : {res.get('target', '')}"]
@@ -305,8 +398,11 @@ def _render_apply_result(ui: UI, target: str, res: dict[str, Any], dry: bool) ->
         lines.extend(["", *str(res["preview"]).splitlines()])
     if res.get("notes"):
         lines.extend(["", *(ui.c("muted", n) for n in res["notes"])])
-    if dry:
-        lines.extend(["", ui.c("amber", "Dry-run preview. Re-run with --yes to apply.")])
+    if res.get("status") in ("preview", "manual"):
+        lines.extend(["", ui.c("amber", "Not auto-applied on this bootloader; run the command above manually.")])
+    elif dry:
+        cmd_hint = f"sudo ./frieza apply {target} --yes" if needs_root else f"./frieza apply {target} --yes"
+        lines.extend(["", ui.c("amber", f"Dry-run preview. Run `{cmd_hint}` to apply.")])
     return ui.card(f"APPLY {target.upper()}", lines, accent="cyan")
 
 
@@ -333,8 +429,15 @@ def _render_bench_result(ui: UI, res: dict[str, Any]) -> str:
         fg = next(iter(res["gpus"]), "0")
         bidir_s = f"  {ui.g.dot}  BiDir {dma.get('bidir_gb_s', 0):.1f} GB/s" if "bidir_gb_s" in dma else ""
         lines.append(f"PCIe DMA (G{fg}): H2D {dma.get('h2d_gb_s', 0):.1f} GB/s  {ui.g.dot}  D2H {dma.get('d2h_gb_s', 0):.1f} GB/s{bidir_s}  {ui.g.dot}  New Xids: {xid_s}")
-    p2p_pairs = res.get("p2p_pairs") or {}
-    if isinstance(p2p_pairs, dict) and p2p_pairs:
+    p2p_pairs = res.get("p2p_pairs")
+    if isinstance(p2p_pairs, list) and p2p_pairs:
+        ok_n = sum(1 for p in p2p_pairs if isinstance(p, dict) and p.get("can_access_peer"))
+        bws = [float(p["bw_gb_s"]) for p in p2p_pairs if isinstance(p, dict) and isinstance(p.get("bw_gb_s"), (int, float))]
+        if bws:
+            lines.append(f"P2P matrix ({ok_n}/{len(p2p_pairs)} OK): {min(bws):.1f}-{max(bws):.1f} GB/s")
+        else:
+            lines.append(f"P2P matrix ({ok_n}/{len(p2p_pairs)} OK): PCIe P2P disabled by stock driver")
+    elif isinstance(p2p_pairs, dict) and p2p_pairs:
         bws = [float(v) for v in p2p_pairs.values() if isinstance(v, (int, float))]
         if bws:
             lines.append(f"P2P matrix ({len(bws)} directed pair(s)): {min(bws):.1f}-{max(bws):.1f} GB/s")
@@ -347,12 +450,12 @@ def _render_bench_result(ui: UI, res: dict[str, Any]) -> str:
         lines.append(
             ui.c(
                 "amber",
-                "Note: Xid count unavailable (user lacks journalctl/systemd-journal read access or running inside Docker); benchmark metrics above are valid.",
+                "Note: Xid count unavailable (user lacks journalctl/dmesg read access or running inside Docker); benchmark metrics above are valid.",
             )
         )
     if xids_bad:
         return ui.card("BENCH WARNING: NEW XIDS DETECTED", lines, accent="red")
-    return ui.banner_unlocked("Hardware Benchmark Complete", lines, badge="BENCH")
+    return ui.banner_unlocked("Hardware Benchmark Complete", lines, badge="BENCH", raw_lines=True)
 
 
 def _render_tune_result(ui: UI, res: dict[str, Any]) -> str:
@@ -373,8 +476,8 @@ def _render_tune_result(ui: UI, res: dict[str, Any]) -> str:
     lines = ui.table(["GPU", "BEST GPC", "BEST MEM", "NOTES"], rows, aligns=["r", "r", "r", "l"])
     lines.append("")
     lines.append("Saved: ~/.config/frieza/binning.json")
-    lines.append("Next: apply with ./frieza profile balanced --from-binning (then verify with a 30-min soak).")
-    return ui.banner_unlocked("Per-Card Binning Complete", lines, badge="TUNED")
+    lines.append("Next: apply with `sudo ./frieza profile balanced --from-binning` (then verify with a 30-min soak).")
+    return ui.banner_unlocked("Per-Card Binning Complete", lines, badge="TUNED", raw_lines=True)
 
 
 def _render_soak_result(ui: UI, res: dict[str, Any]) -> str:
@@ -488,7 +591,14 @@ def build_env_profile(
     p2p_ok = int(topo.get("p2p_ok_3090_pairs") or 0)
     p2p_tot = int(topo.get("p2p_total_3090_pairs") or 0)
     has_full_p2p = p2p_tot > 0 and p2p_ok == p2p_tot
-    nvl_pairs = int(topo.get("nvlink_pairs_count") or 0)
+    active_sel = set(selected[:world])
+    raw_pairs = topo.get("nvlink_pairs") or []
+    sel_nvl_pairs = [
+        (int(p[0]), int(p[1]))
+        for p in raw_pairs
+        if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) in active_sel and int(p[1]) in active_sel
+    ]
+    nvl_pairs = len(sel_nvl_pairs)
 
     env: dict[str, str] = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
     unset: list[str] = []
@@ -521,6 +631,7 @@ def build_env_profile(
                 env["VLLM_FORCE_CUSTOM_ALL_REDUCE"] = "0"
             else:
                 env["VLLM_PCIE_COMM"] = "1"
+            notes.append("Note: VLLM_TP*/VLLM_PCIE_COMM flags take effect only after running `frieza comm install --engine vllm`.")
             h_info = (probe.get("host_audit") or {}).get("humming") or {}
             if h_info.get("needs_upgrade"):
                 notes.append(
@@ -536,6 +647,7 @@ def build_env_profile(
                 env[f"SGLANG_TP{world}_HIERAR"] = "1"
             else:
                 env["SGLANG_PCIE_COMM"] = "1"
+            notes.append("Note: SGLANG_TP*/SGLANG_PCIE_COMM flags take effect only after running `frieza comm install --engine sglang`.")
         elif engine == "llama.cpp":
             notes.append("For NVLink4/BAR1-P2P rigs, try --split-mode layer or row and benchmark against host.")
         elif engine == "exllamav3":
@@ -551,9 +663,10 @@ def build_docker_args(
     probe: dict[str, Any],
     tp: int | None = None,
     gpus: tuple[int, ...] = (),
+    engine: str = "vllm",
 ) -> dict[str, Any]:
     """Generate zero-sudo recommended docker run flags for Frieza-tuned RTX 3090 containers."""
-    env_info = build_env_profile("vllm", probe, tp=tp, gpus=gpus)
+    env_info = build_env_profile(engine, probe, tp=tp, gpus=gpus)
     args: list[str] = [
         "--ipc=host",
         "--ulimit memlock=-1:-1",
@@ -563,24 +676,44 @@ def build_docker_args(
         args.append(f"-e NCCL_P2P_LEVEL={env_info['env']['NCCL_P2P_LEVEL']}")
     if "NCCL_IB_DISABLE" in env_info["env"]:
         args.append("-e NCCL_IB_DISABLE=1")
+    for k, v in env_info["env"].items():
+        if k.startswith(("VLLM_", "SGLANG_")):
+            args.append(f"-e {k}={v}")
     if Path("/etc/nvidia/nvidia-application-profiles-rc").exists() or (probe.get("p0_profile") or {}).get("system_active"):
         args.append("-v /etc/nvidia/nvidia-application-profiles-rc:/etc/nvidia/nvidia-application-profiles-rc:ro")
-    dev_csv = env_info["env"].get("CUDA_VISIBLE_DEVICES", "0,1,2,3")
-    notes = [
-        "SGLang TP >= 2: omit PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. vLLM long-context may keep it with Frieza's raw cudaMalloc communicators.",
-        f"Restrict GPU exposure with --gpus '\"device={dev_csv}\"' matching PCI_BUS_ID order (NVLink pairs adjacent).",
-        "Older vLLM Docker images: bind-mount humming-kernels >= 0.1.21.post1 read-only (:ro) to cut launch overhead.",
-    ]
-    return {"tp": env_info["tp"], "flags": args, "notes": notes}
+    dev_csv = env_info["env"].get("CUDA_VISIBLE_DEVICES", "0")
+    notes: list[str] = []
+    if env_info["tp"] >= 2:
+        if engine == "sglang":
+            notes.append("SGLang TP >= 2: omit PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True so PyTorch-allocator IPC stays intact.")
+        elif engine == "vllm":
+            notes.append("vLLM long-context may keep expandable_segments:True when using Frieza's raw cudaMalloc communicators.")
+        notes.append(f"Restrict GPU exposure with --gpus '\"device={dev_csv}\"' matching PCI_BUS_ID order (NVLink pairs adjacent).")
+    else:
+        notes.append(f"Restrict GPU exposure with --gpus '\"device={dev_csv}\"'.")
+    if engine == "vllm":
+        h_info = (probe.get("host_audit") or {}).get("humming") or {}
+        if h_info.get("needs_upgrade"):
+            notes.append(
+                f"Optional for W4A16 Humming users: bind-mount humming-kernels >= {h_info.get('min_recommended', '0.1.21.post1')} read-only (:ro)."
+            )
+    return {"tp": env_info["tp"], "engine": engine, "flags": args, "notes": notes}
 
 
 def _render_vbios(ui: UI, info: dict[str, Any]) -> str:
     rows = []
     for c in info["cards"]:
         b_s = _fmt_bar1(c["bar1_mib"])
+        rz = str(c.get("resource1_resize") or "").strip()
+        if not rz:
+            rz_s = "n/a"
+        elif rz in ("0x0", "0", "0000"):
+            rz_s = "none"
+        else:
+            rz_s = f"yes ({rz})"
         flag = ui.pill(f"{ui.g.check} REBAR", "green") if not c["needs_rebar_vbios"] else ui.pill("CHECK", "amber")
-        rows.append([str(c["index"]), c["pci_bus_id"], c["subsystem_id"] or "n/a", c["vbios"], b_s, flag])
-    lines = ui.table(["GPU", "BUS", "SUBSYSTEM ID", "VBIOS", "BAR1", "STATUS"], rows, aligns=["r", "l", "l", "l", "r", "c"])
+        rows.append([str(c["index"]), c["pci_bus_id"], c["subsystem_id"] or "n/a", c["vbios"], b_s, rz_s, flag])
+    lines = ui.table(["GPU", "BUS", "SUBSYSTEM ID", "VBIOS", "BAR1", "REBAR CAP", "STATUS"], rows, aligns=["r", "l", "l", "l", "r", "l", "c"])
     lines.append("")
     lines.extend(ui.c("muted", s) for s in info["steps"])
     return ui.card("VBIOS & BIOS CHECKLIST (READ-ONLY)", lines)
@@ -596,11 +729,13 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--gddr6x-bin", default=argparse.SUPPRESS, help="Optional root-only GA102 BAR0 helper path (rarely needed; rootless NvAPI is default).")
 
     ap = argparse.ArgumentParser(prog="frieza", description="Frieza: Linux RTX 3090 LLM Optimization Suite")
+    ap.add_argument("-V", "--version", action="version", version=f"frieza {__version__}")
+    ap.add_argument("--check-update", action="store_true", help="Explicitly query GitHub Releases for a newer version and exit.")
     ap.add_argument("--json", action="store_true", help="Emit JSON output.")
     ap.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
     ap.add_argument("--ascii", action="store_true", help="Use ASCII-only box drawing and icons.")
     ap.add_argument("--dry-run", action="store_true", help="Preview changes without modifying the system.")
-    ap.add_argument("--sudo-mode", choices=["none", "prompt", "scoped"], default="prompt", help="Sudo policy: prompt (ask) or none (print-only).")
+    ap.add_argument("--sudo-mode", choices=["none", "prompt", "scoped"], default="prompt", help="Interactive wizard sudo policy: prompt (ask) or none (print-only).")
     ap.add_argument("--gddr6x-bin", default="", help="Optional root-only GA102 BAR0 helper path (rarely needed; rootless NvAPI is default).")
 
     sub = ap.add_subparsers(dest="cmd")
@@ -608,8 +743,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", parents=[common], help="Read-only system, GPU, topology, and eligibility scan.")
     sub.add_parser("wizard", parents=[common], help="Launch the interactive guided optimization wizard.")
     sub.add_parser("plan", parents=[common], help="Show prioritized optimization plan by privilege tier.")
-    p_sudo = sub.add_parser("sudo-policy", parents=[common], help="Explain none / prompt / scoped sudo modes.")
-    p_sudo.add_argument("--print-scoped", action="store_true", help="Print a sample time-limited sudoers snippet.")
+    p_sudo = sub.add_parser("sudo-policy", parents=[common], help="Explain prompt / none sudo modes (interactive wizard).")
+    p_sudo.add_argument("--print-scoped", action="store_true", help="(Deprecated) Print security notice explaining removal of NOPASSWD sudoers generation.")
     sub.add_parser("vbios-guide", parents=[common], help="Read-only Subsystem ID, VBIOS, and BAR1 checklist.")
 
     p_apply = sub.add_parser("apply", parents=[common], help="Apply or preview an optimization (defaults to dry-run preview unless --yes).")
@@ -635,7 +770,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--pci-realloc", action="store_true", help="Force pci=realloc=on for kernel-flags.")
 
     p_prof = sub.add_parser("profile", parents=[common], help="Inspect or apply SM86 V/F + power profiles.")
-    p_prof.add_argument("action", choices=["status", "list", "stock", "eco", "balanced", "max", "sprint"])
+    p_prof.add_argument("action", choices=["status", "list", "stock", "eco", "balanced", "max", "sprint", "remove-systemd"])
     p_prof.add_argument("--gpus", default="", help="Comma-separated GPU indices (auto-detects RTX 3090s).")
     p_prof.add_argument("--main-gpus", default="", help="Primary GPU indices (used when splitting into two power tiers).")
     p_prof.add_argument("--worker-gpus", default="", help="Optional secondary lower-power GPU indices.")
@@ -664,6 +799,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--gpus", default="", help="Comma-separated GPU indices to sweep (blank = detected RTX 3090s).")
     p_tune.add_argument("--duration-per-step", type=float, default=8.0, help="Stress duration in seconds per offset step (default 8).")
     p_tune.add_argument("--allow-non-3090", action="store_true", help="Allow sweeping non-RTX-3090 GPUs.")
+    p_tune.add_argument("--allow-busy", action="store_true", help="Allow sweeping GPUs with active compute processes (not recommended).")
 
     p_soak = sub.add_parser("soak", parents=[common], help="Thermal equilibrium soak certifier (endpoints or --standalone).")
     p_soak.add_argument("--endpoint", action="append", default=[], help="Live OpenAI API target: name=http://host:port=model_id[:workers[:prefill_words]].")
@@ -674,7 +810,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_soak.add_argument("--abort-junc-c", type=float, default=98.0, help="Abort after 3s at or above this VRAM junction temp (C).")
     p_soak.add_argument("--out-dir", default="./soak_logs", help="Directory for soak CSV and JSON summary.")
     p_soak.add_argument("--api-key-env", default="", help="Env var holding Bearer API key for endpoint soak.")
-    p_soak.add_argument("--fan-guard", action="store_true", help="Apply progressive NVML fan curve during soak and restore defaults on exit.")
+    p_soak.add_argument("--fan-guard", action="store_true", help="Apply progressive NVML fan curve during soak and restore defaults on exit (requires sudo).")
+    p_soak.add_argument("--allow-unverified-xids", action="store_true", help="Allow running without journalctl/dmesg Xid access (will not certify 0-Xid pass).")
 
     p_env = sub.add_parser("env", parents=[common], help="Print zero-sudo recommended engine environment variables.")
     p_env.add_argument("--engine", choices=["vllm", "sglang", "llama.cpp", "exllamav3"], default="vllm", help="Target inference engine.")
@@ -682,6 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_env.add_argument("--gpus", default="", help="Comma-separated GPU indices.")
 
     p_dk = sub.add_parser("docker-args", parents=[common], help="Print zero-sudo recommended docker run flags for tuned GPUs.")
+    p_dk.add_argument("--engine", choices=["vllm", "sglang", "llama.cpp", "exllamav3"], default="vllm", help="Target inference engine.")
     p_dk.add_argument("--tp", type=int, default=None, help="Tensor-parallel world size.")
     p_dk.add_argument("--gpus", default="", help="Comma-separated GPU indices.")
 
@@ -701,6 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_share = sub.add_parser("share", parents=[common], help="Generate a shareable 16:9 SVG/PNG/TXT/JSON before/after bundle.")
     p_share.add_argument("--before", default="", help="Path to before snapshot JSON (blank = stock 3090 reference).")
     p_share.add_argument("--after", default="", help="Path to after snapshot JSON (blank = live capture).")
+    p_share.add_argument("--no-latest-bench", action="store_true", help="Do not attach cached latest_bench.json when --after is omitted.")
     p_share.add_argument("--title", default="RTX 3090 Optimization Results", help="Card headline.")
     p_share.add_argument("--out", default="./frieza-results", help="Output base path (writes .svg, .png, .txt, _diff.json).")
 
@@ -731,11 +870,13 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch(args, ap, ui)
     except (ValueError, PermissionError) as ex:
         return _emit_error(ui, str(ex), args.json, code=2)
-    except (RuntimeError, FileNotFoundError) as ex:
+    except (RuntimeError, FileNotFoundError, subprocess.SubprocessError, OSError) as ex:
         return _emit_error(ui, str(ex), args.json, code=1)
 
 
 def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> int:
+    if getattr(args, "check_update", False):
+        return _check_update(as_json=args.json)
     gddr6x_bin = getattr(args, "gddr6x_bin", "")
 
     if args.cmd is None:
@@ -847,7 +988,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         if args.json:
             print(json.dumps(res, indent=2))
         else:
-            print(_render_apply_result(ui, args.target, res, dry))
+            print(_render_apply_result(ui, args.target, res, dry, needs_root=needs_root))
         return 0
 
     if args.cmd == "profile":
@@ -861,9 +1002,9 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 print(ui.card("AVAILABLE PROFILES", lines, subtitle="P0 mode" if p0 else "P2 legacy"))
             return 0
 
-        if args.remove_systemd:
+        if args.action == "remove-systemd" or args.remove_systemd:
             if not args.dry_run and args.sudo_mode == "none":
-                return _emit_error(ui, "Refused under --sudo-mode none: --remove-systemd requires root.", args.json, code=2)
+                return _emit_error(ui, "Refused under --sudo-mode none: removing systemd unit requires root.", args.json, code=2)
             res = remove_systemd_unit(dry_run=args.dry_run)
             print(json.dumps(res, indent=2) if args.json else ui.card("SYSTEMD UNIT", [f"{res['status']}: {res['target']}"], accent="cyan"))
             return 0
@@ -877,7 +1018,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             auto = auto_detect_3090_indices()
             main_gpus = tuple(g for g in auto if g not in set(worker_gpus))
         if not main_gpus:
-            return _emit_error(ui, "No RTX 3090 GPUs detected for main group. Pass --main-gpus explicitly.", args.json, code=1)
+            return _emit_error(ui, "No RTX 3090 GPUs detected. Pass --gpus explicitly.", args.json, code=1)
         overlap = sorted(set(main_gpus) & set(worker_gpus))
         if overlap:
             return _emit_error(ui, f"--main-gpus and --worker-gpus must be disjoint; overlap on GPU(s) {overlap}.", args.json, code=2)
@@ -912,8 +1053,6 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         per_gpu_worker: dict[int, Any] | None = None
         bin_path_used = ""
         if args.from_binning:
-            from frieza.thermals import resolve_user_home
-
             bp = Path(args.binning_path).expanduser() if args.binning_path else (resolve_user_home() / ".config/frieza/binning.json")
             bin_path_used = str(bp)
             bin_map = load_binning_specs(bp)
@@ -965,6 +1104,8 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 for g in worker_gpus:
                     gs = (per_gpu_worker or {}).get(g, w_spec)
                     expected_offsets[g] = (gs.gpc_mhz, gs.mem_mhz)
+        systemd_res: dict[str, Any] | None = None
+        eff_factory_pl = bool(args.factory_pl or (not prof.is_oc and not args.keep_pl and args.pl is None))
         if args.install_systemd:
             s_ok, s_msg = has_valid_soak_receipt(target_gpus=all_g, p0_active=p0, expected_offsets=expected_offsets or None)
             if not s_ok and not args.force_without_soak:
@@ -983,25 +1124,26 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 from_binning=args.from_binning,
                 binning_path=bin_path_used,
                 keep_pl=args.keep_pl,
+                factory_pl=eff_factory_pl,
                 force_mem=args.force_mem,
                 allow_low_power=args.allow_low_power,
                 force_unlocked_vf=args.force_unlocked_vf,
                 allow_non_3090=args.allow_non_3090,
             )
-            res = install_systemd_unit(unit, dry_run=args.dry_run)
+            systemd_res = install_systemd_unit(unit, dry_run=args.dry_run)
             if args.dry_run:
-                print(json.dumps(res, indent=2) if args.json else ui.card("SYSTEMD UNIT PREVIEW", unit.splitlines(), accent="cyan"))
+                print(json.dumps(systemd_res, indent=2) if args.json else ui.card("SYSTEMD UNIT PREVIEW", unit.splitlines(), accent="cyan"))
                 return 0
 
         if args.dry_run:
             notes = apply_group(
                 None, main_gpus, m_spec, dry_run=True, per_gpu_specs=per_gpu_main,
-                p0_active=p0, keep_pl=args.keep_pl, factory_pl=args.factory_pl,
+                p0_active=p0, keep_pl=args.keep_pl, factory_pl=eff_factory_pl,
             )
             if w_spec and worker_gpus:
                 notes += apply_group(
                     None, worker_gpus, w_spec, dry_run=True, per_gpu_specs=per_gpu_worker,
-                    p0_active=p0, keep_pl=args.keep_pl, factory_pl=args.factory_pl,
+                    p0_active=p0, keep_pl=args.keep_pl, factory_pl=eff_factory_pl,
                 )
             print(
                 json.dumps({"dry_run": True, "profile": prof.name, "notes": notes, "warnings": warns}, indent=2)
@@ -1012,23 +1154,35 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         with NVMLClient(all_g) as nvml:
             notes = apply_group(
                 nvml, main_gpus, m_spec, dry_run=False, also_pstate2=not prof.is_oc,
-                per_gpu_specs=per_gpu_main, p0_active=p0, keep_pl=args.keep_pl, factory_pl=args.factory_pl,
+                per_gpu_specs=per_gpu_main, p0_active=p0, keep_pl=args.keep_pl, factory_pl=eff_factory_pl,
             )
             if w_spec and worker_gpus:
                 notes += apply_group(
                     nvml, worker_gpus, w_spec, dry_run=False, also_pstate2=not prof.is_oc,
-                    per_gpu_specs=per_gpu_worker, p0_active=p0, keep_pl=args.keep_pl, factory_pl=args.factory_pl,
+                    per_gpu_specs=per_gpu_worker, p0_active=p0, keep_pl=args.keep_pl, factory_pl=eff_factory_pl,
                 )
+        if systemd_res is not None:
+            notes.append(f"Systemd unit {systemd_res.get('status')}: {systemd_res.get('target')}")
+        payload_p: dict[str, Any] = {"profile": prof.name, "notes": notes, "warnings": warns}
+        if systemd_res is not None:
+            payload_p["systemd"] = systemd_res
         print(
-            json.dumps({"profile": prof.name, "notes": notes, "warnings": warns}, indent=2)
+            json.dumps(payload_p, indent=2)
             if args.json
             else ui.banner_unlocked(f"Profile '{prof.name}' Applied", notes + warns, badge="APPLIED")
         )
         return 0
 
     if args.cmd == "bench":
-        gpus = parse_gpu_list(args.gpus)
+        gpus = parse_gpu_list(args.gpus) or auto_detect_3090_indices()
         res = run_bench(gpus)
+        try:
+            bp = resolve_user_home() / ".config/frieza/latest_bench.json"
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            bp.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+            chown_to_invoking_user(bp)
+        except OSError:
+            pass
         new_xids = res.get("new_xids")
         xids_bad = new_xids is not None and new_xids > 0
         if args.json:
@@ -1047,6 +1201,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             duration_per_step=args.duration_per_step,
             dry_run=args.dry_run,
             allow_non_3090=args.allow_non_3090,
+            allow_busy=args.allow_busy,
         )
         print(json.dumps(res, indent=2) if args.json else _render_tune_result(ui, res))
         return 0
@@ -1054,16 +1209,30 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
     if args.cmd == "soak":
         eps = [parse_endpoint(s) for s in args.endpoint]
         gpus = parse_gpu_list(args.gpus) or auto_detect_3090_indices()
+        if args.duration <= 0:
+            return _emit_error(ui, "--duration must be > 0.", args.json, code=2)
         if args.dry_run:
             preview = {
                 "status": "dry-run",
                 "gpus": list(gpus),
                 "duration_s": args.duration,
                 "standalone": args.standalone,
+                "fan_guard": args.fan_guard,
                 "endpoints": [e["name"] for e in eps],
                 "out_dir": args.out_dir,
             }
-            print(json.dumps(preview, indent=2) if args.json else ui.card("SOAK DRY-RUN", [json.dumps(preview, indent=2)], accent="cyan"))
+            if args.json:
+                print(json.dumps(preview, indent=2))
+            else:
+                plines = [
+                    f"GPUs       : {list(gpus)}",
+                    f"Duration   : {args.duration}s" + (" (boot-persistence eligible)" if args.duration >= 1800 else " (no boot receipt < 1800s)"),
+                    f"Mode       : {'standalone PyTorch' if args.standalone else 'live OpenAI API'}",
+                    f"Fan guard  : {args.fan_guard}",
+                    f"Endpoints  : {', '.join(e['name'] for e in eps) or 'none'}",
+                    f"Output dir : {args.out_dir}",
+                ]
+                print(ui.card("SOAK DRY-RUN", plines, accent="cyan"))
             return 0
         res = run_soak(
             gpu_ids=gpus,
@@ -1076,6 +1245,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             api_key_env=args.api_key_env,
             out_dir=args.out_dir,
             fan_guard=args.fan_guard,
+            allow_unverified_xids=args.allow_unverified_xids,
         )
         if args.json:
             print(json.dumps(res, indent=2))
@@ -1089,7 +1259,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         return 0
 
     if args.cmd == "docker-args":
-        info = build_docker_args(run_probe(gddr6x_bin=gddr6x_bin), tp=args.tp, gpus=parse_gpu_list(args.gpus))
+        info = build_docker_args(run_probe(gddr6x_bin=gddr6x_bin), tp=args.tp, gpus=parse_gpu_list(args.gpus), engine=args.engine)
         print(json.dumps(info, indent=2) if args.json else _render_docker_args(ui, info))
         return 0
 
@@ -1145,7 +1315,17 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         if args.after:
             after = load_snapshot(args.after)
         else:
-            after = capture_snapshot(run_probe(gddr6x_bin=gddr6x_bin), label="after")
+            latest_bench = None
+            if not args.no_latest_bench:
+                bp = resolve_user_home() / ".config/frieza/latest_bench.json"
+                if bp.is_file():
+                    try:
+                        latest_bench = json.loads(bp.read_text(encoding="utf-8"))
+                    except Exception:
+                        latest_bench = None
+            after = capture_snapshot(run_probe(gddr6x_bin=gddr6x_bin), bench_data=latest_bench, label="after")
+            if latest_bench and not args.json and latest_bench.get("timestamp_utc"):
+                print(ui.c("muted", f"Attached latest_bench.json ({latest_bench['timestamp_utc']}); pass --no-latest-bench to omit."))
         before = load_snapshot(args.before) if args.before else stock_reference_baseline(after)
         diff = compute_diff(before, after)
         text_summary = format_share_text(diff)

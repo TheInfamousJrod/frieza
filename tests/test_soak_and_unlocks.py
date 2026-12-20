@@ -86,7 +86,12 @@ class TestSoakAndUnlocks(unittest.TestCase):
         p2p = plan_p2p_driver({"driver": {"version": "595.112.07"}, "secure_boot": "enabled"})
         self.assertIn("KERNELRELEASE", p2p["dkms_template"])
         self.assertIn("git apply", "\n".join(p2p["commands"]))
-        self.assertTrue(any(k in "\n".join(p2p["commands"]) for k in ("update-initramfs", "mkinitcpio", "dracut")))
+        self.assertTrue(
+            any(
+                k in "\n".join(p2p["commands"])
+                for k in ("update-initramfs", "mkinitcpio", "dracut", "nixos-rebuild", "Rebuild your distro initramfs")
+            )
+        )
         self.assertTrue(any("MOK" in n for n in p2p["notes"]))
 
     def test_memory_retry_plateau_detector(self):
@@ -199,6 +204,7 @@ class TestSoakAndUnlocks(unittest.TestCase):
                     patch("frieza.stress.is_root", return_value=True),
                     patch("frieza.stress._require_torch", return_value=fake_torch),
                     patch("frieza.stress.query_gpus", return_value=(fake_rows, {})),
+                    patch("frieza.stress.read_xid_count", return_value=0),
                     patch("frieza.stress.map_nvml_to_torch_devices", return_value={0: 0}),
                     patch("frieza.stress.NVMLClient", return_value=fake_nvml),
                     patch("frieza.stress.run_stress", return_value=fake_stress),
@@ -224,6 +230,67 @@ class TestSoakAndUnlocks(unittest.TestCase):
             guide = build_vbios_guide(fake_probe)
             self.assertIn("resource1_resize", guide["cards"][0])
             self.assertTrue(any("resource1_resize" in s for s in guide["steps"]))
+
+    def test_soak_tune_governor_and_acs_fail_fast_regressions(self):
+        from frieza.unlocks import apply_cpu_governor
+
+        # run_soak fails fast on xids_before is None and non-root fan_guard
+        with patch("frieza.soak.read_xid_count", return_value=None):
+            with self.assertRaises(RuntimeError):
+                run_soak(gpu_ids=(0,), duration_s=10, endpoints=[], standalone=True)
+        with patch("frieza.soak.is_root", return_value=False):
+            with self.assertRaises(PermissionError):
+                run_soak(gpu_ids=(0,), duration_s=10, endpoints=[], standalone=True, fan_guard=True)
+
+        # run_tune fails fast on busy GPUs and skips GPC sweep when baseline memory fails
+        busy_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "needs_reset": False, "core_c": 40, "junc_c": 50.0, "compute_apps": [{"pid": 99}]}]
+        with (
+            patch("frieza.stress.is_root", return_value=True),
+            patch("frieza.stress._require_torch", return_value=MagicMock()),
+            patch("frieza.stress.query_gpus", return_value=(busy_rows, {})),
+            patch("frieza.stress.read_xid_count", return_value=0),
+            patch("frieza.stress.map_nvml_to_torch_devices", return_value={0: 0}),
+        ):
+            with self.assertRaises(RuntimeError):
+                run_tune((0,), p0_active=True, duration_per_step=1.0, dry_run=False)
+
+        idle_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "needs_reset": False, "core_c": 40, "junc_c": 50.0, "compute_apps": []}]
+        fake_nvml = MagicMock()
+        fake_nvml.read_offsets.return_value = (0, 0, 310)
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("frieza.stress.is_root", return_value=True),
+                patch("frieza.stress._require_torch", return_value=MagicMock()),
+                patch("frieza.stress.query_gpus", return_value=(idle_rows, {})),
+                patch("frieza.stress.read_xid_count", return_value=0),
+                patch("frieza.stress.map_nvml_to_torch_devices", return_value={0: 0}),
+                patch("frieza.stress.NVMLClient", return_value=fake_nvml),
+                patch("frieza.stress.run_stress", return_value={"ok": False, "gpus": {}, "error": "boom"}),
+                patch("frieza.stress.resolve_user_home", return_value=Path(td)),
+                patch("subprocess.run", return_value=MagicMock(returncode=0)),
+            ):
+                rep = run_tune((0,), p0_active=True, duration_per_step=1.0, dry_run=False)
+            self.assertNotIn("0", rep["gpus"])
+
+        # apply_cpu_governor raises if 0 nodes written
+        with patch("frieza.unlocks.is_root", return_value=True), patch("frieza.unlocks.Path.glob", return_value=[]):
+            with self.assertRaises(RuntimeError):
+                apply_cpu_governor(dry_run=False, persist=False)
+
+        # plan_tensor_unlock avoids broken chmod on initramfs-tools and uses subshell cd
+        tplan = plan_tensor_unlock({"gpus": [{"index": 0, "is_3090": True, "pci_bus_id": "0000:01:00.0"}], "secure_boot": "disabled"})
+        tjoined = "\n".join(tplan["commands"])
+        self.assertIn('(cd "$WORKDIR/gpu-unlock" && sudo make install)', tjoined)
+        self.assertNotIn("chmod", tjoined)
+
+        # apply_pcie_acs_disable checks setpci
+        with (
+            patch("frieza.unlocks._is_virtualized", return_value=False),
+            patch("frieza.unlocks.is_root", return_value=True),
+            patch("frieza.unlocks.shutil.which", return_value=None),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                apply_pcie_acs_disable(dry_run=False)
 
 
 if __name__ == "__main__":

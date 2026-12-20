@@ -289,6 +289,135 @@ class TestCLI(unittest.TestCase):
             self.assertIn("Baseline: stock RTX 3090 reference defaults", Path(payload["txt"]).read_text(encoding="utf-8"))
             self.assertEqual(json.loads(Path(payload["diff_json"]).read_text(encoding="utf-8"))["reference_baseline"], True)
 
+    def test_version_and_check_update_modes(self):
+        from frieza import __version__
+
+        out_v = io.StringIO()
+        with redirect_stdout(out_v), self.assertRaises(SystemExit) as cm:
+            main(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn(__version__, out_v.getvalue())
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._b = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._b
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # Up to date
+        with patch("frieza.cli.urllib.request.urlopen", return_value=_FakeResp({"tag_name": f"v{__version__}", "html_url": "https://example.invalid/r"})):
+            rc_u, out_u, _ = self._run(["--json", "--check-update"])
+        self.assertEqual(rc_u, 0)
+        self.assertFalse(json.loads(out_u)["update_available"])
+
+        # Newer version available
+        with patch("frieza.cli.urllib.request.urlopen", return_value=_FakeResp({"tag_name": "v9.9.9", "html_url": "https://example.invalid/r9"})):
+            rc_n, out_n, _ = self._run(["--check-update"])
+        self.assertEqual(rc_n, 0)
+        self.assertIn("v9.9.9", out_n)
+        self.assertIn("sudo apt update && sudo apt upgrade frieza", out_n)
+
+        # Network error
+        with patch("frieza.cli.urllib.request.urlopen", side_effect=OSError("offline")):
+            rc_e, out_e, _ = self._run(["--json", "--check-update"])
+        self.assertEqual(rc_e, 1)
+        self.assertIn("offline", json.loads(out_e)["error"])
+
+    def test_bench_p2p_list_vbios_rebar_cap_env_docker_remove_systemd_and_80col_doctor(self):
+        from frieza.cli import _render_bench_result, _render_doctor, _render_vbios, build_docker_args, build_env_profile
+        from frieza.ui import UI, visible_len
+
+        ui = UI(color=False, ascii_only=True, width=80)
+
+        # Real list[dict] p2p_pairs shape from run_bench()
+        rendered_b = _render_bench_result(
+            ui,
+            {
+                "gpus": {"0": {"bf16_tflops": 141.0, "fp16_tflops": 142.0, "d2d_gb_s": 941.0, "mid_pstate": "P0", "mid_mem_mhz": 10601, "junc_c": 62.0}},
+                "p2p_pairs": [
+                    {"src": 0, "dst": 1, "can_access_peer": True, "bw_gb_s": 52.5},
+                    {"src": 1, "dst": 0, "can_access_peer": True, "bw_gb_s": 52.1},
+                ],
+                "new_xids": 0,
+            },
+        )
+        self.assertIn("P2P matrix (2/2 OK): 52.1-52.5 GB/s", rendered_b)
+
+        # _render_vbios displays REBAR CAP (resource1_resize)
+        vb = _render_vbios(
+            ui,
+            {
+                "cards": [
+                    {"index": 0, "pci_bus_id": "0000:01:00.0", "subsystem_id": "19da:1613", "vbios": "94.02", "bar1_mib": 256, "resource1_resize": "0xffc0", "needs_rebar_vbios": True},
+                ],
+                "steps": ["Enable ReBAR"],
+            },
+        )
+        self.assertIn("REBAR CAP", vb)
+        self.assertIn("0xffc0", vb)
+
+        # build_env_profile checks NVLink pairs strictly inside selected[:world]
+        probe_nvl = {
+            "gpus": [{"index": i, "is_3090": True} for i in (0, 1, 2, 3)],
+            "topology": {"nvlink_pairs": [[2, 3]], "nvlink_pairs_count": 1, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 12},
+            "p0_profile": {"active": True, "system_active": True},
+            "host_audit": {"humming": {"installed": True, "version": "0.1.20", "needs_upgrade": True, "min_recommended": "0.1.21.post1"}},
+        }
+        env_sel = build_env_profile("vllm", probe_nvl, tp=2, gpus=(0, 1))
+        self.assertEqual(env_sel["env"].get("VLLM_PCIE_COMM"), "1")
+        self.assertNotIn("VLLM_TP2_NVLINK", env_sel["env"])
+
+        # build_docker_args respects engine & 1-GPU omits multi-GPU notes + gates Humming to vllm
+        da_sg = build_docker_args(probe_nvl, tp=1, gpus=(0,), engine="sglang")
+        self.assertFalse(any("humming" in n.lower() for n in da_sg["notes"]))
+        self.assertFalse(any("NVLink" in n for n in da_sg["notes"]))
+
+        # profile remove-systemd + --install-systemd reporting
+        with patch("frieza.cli.remove_systemd_unit", return_value={"status": "removed", "target": "/etc/systemd/system/frieza-profile.service"}):
+            rc_rm, out_rm, _ = self._run(["--json", "profile", "remove-systemd"])
+        self.assertEqual(rc_rm, 0)
+        self.assertEqual(json.loads(out_rm)["status"], "removed")
+
+        # 80-col _render_doctor keeps every line <= 80 chars and ui.card splits embedded \n
+        card_nl = ui.card("NL", ["line one\nline two"])
+        self.assertIn("line one", card_nl)
+        self.assertIn("line two", card_nl)
+        for ln in card_nl.splitlines():
+            self.assertEqual(visible_len(ln), 80)
+
+        doc_out = _render_doctor(
+            ui,
+            {
+                "is_root": False,
+                "distro": {"name": "Ubuntu 26.04 LTS", "is_omarchy": False, "initramfs": "initramfs-tools"},
+                "driver": {"version": "595.112.07"},
+                "p0_profile": {"active": True, "system_active": True},
+                "boot": {"uefi": True, "kind": "grub2"},
+                "secure_boot": "disabled",
+                "xid_count": 0,
+                "cpu": {"board_vendor": "Vendor", "board_name": "Board", "ram_gib": 128.0, "bios_version": "1.0", "governor": "performance", "epp": "performance"},
+                "gpus": [
+                    {"index": 0, "name": "NVIDIA GeForce RTX 3090", "is_3090": True, "bar1_mib": 32768, "core_c": 40, "junc_c": 52.0, "power_w": 30.0, "power_limit_w": 330, "pstate": "P0", "pcie_gen": "4/4", "pcie_width": "x16/x16"},
+                ],
+                "topology": {"nvlink_pairs": [], "nvlink_pairs_count": 0, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 0},
+                "optimizations": [
+                    {"id": "p0_unlock", "title": "CUDA P0 Memory Lock", "status": "ALREADY_ACTIVE", "summary": "ok"},
+                    {"id": "tensor_unlock", "title": "Tensor Core Unlock", "status": "NOT_APPLICABLE", "summary": "n/a"},
+                ],
+                "host_audit": {"warnings": [], "notes": []},
+            },
+        )
+        for ln in doc_out.splitlines():
+            self.assertLessEqual(visible_len(ln), 80, f"line overflowed 80 cols: {ln!r}")
+        self.assertIn("Single GPU", doc_out)
+
 
 if __name__ == "__main__":
     unittest.main()

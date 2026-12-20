@@ -135,13 +135,18 @@ class NVMLClient:
         rc = self.lib.nvmlDeviceGetPowerManagementDefaultLimit(h, c.byref(pl))
         return int(round(pl.value / 1000.0)) if rc == NVML_SUCCESS else None
 
+    def _rc_msg(self, rc: int) -> str:
+        if rc == 4:
+            return "rc=4 (permission denied; requires sudo)"
+        return f"rc={rc}"
+
     def set_power_limit_w(self, gpu_idx: int, watts: int) -> None:
         h = self.ensure_handle(gpu_idx)
         if not h:
             raise RuntimeError(f"GPU {gpu_idx}: unavailable NVML handle (may require reset)")
         rc = self.lib.nvmlDeviceSetPowerManagementLimit(h, c.c_uint32(watts * 1000))
         if rc != NVML_SUCCESS:
-            raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetPowerManagementLimit({watts}W) failed rc={rc}")
+            raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetPowerManagementLimit({watts}W) failed {self._rc_msg(rc)}")
 
     def set_locked_gpu_clocks(self, gpu_idx: int, min_mhz: int, max_mhz: int) -> None:
         h = self.ensure_handle(gpu_idx)
@@ -149,7 +154,7 @@ class NVMLClient:
             raise RuntimeError(f"GPU {gpu_idx}: unavailable NVML handle")
         rc = self.lib.nvmlDeviceSetGpuLockedClocks(h, c.c_uint32(min_mhz), c.c_uint32(max_mhz))
         if rc != NVML_SUCCESS:
-            raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetGpuLockedClocks({min_mhz},{max_mhz}) failed rc={rc}")
+            raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetGpuLockedClocks({min_mhz},{max_mhz}) failed {self._rc_msg(rc)}")
 
     def reset_locked_gpu_clocks(self, gpu_idx: int) -> None:
         h = self.ensure_handle(gpu_idx)
@@ -157,7 +162,7 @@ class NVMLClient:
             raise RuntimeError(f"GPU {gpu_idx}: unavailable NVML handle")
         rc = self.lib.nvmlDeviceResetGpuLockedClocks(h)
         if rc != NVML_SUCCESS:
-            raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceResetGpuLockedClocks failed rc={rc}")
+            raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceResetGpuLockedClocks failed {self._rc_msg(rc)}")
 
     def read_pstate(self, gpu_idx: int) -> int | None:
         h = self.ensure_handle(gpu_idx)
@@ -232,9 +237,11 @@ class NVMLClient:
             rc_g = self.lib.nvmlDeviceSetClockOffsets(h, c.byref(g))
             rc_m = self.lib.nvmlDeviceSetClockOffsets(h, c.byref(m))
             if rc_g == NVML_SUCCESS and rc_m == NVML_SUCCESS:
-                if also_pstate2 and pstate != NVML_PSTATE_2:
-                    g2 = make_clock_offset(NVML_CLOCK_GRAPHICS, pstate=NVML_PSTATE_2, offset_mhz=gpc_mhz)
-                    m2 = make_clock_offset(NVML_CLOCK_MEM, pstate=NVML_PSTATE_2, offset_mhz=mem_mhz)
+                if also_pstate2:
+                    # On stock reset, clear the opposite P-state too (P2 when targeting P0, P0 when targeting P2).
+                    alt_ps = NVML_PSTATE_2 if pstate != NVML_PSTATE_2 else NVML_PSTATE_0
+                    g2 = make_clock_offset(NVML_CLOCK_GRAPHICS, pstate=alt_ps, offset_mhz=gpc_mhz)
+                    m2 = make_clock_offset(NVML_CLOCK_MEM, pstate=alt_ps, offset_mhz=mem_mhz)
                     rc_g2 = self.lib.nvmlDeviceSetClockOffsets(h, c.byref(g2))
                     rc_m2 = self.lib.nvmlDeviceSetClockOffsets(h, c.byref(m2))
                     if rc_g2 not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED) or rc_m2 not in (
@@ -242,22 +249,41 @@ class NVMLClient:
                         NVML_ERROR_NOT_SUPPORTED,
                     ):
                         raise RuntimeError(
-                            f"GPU {gpu_idx}: nvmlDeviceSetClockOffsets(P2) failed (gpc_rc={rc_g2}, mem_rc={rc_m2})"
+                            f"GPU {gpu_idx}: nvmlDeviceSetClockOffsets(P{alt_ps}) failed "
+                            f"(gpc={self._rc_msg(rc_g2)}, mem={self._rc_msg(rc_m2)})"
                         )
                 return "modern"
-            # Fall back to legacy ONLY when the modern API itself is unsupported.
+            # Handle partial or full NVML_ERROR_NOT_SUPPORTED by falling back cleanly to legacy API.
+            g_ok_or_unsup = rc_g in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED)
+            m_ok_or_unsup = rc_m in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED)
+            if not (g_ok_or_unsup and m_ok_or_unsup):
+                raise RuntimeError(
+                    f"GPU {gpu_idx}: nvmlDeviceSetClockOffsets failed "
+                    f"(gpc={self._rc_msg(rc_g)}, mem={self._rc_msg(rc_m)})"
+                )
+            if rc_g == NVML_ERROR_NOT_SUPPORTED and rc_m == NVML_SUCCESS and self._has_legacy_set_gpc:
+                rc1 = self.lib.nvmlDeviceSetGpcClkVfOffset(h, c.c_int(gpc_mhz))
+                if rc1 != NVML_SUCCESS:
+                    raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetGpcClkVfOffset({gpc_mhz}) failed {self._rc_msg(rc1)}")
+                return "mixed"
+            if rc_m == NVML_ERROR_NOT_SUPPORTED and rc_g == NVML_SUCCESS and self._has_legacy_set_mem:
+                rc2 = self.lib.nvmlDeviceSetMemClkVfOffset(h, c.c_int(mem_mhz))
+                if rc2 != NVML_SUCCESS:
+                    raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetMemClkVfOffset({mem_mhz}) failed {self._rc_msg(rc2)}")
+                return "mixed"
             if not (rc_g == NVML_ERROR_NOT_SUPPORTED and rc_m == NVML_ERROR_NOT_SUPPORTED):
                 raise RuntimeError(
-                    f"GPU {gpu_idx}: nvmlDeviceSetClockOffsets failed (gpc_rc={rc_g}, mem_rc={rc_m})"
+                    f"GPU {gpu_idx}: nvmlDeviceSetClockOffsets partially unsupported "
+                    f"(gpc={self._rc_msg(rc_g)}, mem={self._rc_msg(rc_m)})"
                 )
 
         if self._has_legacy_set_gpc and self._has_legacy_set_mem:
             rc1 = self.lib.nvmlDeviceSetGpcClkVfOffset(h, c.c_int(gpc_mhz))
             if rc1 != NVML_SUCCESS:
-                raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetGpcClkVfOffset({gpc_mhz}) failed rc={rc1}")
+                raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetGpcClkVfOffset({gpc_mhz}) failed {self._rc_msg(rc1)}")
             rc2 = self.lib.nvmlDeviceSetMemClkVfOffset(h, c.c_int(mem_mhz))
             if rc2 != NVML_SUCCESS:
-                raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetMemClkVfOffset({mem_mhz}) failed rc={rc2}")
+                raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetMemClkVfOffset({mem_mhz}) failed {self._rc_msg(rc2)}")
             return "legacy"
 
         raise RuntimeError(f"GPU {gpu_idx}: no supported NVML clock offset API found in driver")
@@ -335,7 +361,7 @@ class NVMLClient:
         for fi in indices:
             rc = self.lib.nvmlDeviceSetFanSpeed_v2(h, c.c_uint(fi), c.c_uint(pct))
             if rc != NVML_SUCCESS:
-                raise RuntimeError(f"GPU {gpu_idx} fan {fi}: nvmlDeviceSetFanSpeed_v2({pct}%) failed rc={rc}")
+                raise RuntimeError(f"GPU {gpu_idx} fan {fi}: nvmlDeviceSetFanSpeed_v2({pct}%) failed {self._rc_msg(rc)}")
             applied += 1
         return applied
 

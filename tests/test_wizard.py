@@ -219,10 +219,10 @@ class TestWizard(unittest.TestCase):
                 "p0_unlock",
                 "cpu_governor",
                 "vf_profile",
-                "p0_unlock_system",
                 "persistence_mode",
                 "shm_hugepages",
                 "pcie_acs",
+                "p0_unlock_system",
                 "comm_patch",
             ],
         )
@@ -230,12 +230,13 @@ class TestWizard(unittest.TestCase):
         self.assertEqual(items[0].group, "no_sudo")
         self.assertEqual(items[1].tier, "sudo_runtime")
         self.assertEqual(items[1].group, "core_sudo")
-        self.assertEqual(items[4].group, "host_advisory")
+        self.assertEqual(items[3].group, "host_advisory")
+        self.assertEqual(items[3].status, "HOST_FIX_SUDO")
         self.assertEqual(items[4].status, "HOST_FIX_SUDO")
+        self.assertEqual(items[5].tier, "sudo_runtime")
+        self.assertEqual(items[5].group, "host_advisory")
         self.assertEqual(items[5].status, "HOST_FIX_SUDO")
-        self.assertEqual(items[6].tier, "sudo_runtime")
-        self.assertEqual(items[6].group, "host_advisory")
-        self.assertEqual(items[6].status, "HOST_FIX_SUDO")
+        self.assertEqual(items[6].group, "optional_sudo")
         self.assertEqual(items[7].tier, "optional_comm")
         self.assertEqual(items[7].group, "optional")
         active_ids = [a["id"] for a in active]
@@ -307,17 +308,17 @@ class TestWizard(unittest.TestCase):
         self.assertIn("Impact :", out_n)
         self.assertIn("Bench & Share", out_n)
         self.assertIn("Apply no-sudo items only (items: 1)", out_n)
-        self.assertIn("Apply core optimizations: no-sudo + sudo (items: 1-4)", out_n)
+        self.assertIn("Apply core optimizations: no-sudo + sudo (items: 1-3)", out_n)
         self.assertIn("Apply all actionable items incl. advisories & optional (items: 1-8)", out_n)
         self.assertIn("NO-SUDO PASS 1/1", out_n)
 
-        # 2) 'c' runs core (p0_unlock, cpu_governor, vf_profile, p0_unlock_system), skips host advisories & comm
+        # 2) 'c' runs core (p0_unlock, cpu_governor, vf_profile), skips host advisories, optional_sudo & comm
         calls.clear()
         buf_c = io.StringIO()
         sess_c = WizardSession(
             self._ui(),
             sudo_mode="prompt",
-            input_fn=_make_inputs(["c", "y", "n", "s", "p", "balanced", "", "p", "s", "s", "s", "", "b"]),
+            input_fn=_make_inputs(["c", "y", "n", "s", "p", "balanced", "", "p", "s", "s", "", "b"]),
             runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
             probe_fn=lambda gddr6x_bin="": probe,
             is_root_fn=lambda: False,
@@ -336,18 +337,18 @@ class TestWizard(unittest.TestCase):
         ):
             sess_c.run_wizard()
         self.assertEqual(calls, ["p0_user"])
-        self.assertIn("CORE PASS 1/4", buf_c.getvalue())
-        self.assertIn("CORE PASS 4/4", buf_c.getvalue())
+        self.assertIn("CORE PASS 1/3", buf_c.getvalue())
+        self.assertIn("CORE PASS 3/3", buf_c.getvalue())
         self.assertNotIn("GPU PERSISTENCE MODE", buf_c.getvalue().split("WIZARD ACTIONS")[1])
 
-        # 3) 'a' steps through all 8 items including host advisories
+        # 3) 'a' steps through all 8 items including host advisories and optional_sudo
         calls.clear()
         buf_a = io.StringIO()
-        # p0(n), cpu_gov(n,s), vf(p, balanced, '', p, s, s), p0_sys(s), pm(n,s), shm(s), acs(s), comm(s), b
+        # p0(n), cpu_gov(n,s), vf(p, balanced, '', p, s, s), pm(n,s), shm(s), acs(s), p0_sys(s), comm(s), b
         sess_a = WizardSession(
             self._ui(),
             sudo_mode="prompt",
-            input_fn=_make_inputs(["a", "n", "n", "s", "p", "balanced", "", "p", "s", "s", "s", "n", "s", "s", "s", "s", "b"]),
+            input_fn=_make_inputs(["a", "n", "n", "s", "p", "balanced", "", "p", "s", "s", "n", "s", "s", "s", "s", "s", "b"]),
             runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
             probe_fn=lambda gddr6x_bin="": probe,
             is_root_fn=lambda: False,
@@ -366,8 +367,8 @@ class TestWizard(unittest.TestCase):
             redirect_stdout(buf_a),
         ):
             sess_a.run_wizard()
-        self.assertIn("FULL PASS 5/8: GPU PERSISTENCE MODE", buf_a.getvalue())
-        self.assertIn("FULL PASS 6/8: /DEV/SHM HUGEPAGES & MEMLOCK", buf_a.getvalue())
+        self.assertIn("FULL PASS 4/8: GPU PERSISTENCE MODE", buf_a.getvalue())
+        self.assertIn("FULL PASS 5/8: /DEV/SHM HUGEPAGES & MEMLOCK", buf_a.getvalue())
         self.assertIn("FULL PASS 8/8", buf_a.getvalue())
 
     def test_zero_sudo_p0_unlock_in_process_confirm_and_decline(self):
@@ -536,6 +537,7 @@ class TestWizard(unittest.TestCase):
             probe_fn=lambda gddr6x_bin="": probe,
             is_root_fn=lambda: False,
             detect_engines_fn=lambda: {"installs": [], "docker_containers": []},
+            pause_after_view=False,
         )
         sess._baseline_prompted = True
         with (
@@ -580,6 +582,7 @@ class TestWizard(unittest.TestCase):
                 probe_fn=lambda gddr6x_bin="": probe,
                 is_root_fn=lambda: False,
                 detect_engines_fn=lambda: {"installs": [], "docker_containers": []},
+                pause_after_view=False,
             )
             with (
                 patch("frieza.wizard.patch_vllm", side_effect=fake_patch_vllm),
@@ -775,6 +778,7 @@ class TestWizard(unittest.TestCase):
                 patch("frieza.wizard.resolve_user_home", return_value=home),
                 patch("frieza.wizard.auto_detect_3090_indices", return_value=(0,)),
                 patch("frieza.wizard.run_bench", return_value=fake_bench),
+                patch("frieza.wizard._has_torch", return_value=True),
                 patch("frieza.wizard.apply_p0_unlock", return_value={"status": "unlocked", "target": "rc", "notes": []}),
                 patch("frieza.wizard.export_png", return_value=(False, "no rasterizer")),
                 redirect_stdout(buf),
@@ -834,6 +838,7 @@ class TestWizard(unittest.TestCase):
             input_fn=_make_inputs(["?1", "b"]),
             probe_fn=lambda gddr6x_bin="": probe,
             is_root_fn=lambda: False,
+            pause_after_view=False,
         )
         sess._baseline_prompted = True
         with redirect_stdout(buf):
@@ -854,13 +859,13 @@ class TestWizard(unittest.TestCase):
                 o["status"] = "ELIGIBLE_RUNTIME_SUDO"
         runner_calls: list[list[str]] = []
 
-        # 1) balanced + keep PL + full mem
+        # 1) balanced + keep PL + full mem ('f')
         buf_k = io.StringIO()
         sess_k = WizardSession(
             self._ui(),
             sudo_mode="none",
             argv0="",
-            input_fn=_make_inputs(["2", "p", "balanced", "", "k", "t", "b"]),
+            input_fn=_make_inputs(["2", "p", "balanced", "", "k", "f", "b"]),
             probe_fn=lambda gddr6x_bin="": probe_vf,
             is_root_fn=lambda: False,
         )
@@ -908,6 +913,7 @@ class TestWizard(unittest.TestCase):
         with (
             patch("frieza.wizard.detect_p0_active", return_value=True),
             patch("frieza.wizard.auto_detect_3090_indices", return_value=(0,)),
+            patch("frieza.wizard._has_torch", return_value=True),
             patch("frieza.wizard.run_tune", return_value={"status": "dry-run", "gpc_steps_mhz": [90], "mem_steps_mhz": [1200], "estimated_total_s": 16.0}),
             redirect_stdout(buf_t),
         ):
@@ -915,6 +921,126 @@ class TestWizard(unittest.TestCase):
         self.assertEqual(len(runner_calls), 1)
         self.assertEqual(runner_calls[0][:2], ["sudo", sys.executable])
         self.assertIn("tune", runner_calls[0])
+
+    def test_neon_ux_regressions_binning_fedora_preserve_py_pause_from_menu_and_update(self):
+        # 1) preserve_python=True includes sys.executable in display_str too
+        sess_py = WizardSession(self._ui(), argv0="/tmp/venv/bin/frieza", is_root_fn=lambda: False)
+        ex_cmd, disp_cmd = sess_py._format_cli_cmd(["tune"], use_sudo=True, preserve_python=True)
+        self.assertEqual(ex_cmd[:2], ["sudo", sys.executable])
+        self.assertIn(sys.executable, disp_cmd)
+
+        # 2) pipx / venv path must NOT shorten to bare `sudo frieza`
+        with tempfile.TemporaryDirectory() as td_p:
+            fake_bin = Path(td_p) / "pipx/venvs/frieza/bin/frieza"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            with patch("frieza.wizard.shutil.which", return_value=str(fake_bin)):
+                ex_v, disp_v = resolve_frieza_invocation(str(fake_bin), for_sudo=True)
+            self.assertNotEqual(disp_v, "frieza")
+            self.assertIn("pipx", disp_v)
+            self.assertTrue(ex_v)
+
+        # 3) binning.json per-GPU validation blocks +2200 under P0
+        probe_vf = _make_probe(p0_active=True, p0_system_active=True, with_warnings=False)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg = home / ".config/frieza"
+            cfg.mkdir(parents=True)
+            (cfg / "binning.json").write_text(
+                json.dumps({"gpus": {"0": {"best_gpc_mhz": 120, "best_mem_mhz": 2200}}}),
+                encoding="utf-8",
+            )
+            buf_bin = io.StringIO()
+            sess_bin = WizardSession(
+                self._ui(),
+                sudo_mode="none",
+                input_fn=_make_inputs(["2", "b", "balanced", "", "p", "b"]),
+                probe_fn=lambda gddr6x_bin="": probe_vf,
+                is_root_fn=lambda: False,
+                pause_after_view=False,
+            )
+            sess_bin._baseline_prompted = True
+            with (
+                patch("frieza.wizard.resolve_user_home", return_value=home),
+                patch("frieza.wizard.detect_p0_active", return_value=True),
+                patch("frieza.wizard.auto_detect_3090_indices", return_value=(0,)),
+                patch("frieza.wizard.collect_profile_status", side_effect=_fake_profile_status),
+                redirect_stdout(buf_bin),
+            ):
+                sess_bin.run_wizard()
+            self.assertIn("ERROR", buf_bin.getvalue())
+            self.assertIn("2200", buf_bin.getvalue())
+
+        # 4) Fedora grubby preview does NOT report "1 change applied"
+        probe_kf = _make_probe(p0_active=True, p0_system_active=True, with_warnings=False)
+        for o in probe_kf["optimizations"]:
+            if o["id"] == "kernel_flags":
+                o["status"] = "ELIGIBLE_REBOOT_REQUIRED"
+        buf_fed = io.StringIO()
+        sess_fed = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["1", "b"]),
+            probe_fn=lambda gddr6x_bin="": probe_kf,
+            is_root_fn=lambda: False,
+            pause_after_view=False,
+        )
+        sess_fed._baseline_prompted = True
+        with (
+            patch(
+                "frieza.wizard.plan_or_apply_kernel_flags",
+                return_value={"status": "preview", "bootloader": "grubby", "commands": "sudo grubby --update-kernel=ALL --args='iommu=pt'", "notes": []},
+            ),
+            redirect_stdout(buf_fed),
+        ):
+            sess_fed.run_wizard()
+        self.assertNotIn("1 change", buf_fed.getvalue())
+
+        # 5) pause_after_view=True actually prompts Enter
+        prompts: list[str] = []
+
+        def cap_input(prompt: str) -> str:
+            prompts.append(prompt)
+            return ["?1", "", "b"][len(prompts) - 1]
+
+        buf_pv = io.StringIO()
+        sess_pv = WizardSession(
+            self._ui(),
+            input_fn=cap_input,
+            probe_fn=lambda gddr6x_bin="": _make_probe(p0_active=False, p0_system_active=True, with_warnings=False),
+            is_root_fn=lambda: False,
+            pause_after_view=True,
+        )
+        sess_pv._baseline_prompted = True
+        with redirect_stdout(buf_pv):
+            sess_pv.run_wizard()
+        self.assertTrue(any("Enter" in p for p in prompts), f"Expected Enter pause prompt, got {prompts}")
+
+        # 6) from_menu=False shows "Exit wizard"
+        buf_fm = io.StringIO()
+        sess_fm = WizardSession(
+            self._ui(),
+            input_fn=_make_inputs(["b"]),
+            probe_fn=lambda gddr6x_bin="": _make_probe(p0_active=True, p0_system_active=True, with_warnings=False),
+            is_root_fn=lambda: False,
+        )
+        sess_fm._baseline_prompted = True
+        with redirect_stdout(buf_fm):
+            sess_fm.run_wizard(from_menu=False)
+        self.assertIn("Exit wizard", buf_fm.getvalue())
+
+        # 7) main menu 'u' invokes _check_update
+        buf_u = io.StringIO()
+        sess_u = WizardSession(
+            self._ui(),
+            input_fn=_make_inputs(["u", "q"]),
+            probe_fn=lambda gddr6x_bin="": _make_probe(p0_active=True, p0_system_active=True, with_warnings=False),
+            is_root_fn=lambda: False,
+            pause_after_view=False,
+        )
+        with patch("frieza.cli._check_update", return_value=0) as mock_upd, redirect_stdout(buf_u):
+            sess_u.run_menu()
+        mock_upd.assert_called_once_with(as_json=False)
 
 
 if __name__ == "__main__":

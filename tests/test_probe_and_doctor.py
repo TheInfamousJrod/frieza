@@ -299,6 +299,79 @@ class TestProbeAndDoctor(unittest.TestCase):
             res = audit_host_env(one_gpu, env={}, mounts_text="", persistenced_args="", numa_balancing_text="0", memlock_kib="unlimited", memlock_configured=True)
         self.assertEqual(res["acs_enabled_ports"], [])
 
+    def test_legacy_throttle_fallback_zero_3090_na_and_systemd_boot_dir(self):
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from frieza.nvml import NVML_PSTATE_2
+        from frieza.probe import _detect_boot_info, run_probe
+        from frieza.thermals import query_gpus, read_xid_count
+
+        # query_gpus retries clocks_throttle_reasons on legacy drivers
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return MagicMock(returncode=2, stdout="", stderr="Field 'clocks_event_reasons.hw_thermal_slowdown' is not a valid field")
+            return MagicMock(
+                returncode=0,
+                stdout="0, GPU-1, 00000000:01:00.0, NVIDIA GeForce RTX 3090, 40, 50, 100, 310, 1800, 9501, 40, Not Active, P2, Not Active, Not Active\n",
+                stderr="",
+            )
+
+        with patch("frieza.thermals.subprocess.run", side_effect=fake_run), patch("frieza.thermals.MemoryChannels", side_effect=OSError("none")):
+            rows, _ = query_gpus()
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(any("clocks_throttle_reasons." in a for a in calls[1]))
+
+        # read_xid_count falls back to dmesg when journalctl fails
+        with patch(
+            "frieza.thermals.subprocess.run",
+            side_effect=[MagicMock(returncode=1, stdout=""), MagicMock(returncode=0, stdout="[1.0] NVRM: Xid 79\n")],
+        ):
+            self.assertEqual(read_xid_count(), 1)
+
+        # 0 RTX 3090 marks vf_profile, tensor_unlock, rebar NOT_APPLICABLE
+        opts0 = build_eligibility_matrix(
+            [{"index": 0, "is_3090": False, "bar1_mib": 16384}],
+            {"nvlink_pairs_count": 0, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 0},
+            driver={"version": "595.112.07"},
+            p0={"active": True},
+            gpu_unlock={"loaded": False},
+            cpu={"governor": "performance", "epp": "performance"},
+            boot={"has_iommu_pt": True, "has_pcie_aspm_off": True, "has_pci_realloc": False, "uefi": True},
+        )
+        by0 = {o["id"]: o for o in opts0}
+        self.assertEqual(by0["vf_profile"]["status"], "NOT_APPLICABLE")
+        self.assertEqual(by0["tensor_unlock"]["status"], "NOT_APPLICABLE")
+        self.assertEqual(by0["rebar"]["status"], "NOT_APPLICABLE")
+
+        # systemd-boot directory pending_kflags reads *.conf
+        with tempfile.TemporaryDirectory() as td:
+            entries = Path(td)
+            (entries / "arch.conf").write_text("options root=UUID=1 iommu=pt pcie_aspm=off pci=realloc=on\n", encoding="utf-8")
+            fake_bl = MagicMock(kind="systemd-boot", config_path=str(entries), update_command=(), has_btrfs_snapshots=False, declarative=False)
+            with patch("frieza.probe.detect_bootloader", return_value=fake_bl), patch("frieza.probe._read_text", side_effect=lambda p: "" if p == "/proc/cmdline" else Path(p).read_text(encoding="utf-8")):
+                bi = _detect_boot_info("arch", "arch")
+            self.assertTrue(bi["pending_kflags"])
+            self.assertTrue(bi["pending_realloc"])
+
+        # run_probe reads P2 offsets when P0 is inactive
+        fake_nvml = MagicMock()
+        fake_nvml.__enter__.return_value = fake_nvml
+        fake_nvml.read_offsets.return_value = (120, 2200, 310)
+        with (
+            patch("frieza.probe.query_gpus", return_value=([{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "needs_reset": False}], {})),
+            patch("frieza.probe.parse_nvidia_smi_q_details", return_value={}),
+            patch("frieza.probe.subprocess.run", return_value=MagicMock(returncode=0, stdout="")),
+            patch("frieza.probe._detect_p0_profile", return_value={"active": False, "driver_supported": True}),
+            patch("frieza.probe.NVMLClient", return_value=fake_nvml),
+            patch("frieza.probe.read_xid_count", return_value=0),
+            patch("frieza.probe.audit_host_env", return_value={"warnings": [], "notes": []}),
+        ):
+            run_probe()
+        fake_nvml.read_offsets.assert_called_once_with(0, pstate=NVML_PSTATE_2)
+
 
 if __name__ == "__main__":
     unittest.main()

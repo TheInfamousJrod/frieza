@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -32,7 +33,7 @@ from frieza.profiles import (
     resolve_specs,
     validate_spec,
 )
-from frieza.thermals import is_root, resolve_user_home
+from frieza.thermals import chown_to_invoking_user, is_root, resolve_user_home
 from frieza.share import (
     REPO_URL,
     capture_snapshot,
@@ -47,7 +48,6 @@ from frieza.share import (
 )
 from frieza.soak import parse_endpoint, run_soak
 from frieza.stress import run_bench, run_tune
-from frieza.thermals import is_root
 from frieza.ui import UI, visible_len
 from frieza.unlocks import (
     apply_cpu_governor,
@@ -80,9 +80,19 @@ _GROUP_HEADERS: tuple[tuple[str, str], ...] = (
     ("no_sudo", "NO SUDO (runs directly, no root required)"),
     ("core_sudo", "CORE OPTIMIZATIONS (requires sudo)"),
     ("host_advisory", "HOST ADVISORIES (detected OS settings, optional sudo fixes)"),
+    ("optional_sudo", "OPTIONAL / DOCKER (requires sudo)"),
     ("upstream_manual", "UPSTREAM & MANUAL GUIDES (print-only, never auto-executed)"),
     ("optional", "OPTIONAL ENGINE HOOKS (no sudo, requires vLLM or SGLang path)"),
 )
+
+_SYSTEM_SECURE_PATHS = {"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
+
+
+def _has_torch() -> bool:
+    try:
+        return importlib.util.find_spec("torch") is not None
+    except Exception:
+        return False
 
 
 def _format_item_ranges(nums: list[int]) -> str:
@@ -108,7 +118,7 @@ def _sudo_mode_desc(mode: str) -> str:
     return "asks before running sudo"
 
 
-def resolve_frieza_invocation(argv0: str | None = None) -> tuple[list[str], str]:
+def resolve_frieza_invocation(argv0: str | None = None, for_sudo: bool = False) -> tuple[list[str], str]:
     """Return (exec_argv, display_cmd) for invoking this Frieza installation."""
     raw = argv0 if argv0 is not None else (sys.argv[0] if sys.argv else "")
     if raw:
@@ -122,11 +132,16 @@ def resolve_frieza_invocation(argv0: str | None = None) -> tuple[list[str], str]
                     cwd_cand = (Path.cwd() / resolved.name).resolve()
                 except OSError:
                     cwd_cand = None
-                if is_exec and cwd_cand == resolved:
+                if not is_exec:
+                    display_cmd = f"{sys.executable} {resolved}"
+                elif is_exec and cwd_cand == resolved and not for_sudo:
+                    display_cmd = f"./{resolved.name}"
+                elif is_exec and cwd_cand == resolved and for_sudo:
                     display_cmd = f"./{resolved.name}"
                 else:
                     found = shutil.which(resolved.name)
-                    if found and Path(found).resolve() == resolved:
+                    in_secure = str(resolved.parent) in _SYSTEM_SECURE_PATHS
+                    if found and Path(found).resolve() == resolved and (not for_sudo or in_secure):
                         display_cmd = resolved.name
                     else:
                         display_cmd = str(resolved)
@@ -227,10 +242,10 @@ def _describe_item(opt_id: str, status: str, summary: str, acs_count: int = 0, g
 
 def _detailed_explain(item: WizardItem) -> list[str]:
     undo_map = {
-        "p0_unlock": "./frieza apply p0-unlock --revert",
+        "p0_unlock": "./frieza apply p0-unlock --revert --yes",
         "p0_unlock_system": "sudo ./frieza apply p0-unlock --system --revert --yes",
         "cpu_governor": "sudo ./frieza apply cpu-governor --revert --yes",
-        "vf_profile": "sudo ./frieza profile stock --gpus <ids>  (or --remove-systemd if persisted)",
+        "vf_profile": "sudo ./frieza profile stock --gpus <ids> --factory-pl  (and sudo ./frieza profile remove-systemd if persisted)",
         "kernel_flags": "sudo ./frieza apply kernel-flags --revert --yes  (then reboot)",
         "rebar": "sudo ./frieza apply rebar-modprobe --revert --yes  (then rebuild initramfs + reboot)",
         "persistence_mode": "sudo ./frieza apply persistence-mode --revert --yes",
@@ -263,7 +278,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
     """Build ordered actionable wizard items and active items from a probe dict."""
     opts = probe.get("optimizations") or []
     active = [o for o in opts if o.get("status") == "ALREADY_ACTIVE"]
-    skip_statuses = {"ALREADY_ACTIVE", "PENDING_REBOOT", "UNSUPPORTED_DRIVER"}
+    skip_statuses = {"ALREADY_ACTIVE", "PENDING_REBOOT", "UNSUPPORTED_DRIVER", "NOT_APPLICABLE"}
     by_id = {o["id"]: o for o in opts if o.get("status") not in skip_statuses}
     p0_info = probe.get("p0_profile") or {}
     ha = probe.get("host_audit") or {}
@@ -298,18 +313,15 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
     _add_opt("cpu_governor", "sudo_runtime", "core_sudo")
     _add_opt("vf_profile", "sudo_runtime", "core_sudo")
     if p0_info.get("driver_supported") is not False and not p0_info.get("system_active"):
-        sys_active_user = bool(p0_info.get("active"))
-        sys_status = "OPTIONAL_ENGINE" if sys_active_user else "ELIGIBLE_RUNTIME_SUDO"
-        sys_group = "optional" if sys_active_user else "core_sudo"
         sys_sum = "Writes /etc/nvidia/nvidia-application-profiles-rc so Docker containers can bind-mount P0."
-        what, impact = _describe_item("p0_unlock_system", sys_status, sys_sum, gpu_count=gpu_count)
+        what, impact = _describe_item("p0_unlock_system", "ELIGIBLE_RUNTIME_SUDO", sys_sum, gpu_count=gpu_count)
         items.append(
             WizardItem(
                 item_id="p0_unlock_system",
                 title="CUDA P0 Memory Lock (System / Docker)",
-                status=sys_status,
+                status="ELIGIBLE_RUNTIME_SUDO",
                 tier="sudo_runtime",
-                group=sys_group,
+                group="optional_sudo",
                 summary=sys_sum,
                 command_hint="./frieza apply p0-unlock --system --yes",
                 what=what,
@@ -403,11 +415,18 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
     # 5. Optional zero-sudo engine communicator
     _add_opt("comm_patch", "optional_comm", "optional")
 
+    # Guarantee 1..N numbering always matches _GROUP_HEADERS display order.
+    grp_order = {k: idx for idx, (k, _) in enumerate(_GROUP_HEADERS)}
+    items.sort(key=lambda it: grp_order.get(it.group, 99))
+
     return items, active
 
 
 def _count_scored(probe: dict[str, Any]) -> tuple[int, int]:
-    scored = [o for o in (probe.get("optimizations") or []) if o.get("status") not in ("OPTIONAL_ENGINE", "UNSUPPORTED_DRIVER")]
+    scored = [
+        o for o in (probe.get("optimizations") or [])
+        if o.get("status") not in ("OPTIONAL_ENGINE", "UNSUPPORTED_DRIVER", "NOT_APPLICABLE")
+    ]
     done = sum(1 for o in scored if o.get("status") == "ALREADY_ACTIVE")
     return done, max(1, len(scored))
 
@@ -436,6 +455,7 @@ class WizardSession:
         probe_fn: Callable[..., dict[str, Any]] = run_probe,
         is_root_fn: Callable[[], bool] = is_root,
         detect_engines_fn: Callable[..., dict[str, Any]] = detect_inference_engines,
+        pause_after_view: bool = True,
     ) -> None:
         self.ui = ui
         self.sudo_mode = "none" if sudo_mode == "none" else "prompt"
@@ -448,9 +468,41 @@ class WizardSession:
         self.probe_fn = probe_fn
         self.is_root_fn = is_root_fn
         self.detect_engines_fn = detect_engines_fn
+        self.pause_after_view = pause_after_view
         self._baseline_prompted = False
         self._last_bench: dict[str, Any] | None = None
         self._last_soak: dict[str, Any] | None = None
+
+    def _pause(self) -> None:
+        if self.pause_after_view:
+            self._ask("\nPress Enter to continue...", default="")
+
+    def _ask_choice(self, prompt: str, valid: set[str], default: str = "") -> str | None:
+        while True:
+            raw = self._ask(prompt, default=default)
+            if raw is None:
+                return None
+            low = raw.lower()
+            if low in valid:
+                return low
+            print(self.ui.c("amber", f"Unrecognized choice '{raw}'. Valid: {', '.join(sorted(v for v in valid if v)) or 'Enter'}."))
+
+    def _ask_number(self, prompt: str, default: str, kind: type = int, min_val: float | None = None) -> Any:
+        while True:
+            raw = self._ask(prompt, default=default)
+            if raw is None:
+                return None
+            if not raw and default == "":
+                return None
+            try:
+                val = kind(raw)
+            except ValueError:
+                print(self.ui.c("amber", f"Please enter a valid number (got '{raw}')."))
+                continue
+            if min_val is not None and val < min_val:
+                print(self.ui.c("amber", f"Value must be >= {min_val}."))
+                continue
+            return val
 
     def _probe(self) -> dict[str, Any]:
         return self.probe_fn(gddr6x_bin=self.gddr6x_bin)
@@ -469,7 +521,7 @@ class WizardSession:
             manual_commands.append(cmd)
 
     def _format_cli_cmd(self, cli_args: list[str], use_sudo: bool, preserve_python: bool = False) -> tuple[list[str], str]:
-        exec_argv, display_bin = resolve_frieza_invocation(self.argv0)
+        exec_argv, display_bin = resolve_frieza_invocation(self.argv0, for_sudo=use_sudo)
         forwarded: list[str] = []
         if self.no_color:
             forwarded.append("--no-color")
@@ -478,16 +530,21 @@ class WizardSession:
         if self.gddr6x_bin:
             forwarded.extend(["--gddr6x-bin", self.gddr6x_bin])
         if preserve_python and use_sudo:
-            # Preserve the active virtualenv Python so sudo does not drop PyTorch.
+            # Preserve the active virtualenv Python in both exec_cmd and copy-paste display_str.
             if exec_argv and len(exec_argv) == 1 and exec_argv[0].endswith("frieza"):
                 py_exec = [sys.executable, exec_argv[0]]
+                disp_parts = ["sudo", sys.executable, display_bin, *cli_args]
             else:
                 py_exec = exec_argv
+                disp_parts = ["sudo", *py_exec, *cli_args]
             exec_cmd = ["sudo", *py_exec, *forwarded, *cli_args]
+            return exec_cmd, shlex.join(disp_parts)
+        exec_cmd = (["sudo"] if use_sudo else []) + exec_argv + forwarded + cli_args
+        if " " in display_bin:
+            disp_parts = (["sudo"] if use_sudo else []) + shlex.split(display_bin) + cli_args
         else:
-            exec_cmd = (["sudo"] if use_sudo else []) + exec_argv + forwarded + cli_args
-        display_str = shlex.join((["sudo"] if use_sudo else []) + [display_bin, *cli_args])
-        return exec_cmd, display_str
+            disp_parts = (["sudo"] if use_sudo else []) + [display_bin, *cli_args]
+        return exec_cmd, shlex.join(disp_parts)
 
     def _print_error(self, msg: str) -> None:
         print(self.ui.card("ERROR", [self.ui.c("red", msg)], accent="red"))
@@ -524,7 +581,11 @@ class WizardSession:
             self._record_manual(manual_commands, display_str)
             return False
 
-        choice = self._ask("\nAction: [r] Run with sudo now  [c] Save command for later  [s] Skip [c]: ", default="c")
+        choice = self._ask_choice(
+            "\nAction: [r] Run with sudo now  [c] Save command for later  [s] Skip [c]: ",
+            {"r", "run", "c", "cmd", "command", "s", "skip"},
+            default="c",
+        )
         if choice is None:
             return False
         low = choice.lower()
@@ -536,7 +597,7 @@ class WizardSession:
                 self._record_manual(manual_commands, display_str)
                 return False
             return True
-        if low in ("c", "cmd", "command", ""):
+        if low in ("c", "cmd", "command"):
             self._record_manual(manual_commands, display_str)
             print(f"  {self.ui.c('muted', 'Saved command to summary.')}")
             return False
@@ -567,13 +628,18 @@ class WizardSession:
     def _run_tune_flow(self, manual_commands: list[str]) -> bool:
         from frieza.cli import _render_tune_result
 
+        if not _has_torch():
+            self._print_error(
+                "PyTorch with CUDA is required for `frieza tune` (not installed in this Python). "
+                "Activate your vLLM/SGLang virtualenv (or install via `pip install -e .[gpu]`), or pick a Preset profile."
+            )
+            return False
         g_raw = self._ask("GPUs to tune (comma-separated, blank for detected 3090s): ", default="")
         if g_raw is None:
             return False
-        dur_raw = self._ask("Seconds per offset step [8]: ", default="8")
-        if dur_raw is None:
+        dur = self._ask_number("Seconds per offset step [8]: ", default="8", kind=float, min_val=0.5)
+        if dur is None:
             return False
-        dur = float(dur_raw)
         gpus = parse_gpu_list(g_raw) or auto_detect_3090_indices()
         prev = run_tune(gpus, detect_p0_active(), duration_per_step=dur, dry_run=True)
         cli_args = ["tune", "--duration-per-step", str(dur)]
@@ -693,34 +759,39 @@ class WizardSession:
         factory_pl = False
         mem_override: int | None = None
         if prof.is_oc:
-            pl_ans = self._ask(
+            pl_ans = self._ask_choice(
                 f"Power limit: [p] Profile cap ({prof.main.pl_w}W)  [k] Keep current GPU power limits [p]: ",
+                {"p", "k"},
                 default="p",
             )
             if pl_ans is None:
                 return False
-            keep_pl = pl_ans.lower() == "k"
+            keep_pl = pl_ans == "k"
             if not use_bin:
                 safe_m = SAFE_P0_MEM_OFFSET if p0 else SAFE_P2_MEM_OFFSET
                 full_m = DEFAULT_P0_MEM_OFFSET if p0 else DEFAULT_P2_MEM_OFFSET
-                m_ans = self._ask(
-                    f"Memory offset: [s] Safe unbinned (+{safe_m} MHz)  [t] Full/binned (+{full_m} MHz) [s]: ",
+                m_ans = self._ask_choice(
+                    f"Memory offset: [s] Safe unbinned (+{safe_m} MHz)  [f] Full/binned (+{full_m} MHz) [s]: ",
+                    {"s", "f"},
                     default="s",
                 )
                 if m_ans is None:
                     return False
-                mem_override = full_m if m_ans.lower() == "t" else safe_m
+                mem_override = full_m if m_ans == "f" else safe_m
         else:
-            pl_ans = self._ask(
+            pl_ans = self._ask_choice(
                 "Stock power limit: [k] Keep current PL  [f] Reset to factory default  [c] Cap at 330W [k]: ",
+                {"k", "f", "c"},
                 default="k",
             )
             if pl_ans is None:
                 return False
-            if pl_ans.lower() == "k":
+            if pl_ans == "k":
                 keep_pl = True
-            elif pl_ans.lower() == "f":
+            elif pl_ans == "f":
                 factory_pl = True
+            else:
+                prof = replace(prof, main=replace(prof.main, pl_w=330))
 
         st = collect_profile_status(main_gpus, worker_gpus, gddr6x_bin=self.gddr6x_bin)
         print(_render_profile_status(self.ui, st))
@@ -735,8 +806,14 @@ class WizardSession:
 
         is_single = len(main_gpus) == 1 and not worker_gpus
         warns = validate_spec("main", m_spec, prof.name == "sprint", p0, single_gpu=is_single)
+        if per_gpu_main:
+            for g, gs in per_gpu_main.items():
+                warns += validate_spec(f"main(G{g})", gs, prof.name == "sprint", p0, single_gpu=is_single)
         if w_spec and worker_gpus:
             warns += validate_spec("worker", w_spec, False, p0)
+            if per_gpu_worker:
+                for g, gs in per_gpu_worker.items():
+                    warns += validate_spec(f"worker(G{g})", gs, False, p0)
         ok, msg = check_preapply_safety(st["gpus"], main_gpus, worker_gpus, prof)
         if not ok:
             self._print_error(msg)
@@ -1011,6 +1088,11 @@ class WizardSession:
 
             if iid == "kernel_flags":
                 prev = plan_or_apply_kernel_flags(dry_run=True)
+                if prev.get("status") in ("preview", "manual"):
+                    print(_render_apply_result(self.ui, "kernel-flags", prev, dry=False))
+                    if prev.get("commands"):
+                        self._record_manual(manual_commands, str(prev["commands"]))
+                    return False
                 return self._handle_sudo_step(
                     "KERNEL-FLAGS",
                     self._preview_lines_from_apply(prev),
@@ -1050,7 +1132,7 @@ class WizardSession:
 
             self._print_error(f"Unknown wizard item '{iid}'.")
             return False
-        except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError) as ex:
+        except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError, subprocess.SubprocessError) as ex:
             self._print_error(str(ex))
             return False
 
@@ -1059,6 +1141,7 @@ class WizardSession:
         bp = resolve_user_home() / ".config/frieza/latest_bench.json"
         bp.parent.mkdir(parents=True, exist_ok=True)
         bp.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        chown_to_invoking_user(bp)
         return bp
 
     def _load_latest_bench(self) -> dict[str, Any] | None:
@@ -1127,39 +1210,125 @@ class WizardSession:
         if done >= total:
             return
         busy_3090 = [g["index"] for g in (probe.get("gpus") or []) if g.get("is_3090") and (g.get("compute_apps") or [])]
+        has_pt = _has_torch()
         lines = [
             "No 'before' snapshot found yet. Recording a baseline lets Frieza generate a measured before/after card later.",
         ]
+        if not has_pt:
+            lines.append(self.ui.c("muted", "PyTorch not detected in this Python: [s] Hardware-only snapshot works without PyTorch."))
         if busy_3090:
             lines.append(self.ui.c("amber", f"Note: GPU(s) {busy_3090} have active compute processes; PyTorch bench allocates VRAM."))
         print(self.ui.card("OPTIONAL BASELINE", lines, accent="cyan"))
-        ans = self._ask(
-            "Baseline: [b] Quick bench + save 'before' (~30s, no sudo)  [s] Hardware-only snapshot  [Enter] Skip: ",
-            default="",
+        prompt = (
+            "Baseline: [b] Quick bench + save 'before' (~30s, PyTorch, no sudo)  [s] Hardware-only snapshot  [Enter] Skip: "
+            if has_pt
+            else "Baseline: [s] Hardware-only snapshot (no PyTorch needed)  [Enter] Skip: "
         )
+        ans = self._ask_choice(prompt, {"b", "s", ""}, default="")
         if not ans:
             print()
             return
-        low = ans.lower()
         print()
         try:
-            if low == "b":
-                res = run_bench(auto_detect_3090_indices())
-                self._save_bench_cache(res)
-                print(_render_bench_result(self.ui, res))
-                snap = capture_snapshot(probe, bench_data=res, label="before")
-                saved = save_snapshot(snap, sdir / "before.json")
-                print(self.ui.card("BASELINE SAVED", [f"Saved measured baseline to {saved}"], accent="green"))
-            elif low == "s":
+            if ans == "b":
+                if not has_pt:
+                    print(self.ui.c("amber", "PyTorch is not installed in this Python; saving hardware-only snapshot instead."))
+                    snap = capture_snapshot(probe, label="before")
+                    saved = save_snapshot(snap, sdir / "before.json")
+                    print(self.ui.card("BASELINE SAVED", [f"Saved hardware snapshot to {saved}"], accent="green"))
+                else:
+                    res = run_bench(auto_detect_3090_indices())
+                    self._save_bench_cache(res)
+                    print(_render_bench_result(self.ui, res))
+                    snap = capture_snapshot(probe, bench_data=res, label="before")
+                    saved = save_snapshot(snap, sdir / "before.json")
+                    print(self.ui.card("BASELINE SAVED", [f"Saved measured baseline to {saved}"], accent="green"))
+            elif ans == "s":
                 snap = capture_snapshot(probe, label="before")
                 saved = save_snapshot(snap, sdir / "before.json")
                 print(self.ui.card("BASELINE SAVED", [f"Saved hardware snapshot to {saved}"], accent="green"))
-        except (ValueError, RuntimeError, OSError) as ex:
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as ex:
             self._print_error(str(ex))
         print()
 
+    def _interactive_soak_flow(self, manual_commands: list[str]) -> bool:
+        from frieza.cli import _render_soak_result
+
+        mode_raw = self._ask_choice(
+            "Soak mode: [s] Standalone GPU load (PyTorch)  [e] Live OpenAI API server (vLLM/SGLang) [s]: ",
+            {"s", "e"},
+            default="s",
+        )
+        if mode_raw is None:
+            return False
+        standalone = mode_raw != "e"
+        if standalone and not _has_torch():
+            self._print_error(
+                "PyTorch with CUDA is required for standalone soak (not installed in this Python). "
+                "Use [e] Live OpenAI API mode or run from your vLLM/SGLang virtualenv."
+            )
+            return False
+        ep_specs: list[str] = []
+        if not standalone:
+            ep_in = self._ask("Endpoint (name=http://host:port=model_id; /v1 suffix optional): ", default="")
+            if not ep_in:
+                return False
+            ep_specs.append(ep_in)
+        g_raw = self._ask("GPUs (comma-separated, blank for detected 3090s): ", default="")
+        if g_raw is None:
+            return False
+        duration_s = self._ask_number(
+            "Duration in seconds [1800] (< 1800s creates no boot-persistence receipt): ",
+            default="1800",
+            kind=int,
+            min_val=1,
+        )
+        if duration_s is None:
+            return False
+        fg_raw = self._ask(
+            "Enable --fan-guard progressive NVML fan curve (auto-restores on exit; skips 0-fan GPUs; requires sudo)? [y/N]: ",
+            default="n",
+        )
+        if fg_raw is None:
+            return False
+        fan_guard = _is_yes(fg_raw)
+        gpus = parse_gpu_list(g_raw) or auto_detect_3090_indices()
+        eps = [parse_endpoint(s) for s in ep_specs]
+        preview_lines = [
+            f"GPUs      : {list(gpus)}",
+            f"Duration  : {duration_s}s" + (" (no boot receipt < 1800s)" if duration_s < 1800 else " (boot-persistence eligible)"),
+            f"Mode      : {'standalone' if standalone else 'live OpenAI API'}",
+            f"Fan guard : {fan_guard}",
+        ]
+        if eps:
+            preview_lines.append(f"Endpoints : {', '.join(e['name'] for e in eps)}")
+        if fan_guard and not self.is_root_fn():
+            cli_args = ["soak", "--duration", str(duration_s), "--fan-guard"]
+            if standalone:
+                cli_args.append("--standalone")
+            if g_raw:
+                cli_args.extend(["--gpus", g_raw])
+            for es in ep_specs:
+                cli_args.extend(["--endpoint", es])
+            return self._handle_sudo_step("SOAK (--FAN-GUARD)", preview_lines, cli_args, manual_commands, preserve_python=standalone)
+        print(self.ui.card("SOAK PREVIEW", preview_lines, accent="cyan"))
+        confirm = self._ask("\nStart thermal soak now? [y/N]: ", default="n")
+        if not _is_yes(confirm):
+            return False
+        res = run_soak(
+            gpu_ids=gpus,
+            duration_s=duration_s,
+            endpoints=eps,
+            standalone=standalone,
+            gddr6x_bin=self.gddr6x_bin,
+            fan_guard=fan_guard,
+        )
+        self._last_soak = res
+        print(_render_soak_result(self.ui, res))
+        return True
+
     def _run_batch(self, selected: list[WizardItem], probe: dict[str, Any], label: str) -> dict[str, Any]:
-        from frieza.cli import _render_bench_result, _render_soak_result
+        from frieza.cli import _render_bench_result
 
         ui = self.ui
         before_done, before_total = _count_scored(probe)
@@ -1188,7 +1357,7 @@ class WizardSession:
             after_done, after_total = _count_scored(probe)
             reboot_needed = any(iid in ("kernel_flags", "rebar") for iid in applied_ids)
             prog_lines = [
-                f"Score: {before_done}/{before_total} -> {after_done}/{after_total}",
+                f"Applied: +{changed}  |  Readiness Score: {before_done}/{before_total} -> {after_done}/{after_total}",
                 ui.progress_bar(after_done, after_total, bar_width=24),
             ]
             if reboot_needed:
@@ -1201,30 +1370,30 @@ class WizardSession:
                 busy_3090 = [g["index"] for g in (probe.get("gpus") or []) if g.get("is_3090") and (g.get("compute_apps") or [])]
                 if busy_3090:
                     print(ui.c("amber", f"Note: GPU(s) {busy_3090} have active compute processes; standalone bench/soak allocates VRAM."))
-                post = self._ask(
-                    "Next: [b] Re-bench + save 'after' + share bundle  [s] 30-min stability soak  [Enter] Done: ",
+                post = self._ask_choice(
+                    "Next: [b] Re-bench + save 'after' + share bundle  [s] Thermal stability soak  [Enter] Done: ",
+                    {"b", "s", ""},
                     default="",
                 )
                 if post:
-                    plow = post.lower()
                     print()
                     try:
-                        if plow == "b":
-                            res = run_bench(auto_detect_3090_indices())
-                            self._save_bench_cache(res)
-                            print(_render_bench_result(ui, res))
-                            after_snap = capture_snapshot(probe, bench_data=res, label="after")
-                            sdir = snapshot_dir()
-                            save_snapshot(after_snap, sdir / "after.json")
-                            before_p = sdir / "before.json"
-                            before_snap = load_snapshot(before_p) if before_p.is_file() else stock_reference_baseline(after_snap)
-                            self._write_share_bundle(before_snap, after_snap, "./frieza-results", "RTX 3090 Optimization Results")
-                        elif plow == "s":
-                            gpus = auto_detect_3090_indices()
-                            sres = run_soak(gpu_ids=gpus, duration_s=1800, standalone=True, gddr6x_bin=self.gddr6x_bin)
-                            self._last_soak = sres
-                            print(_render_soak_result(ui, sres))
-                    except (ValueError, RuntimeError, OSError) as ex:
+                        if post == "b":
+                            if not _has_torch():
+                                print(ui.c("amber", "PyTorch not detected; run from your vLLM/SGLang venv or use menu [8] for a hardware-only card."))
+                            else:
+                                res = run_bench(auto_detect_3090_indices())
+                                self._save_bench_cache(res)
+                                print(_render_bench_result(ui, res))
+                                after_snap = capture_snapshot(probe, bench_data=res, label="after")
+                                sdir = snapshot_dir()
+                                save_snapshot(after_snap, sdir / "after.json")
+                                before_p = sdir / "before.json"
+                                before_snap = load_snapshot(before_p) if before_p.is_file() else stock_reference_baseline(after_snap)
+                                self._write_share_bundle(before_snap, after_snap, "./frieza-results", "RTX 3090 Optimization Results")
+                        elif post == "s":
+                            self._interactive_soak_flow(manual_commands)
+                    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as ex:
                         self._print_error(str(ex))
                     print()
         if manual_commands:
@@ -1232,10 +1401,11 @@ class WizardSession:
             print()
         return probe
 
-    def run_wizard(self) -> int:
+    def run_wizard(self, from_menu: bool = False) -> int:
         ui = self.ui
         probe = self._probe()
         self._maybe_prompt_baseline(probe)
+        back_label = "Back to main menu" if from_menu else "Exit wizard"
         while True:
             items, active = build_wizard_items(probe)
             all_opts = probe.get("optimizations") or []
@@ -1246,11 +1416,17 @@ class WizardSession:
             numbered = list(enumerate(items, start=1))
             pill_col = max((visible_len(ui.status_pill(it.status)) for it in items), default=13) + 2
             sum_indent = " " * (4 + pill_col)
+            sudo_part = (
+                f"   {ui.c('muted', 'Privilege: root')}"
+                if self.is_root_fn()
+                else (
+                    f"   {ui.c('muted', 'Sudo policy:')} {ui.pill(self.sudo_mode, mode_tone)} "
+                    f"{ui.c('muted', f'({_sudo_mode_desc(self.sudo_mode)})')}"
+                )
+            )
 
             header_lines = [
-                f"{ui.c('muted', 'Score')}  {ui.progress_bar(done, total, bar_width=24)}   "
-                f"{ui.c('muted', 'Sudo policy:')} {ui.pill(self.sudo_mode, mode_tone)} "
-                f"{ui.c('muted', f'({_sudo_mode_desc(self.sudo_mode)})')}",
+                f"{ui.c('muted', 'Readiness')}  {ui.progress_bar(done, total, bar_width=24)}{sudo_part}",
             ]
             if not items:
                 header_lines.append("")
@@ -1299,7 +1475,7 @@ class WizardSession:
 
             no_sudo_batch = [(i, it) for i, it in numbered if it.group == "no_sudo"]
             core_sudo_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "core_sudo")]
-            all_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "core_sudo", "host_advisory", "optional")]
+            all_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "core_sudo", "host_advisory", "optional_sudo", "optional")]
 
             action_lines: list[str] = []
             valid_keys: list[str] = []
@@ -1321,9 +1497,11 @@ class WizardSession:
                 action_lines.append(f"{ui.bold(item_label)}{lbl_pad}Run a single item by number (or ?N for full What/Notes/Undo)")
                 valid_keys.append(item_label)
                 valid_keys.append("?N")
-            action_lines.append(f"{ui.bold('s')}    Change sudo policy (prompt = ask / none = print-only)")
-            action_lines.append(f"{ui.bold('d')}    Refresh scan   {ui.c('muted', '|')}   {ui.bold('b')}  Back to main menu")
-            valid_keys.extend(["s", "d", "b"])
+            if not self.is_root_fn():
+                action_lines.append(f"{ui.bold('s')}    Change sudo policy (prompt = ask / none = print-only)")
+                valid_keys.append("s")
+            action_lines.append(f"{ui.bold('d')}    Refresh scan   {ui.c('muted', '|')}   {ui.bold('b')}  {back_label}")
+            valid_keys.extend(["d", "b"])
 
             print(ui.hero("Guided Optimizer Wizard", "Preview, apply zero-sudo changes in-process, or run/copy sudo commands", meta_right=f"v{__version__}"))
             print()
@@ -1344,8 +1522,9 @@ class WizardSession:
             if low in ("d", "refresh"):
                 probe = self._probe()
                 continue
-            if low == "s":
+            if low == "s" and not self.is_root_fn():
                 self._switch_sudo_mode()
+                self._pause()
                 print()
                 continue
             if low.startswith("?") and low[1:].isdigit():
@@ -1353,6 +1532,7 @@ class WizardSession:
                 if 1 <= num <= len(items):
                     sel = items[num - 1]
                     print(ui.card(f"DETAILS FOR ITEM {num}: {sel.title.upper()}", _detailed_explain(sel), accent="cyan"))
+                    self._pause()
                     print()
                     continue
             if low == "n" and no_sudo_batch:
@@ -1385,6 +1565,9 @@ class WizardSession:
                     if manual_commands:
                         print()
                         self._print_manual_commands(manual_commands)
+                        self._pause()
+                    elif sel.group == "upstream_manual":
+                        self._pause()
                     if applied:
                         probe = self._probe()
                     print()
@@ -1395,45 +1578,58 @@ class WizardSession:
     def _submenu_profile(self) -> None:
         from frieza.cli import _render_profile_status
 
-        mg = auto_detect_3090_indices()
-        if not mg:
-            print(self.ui.card("GPU PROFILE STATUS", ["No RTX 3090 GPUs detected on this host."], accent="amber"))
-        else:
-            print(_render_profile_status(self.ui, collect_profile_status(mg, (), gddr6x_bin=self.gddr6x_bin)))
-        ans = self._ask("\nProfile: [a] Apply profile  [l] List profiles  [b] Back [b]: ", default="b")
-        if ans is None:
-            return
-        low = ans.lower()
-        print()
-        if low == "l":
-            p0 = detect_p0_active()
-            profs = build_profiles(p0)
-            lines = [f"{self.ui.bold(k)}{' ' * max(2, 10 - len(k))}{v.description}" for k, v in profs.items()]
-            print(self.ui.card("AVAILABLE PROFILES", lines, subtitle="P0 mode" if p0 else "P2 legacy"))
-        elif low == "a":
-            manual_commands: list[str] = []
-            try:
-                self._interactive_profile_apply(manual_commands)
-            except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError) as ex:
-                self._print_error(str(ex))
-            if manual_commands:
-                print()
-                self._print_manual_commands(manual_commands)
+        while True:
+            mg = auto_detect_3090_indices()
+            if not mg:
+                print(self.ui.card("GPU PROFILE STATUS", ["No RTX 3090 GPUs detected on this host."], accent="amber"))
+            else:
+                print(_render_profile_status(self.ui, collect_profile_status(mg, (), gddr6x_bin=self.gddr6x_bin)))
+            ans = self._ask("\nProfile: [a] Apply profile  [l] List profiles  [b] Back [b]: ", default="b")
+            if ans is None:
+                return
+            low = ans.lower()
+            print()
+            if low in ("b", "back"):
+                return
+            if low == "l":
+                p0 = detect_p0_active()
+                profs = build_profiles(p0)
+                lines = [f"{self.ui.bold(k)}{' ' * max(2, 10 - len(k))}{v.description}" for k, v in profs.items()]
+                print(self.ui.card("AVAILABLE PROFILES", lines, subtitle="P0 mode" if p0 else "P2 legacy"))
+                self._pause()
+            elif low == "a":
+                manual_commands: list[str] = []
+                try:
+                    self._interactive_profile_apply(manual_commands)
+                except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError, subprocess.SubprocessError) as ex:
+                    self._print_error(str(ex))
+                if manual_commands:
+                    print()
+                    self._print_manual_commands(manual_commands)
+                self._pause()
+            else:
+                print(self.ui.c("amber", "Unrecognized selection."))
 
     def _submenu_comm(self) -> None:
         from frieza.cli import _render_comm_info
 
-        print(_render_comm_info(self.ui))
-        ans = self._ask("\nCommunicator: [i] Install (no sudo)  [u] Revert (no sudo)  [b] Back [b]: ", default="b")
-        if ans is None:
-            return
-        low = ans.lower()
-        print()
-        if low in ("i", "u"):
-            try:
-                self._interactive_comm_flow(action="install" if low == "i" else "revert")
-            except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError) as ex:
-                self._print_error(str(ex))
+        while True:
+            print(_render_comm_info(self.ui))
+            ans = self._ask("\nCommunicator: [i] Install (no sudo)  [u] Revert (no sudo)  [b] Back [b]: ", default="b")
+            if ans is None:
+                return
+            low = ans.lower()
+            print()
+            if low in ("b", "back"):
+                return
+            if low in ("i", "u"):
+                try:
+                    self._interactive_comm_flow(action="install" if low == "i" else "revert")
+                except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError, subprocess.SubprocessError) as ex:
+                    self._print_error(str(ex))
+                self._pause()
+            else:
+                print(self.ui.c("amber", "Unrecognized selection."))
 
     def _submenu_env_docker(self) -> None:
         from frieza.cli import _render_docker_args, _render_env_profile, build_docker_args, build_env_profile
@@ -1458,189 +1654,168 @@ class WizardSession:
         print()
         print(_render_env_profile(self.ui, build_env_profile(engine, probe, tp=tp)))
         print()
-        print(_render_docker_args(self.ui, build_docker_args(probe, tp=tp)))
+        print(_render_docker_args(self.ui, build_docker_args(probe, tp=tp, engine=engine)))
+        self._pause()
 
     def _submenu_bench_tune_soak(self) -> None:
-        from frieza.cli import _render_bench_result, _render_soak_result
+        from frieza.cli import _render_bench_result
 
-        lines = [
-            "1  Bench (~30s, PyTorch, no sudo): BF16/FP16 TFLOPS, GDDR6X BW, P2P (saves latest_bench.json)",
-            "2  Tune (sudo + PyTorch + idle GPUs): per-card V/F & GDDR6X OC binning",
-            "3  Soak (30-min default): thermal stability certifier (live API or standalone PyTorch)",
-            "b  Back",
-        ]
-        print(self.ui.card("BENCHMARK, TUNE & SOAK", lines, accent="cyan"))
-        ans = self._ask("\nSelect [1-3, b] [b]: ", default="b")
-        if ans is None:
-            return
-        low = ans.lower()
-        print()
-        try:
-            if low == "1":
-                g_raw = self._ask("GPUs (comma-separated, blank for auto): ", default="")
-                if g_raw is None:
-                    return
-                res = run_bench(parse_gpu_list(g_raw))
-                saved = self._save_bench_cache(res)
-                print(_render_bench_result(self.ui, res))
-                print(self.ui.c("muted", f"  Saved bench JSON for snapshots: {saved}"))
-            elif low == "2":
-                manual_commands: list[str] = []
-                self._run_tune_flow(manual_commands)
-                if manual_commands:
-                    print()
-                    self._print_manual_commands(manual_commands)
-            elif low == "3":
-                mode_raw = self._ask("Soak mode: [s] Standalone GPU load (PyTorch)  [e] Live OpenAI API server (vLLM/SGLang) [s]: ", default="s")
-                if mode_raw is None:
-                    return
-                standalone = mode_raw.lower() != "e"
-                ep_specs: list[str] = []
-                if not standalone:
-                    ep_in = self._ask("Endpoint (name=http://host:port=model_id; /v1 suffix optional): ", default="")
-                    if not ep_in:
-                        return
-                    ep_specs.append(ep_in)
-                g_raw = self._ask("GPUs (comma-separated, blank for detected 3090s): ", default="")
-                if g_raw is None:
-                    return
-                dur_raw = self._ask("Duration in seconds [1800] (< 1800s creates no boot-persistence receipt): ", default="1800")
-                if dur_raw is None:
-                    return
-                duration_s = int(dur_raw)
-                fg_raw = self._ask("Enable --fan-guard progressive NVML fan curve (auto-restores on exit; skips 0-fan GPUs; requires sudo)? [y/N]: ", default="n")
-                if fg_raw is None:
-                    return
-                fan_guard = _is_yes(fg_raw)
-                gpus = parse_gpu_list(g_raw) or auto_detect_3090_indices()
-                eps = [parse_endpoint(s) for s in ep_specs]
-                preview_lines = [
-                    f"GPUs      : {list(gpus)}",
-                    f"Duration  : {duration_s}s" + (" (no boot receipt < 1800s)" if duration_s < 1800 else " (boot-persistence eligible)"),
-                    f"Mode      : {'standalone' if standalone else 'live OpenAI API'}",
-                    f"Fan guard : {fan_guard}",
-                ]
-                if eps:
-                    preview_lines.append(f"Endpoints : {', '.join(e['name'] for e in eps)}")
-                if fan_guard and not self.is_root_fn():
-                    cli_args = ["soak", "--duration", str(duration_s), "--fan-guard"]
-                    if standalone:
-                        cli_args.append("--standalone")
-                    if g_raw:
-                        cli_args.extend(["--gpus", g_raw])
-                    for es in ep_specs:
-                        cli_args.extend(["--endpoint", es])
-                    manual_commands = []
-                    self._handle_sudo_step("SOAK (--FAN-GUARD)", preview_lines, cli_args, manual_commands, preserve_python=standalone)
+        while True:
+            lines = [
+                "1  Bench (~30s, PyTorch, no sudo): BF16/FP16 TFLOPS, GDDR6X BW, P2P (saves latest_bench.json)",
+                "2  Tune (sudo + PyTorch + idle GPUs): per-card V/F & GDDR6X OC binning",
+                "3  Soak (30-min default): thermal stability certifier (live API or standalone PyTorch)",
+                "b  Back",
+            ]
+            print(self.ui.card("BENCHMARK, TUNE & SOAK", lines, accent="cyan"))
+            ans = self._ask("\nSelect [1-3, b] [b]: ", default="b")
+            if ans is None:
+                return
+            low = ans.lower()
+            print()
+            if low in ("b", "back"):
+                return
+            try:
+                if low == "1":
+                    if not _has_torch():
+                        self._print_error("PyTorch with CUDA is required for `frieza bench`. Activate your vLLM/SGLang venv or run `pip install -e .[gpu]`.")
+                    else:
+                        g_raw = self._ask("GPUs (comma-separated, blank for auto): ", default="")
+                        if g_raw is not None:
+                            res = run_bench(parse_gpu_list(g_raw) or auto_detect_3090_indices())
+                            saved = self._save_bench_cache(res)
+                            print(_render_bench_result(self.ui, res))
+                            print(self.ui.c("muted", f"  Saved bench JSON for snapshots: {saved}"))
+                    self._pause()
+                elif low == "2":
+                    manual_commands: list[str] = []
+                    self._run_tune_flow(manual_commands)
                     if manual_commands:
                         print()
                         self._print_manual_commands(manual_commands)
+                    self._pause()
+                elif low == "3":
+                    manual_commands = []
+                    self._interactive_soak_flow(manual_commands)
+                    if manual_commands:
+                        print()
+                        self._print_manual_commands(manual_commands)
+                    self._pause()
                 else:
-                    print(self.ui.card("SOAK PREVIEW", preview_lines, accent="cyan"))
-                    confirm = self._ask("\nStart thermal soak now? [y/N]: ", default="n")
-                    if _is_yes(confirm):
-                        res = run_soak(
-                            gpu_ids=gpus,
-                            duration_s=duration_s,
-                            endpoints=eps,
-                            standalone=standalone,
-                            gddr6x_bin=self.gddr6x_bin,
-                            fan_guard=fan_guard,
-                        )
-                        self._last_soak = res
-                        print(_render_soak_result(self.ui, res))
-        except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError) as ex:
-            self._print_error(str(ex))
+                    print(self.ui.c("amber", "Unrecognized selection."))
+            except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError, subprocess.SubprocessError) as ex:
+                self._print_error(str(ex))
+                self._pause()
 
     def _submenu_snapshot_share(self) -> None:
-        sdir = snapshot_dir()
-        existing: list[Path] = []
-        if sdir.exists():
-            existing = sorted(sdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-        latest_bench = self._load_latest_bench()
-        lines = [
-            "1  Save 'before' data snapshot (.json, attaches latest bench/soak if present)",
-            "2  Save 'after' data snapshot (.json, attaches latest bench/soak if present)",
-            "3  Generate shareable results bundle (.svg + .png + .txt + _diff.json)",
-            "b  Back",
-            "",
-            self.ui.c("muted", "Snapshots (.json) are privacy-sanitized comparison inputs; option 3 creates the image & post text."),
-        ]
-        if latest_bench:
-            lines.append(self.ui.c("green", "Latest bench results will be attached automatically to new snapshots."))
-        if existing:
-            lines.append("")
-            lines.append(self.ui.c("muted", f"Recent snapshots in {sdir}:"))
-            lines.extend(f"  {self.ui.c('muted', p.name)}" for p in existing[:5])
-        print(self.ui.card("SNAPSHOTS & SHAREABLE BUNDLE", lines, accent="cyan"))
-        ans = self._ask("\nSelect [1-3, b] [b]: ", default="b")
-        if ans is None:
-            return
-        low = ans.lower()
-        print()
-        try:
-            if low in ("1", "2"):
-                lbl = "before" if low == "1" else "after"
-                tok_raw = self._ask("Optional measured LLM decode tok/s (blank to skip): ", default="")
-                if tok_raw is None:
-                    return
-                tok_s = float(tok_raw) if tok_raw else None
-                tok_lbl = ""
-                if tok_s is not None:
-                    tok_lbl = self._ask("Label for tok/s (e.g. model name): ", default="") or ""
-                snap = capture_snapshot(
-                    self._probe(),
-                    bench_data=latest_bench,
-                    label=lbl,
-                    soak_data=self._last_soak,
-                    tok_s=tok_s,
-                    tok_s_label=tok_lbl,
-                )
-                out_p = sdir / f"{lbl}.json"
-                saved = save_snapshot(snap, out_p)
-                print(
-                    self.ui.banner_unlocked(
-                        f"'{lbl}' Snapshot Saved",
-                        [
-                            f"File: {saved}",
-                            f"Includes bench: {'yes' if latest_bench else 'no'}  |  Includes soak: {'yes' if self._last_soak else 'no'}  |  Includes repo_url: yes",
-                            "Contains zero hostnames, IPs, usernames, or local paths.",
-                        ],
-                        badge="SAVED",
+        while True:
+            sdir = snapshot_dir()
+            existing: list[Path] = []
+            if sdir.exists():
+                existing = sorted(sdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            latest_bench = self._load_latest_bench()
+            bench_ts = str((latest_bench or {}).get("timestamp_utc") or "unknown time")
+            lines = [
+                "1  Save 'before' data snapshot (.json)",
+                "2  Save 'after' data snapshot (.json)",
+                "3  Generate shareable results bundle (.svg + .png + .txt + _diff.json)",
+                "b  Back",
+                "",
+                self.ui.c("muted", "Snapshots (.json) are privacy-sanitized comparison inputs; option 3 creates the image & post text."),
+            ]
+            if latest_bench:
+                lines.append(self.ui.c("green", f"Cached bench results available ({bench_ts}); you will be asked before attaching."))
+            if existing:
+                lines.append("")
+                lines.append(self.ui.c("muted", f"Recent snapshots in {sdir}:"))
+                lines.extend(f"  {self.ui.c('muted', p.name)}" for p in existing[:5])
+            print(self.ui.card("SNAPSHOTS & SHAREABLE BUNDLE", lines, accent="cyan"))
+            ans = self._ask("\nSelect [1-3, b] [b]: ", default="b")
+            if ans is None:
+                return
+            low = ans.lower()
+            print()
+            if low in ("b", "back"):
+                return
+            try:
+                if low in ("1", "2"):
+                    lbl = "before" if low == "1" else "after"
+                    out_p = sdir / f"{lbl}.json"
+                    if out_p.is_file():
+                        ov = self._ask(f"Overwrite existing {out_p.name}? [y/N]: ", default="n")
+                        if not _is_yes(ov):
+                            continue
+                    use_bench = None
+                    if latest_bench:
+                        ab = self._ask(f"Attach cached bench from {bench_ts}? [Y/n]: ", default="y")
+                        if _is_yes(ab):
+                            use_bench = latest_bench
+                    tok_s = self._ask_number("Optional measured LLM decode tok/s (blank to skip): ", default="", kind=float, min_val=0.0)
+                    tok_lbl = ""
+                    if tok_s is not None:
+                        tok_lbl = self._ask("Label for tok/s (e.g. model name): ", default="") or ""
+                    snap = capture_snapshot(
+                        self._probe(),
+                        bench_data=use_bench,
+                        label=lbl,
+                        soak_data=self._last_soak,
+                        tok_s=tok_s,
+                        tok_s_label=tok_lbl,
                     )
-                )
-            elif low == "3":
-                def_before = next((str(p) for p in existing if "before" in p.name.lower()), "stock")
-                def_after = next((str(p) for p in existing if "after" in p.name.lower()), "live")
-                b_raw = self._ask(f"Before snapshot (path or 'stock') [{def_before}]: ", default=def_before)
-                if b_raw is None:
-                    return
-                a_raw = self._ask(f"After snapshot (path or 'live') [{def_after}]: ", default=def_after)
-                if a_raw is None:
-                    return
-                title_raw = self._ask("Card headline [RTX 3090 Optimization Results]: ", default="RTX 3090 Optimization Results")
-                if title_raw is None:
-                    return
-                out_raw = self._ask("Output base path [./frieza-results]: ", default="./frieza-results")
-                if out_raw is None:
-                    return
-                after = (
-                    capture_snapshot(self._probe(), bench_data=latest_bench, label="after", soak_data=self._last_soak)
-                    if a_raw.lower() in ("live", "")
-                    else load_snapshot(a_raw)
-                )
-                before = stock_reference_baseline(after) if b_raw.lower() in ("stock", "") else load_snapshot(b_raw)
-                self._write_share_bundle(before, after, out_raw, title_raw)
-        except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError) as ex:
-            self._print_error(str(ex))
+                    saved = save_snapshot(snap, out_p)
+                    print(
+                        self.ui.banner_unlocked(
+                            f"'{lbl}' Snapshot Saved",
+                            [
+                                f"File: {saved}",
+                                f"Includes bench: {'yes' if use_bench else 'no'}  |  Includes soak: {'yes' if self._last_soak else 'no'}  |  Includes repo_url: yes",
+                                "Contains zero hostnames, IPs, usernames, or local paths.",
+                            ],
+                            badge="SAVED",
+                        )
+                    )
+                    self._pause()
+                elif low == "3":
+                    def_before = next((str(p) for p in existing if "before" in p.name.lower()), "stock")
+                    def_after = next((str(p) for p in existing if "after" in p.name.lower()), "live")
+                    b_raw = self._ask(f"Before snapshot (path, filename, or 'stock') [{def_before}]: ", default=def_before)
+                    if b_raw is None:
+                        return
+                    a_raw = self._ask(f"After snapshot (path, filename, or 'live') [{def_after}]: ", default=def_after)
+                    if a_raw is None:
+                        return
+                    title_raw = self._ask("Card headline [RTX 3090 Optimization Results]: ", default="RTX 3090 Optimization Results")
+                    if title_raw is None:
+                        return
+                    out_raw = self._ask("Output base path [./frieza-results]: ", default="./frieza-results")
+                    if out_raw is None:
+                        return
+                    if a_raw.lower() in ("live", ""):
+                        use_bench = None
+                        if latest_bench:
+                            ab = self._ask(f"Attach cached bench from {bench_ts}? [Y/n]: ", default="y")
+                            if _is_yes(ab):
+                                use_bench = latest_bench
+                        after = capture_snapshot(self._probe(), bench_data=use_bench, label="after", soak_data=self._last_soak)
+                    else:
+                        after = load_snapshot(a_raw)
+                    before = stock_reference_baseline(after) if b_raw.lower() in ("stock", "") else load_snapshot(b_raw)
+                    self._write_share_bundle(before, after, out_raw, title_raw)
+                    self._pause()
+                else:
+                    print(self.ui.c("amber", "Unrecognized selection."))
+            except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError, subprocess.SubprocessError) as ex:
+                self._print_error(str(ex))
+                self._pause()
 
     def run_menu(self) -> int:
-        from frieza.cli import _render_doctor, _render_plan, _render_vbios
+        from frieza.cli import _check_update, _render_doctor, _render_plan, _render_vbios
 
         ui = self.ui
         while True:
-            priv = "root" if self.is_root_fn() else "user"
-            meta = f"v{__version__} {ui.g.dot} sudo policy: {self.sudo_mode} {ui.g.dot} {priv}"
+            is_r = self.is_root_fn()
+            priv = "root" if is_r else "user"
+            meta = f"v{__version__} {ui.g.dot} {priv}" if is_r else f"v{__version__} {ui.g.dot} sudo policy: {self.sudo_mode} {ui.g.dot} {priv}"
             print(ui.hero("RTX 3090 Optimization Suite", "Interactive console & guided optimizer", meta_right=meta))
             print()
             options = [
@@ -1653,11 +1828,14 @@ class WizardSession:
                 f"{ui.bold('7')}  Bench, V/F tune & 30-min soak (PyTorch required for bench/tune/standalone)",
                 f"{ui.bold('8')}  Snapshot & shareable bundle (.svg / .png / .txt / _diff.json)",
                 f"{ui.bold('9')}  Read-only VBIOS & BIOS checklist (for ReBAR / 256 MiB BAR1)",
-                f"{ui.bold('s')}  Change sudo policy [current: {self.sudo_mode} - {_sudo_mode_desc(self.sudo_mode)}]",
-                f"{ui.bold('q')}  Quit",
             ]
+            valid_hint = "1-9, u, q" if is_r else "1-9, s, u, q"
+            if not is_r:
+                options.append(f"{ui.bold('s')}  Change sudo policy [current: {self.sudo_mode} - {_sudo_mode_desc(self.sudo_mode)}]")
+            options.append(f"{ui.bold('u')}  Check for updates (GitHub Releases)")
+            options.append(f"{ui.bold('q')}  Quit")
             print(ui.card("MENU", options, accent="border"))
-            choice = self._ask("\nSelect option [1-9, s, q]: ", default="")
+            choice = self._ask(f"\nSelect option [{valid_hint}]: ", default="")
             if choice is None:
                 return 0
             low = choice.lower()
@@ -1665,11 +1843,13 @@ class WizardSession:
             if low in ("q", "quit", "exit"):
                 return 0
             if low == "1":
-                self.run_wizard()
+                self.run_wizard(from_menu=True)
             elif low == "2":
                 print(_render_doctor(ui, self._probe()))
+                self._pause()
             elif low == "3":
                 print(_render_plan(ui, self._probe()))
+                self._pause()
             elif low == "4":
                 self._submenu_profile()
             elif low == "5":
@@ -1682,8 +1862,15 @@ class WizardSession:
                 self._submenu_snapshot_share()
             elif low == "9":
                 print(_render_vbios(ui, build_vbios_guide(self._probe())))
-            elif low == "s":
+                self._pause()
+            elif low == "s" and not is_r:
                 self._switch_sudo_mode()
+                self._pause()
+            elif low == "u":
+                _check_update(as_json=False)
+                self._pause()
+            else:
+                print(ui.c("amber", "Unrecognized selection."))
             print()
 
 

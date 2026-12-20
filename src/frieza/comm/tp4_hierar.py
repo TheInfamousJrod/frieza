@@ -919,12 +919,31 @@ class TP4HierAllReduce:
         remote_dev_idx = devs[self.remote_peer]
         stage_tag = "g" + "_".join(str(d) for d in sorted(devs))
 
+        self._shm_maps: list[tuple[mmap.mmap, int]] = []
+
+        def _check_ok(local_err: str | None) -> None:
+            errs = [None] * 4
+            dist.all_gather_object(errs, local_err, group=group)
+            bad = [f"rank {i}: {e}" for i, e in enumerate(errs) if e]
+            if bad:
+                self.close()
+                raise RuntimeError("TP4HierAllReduce init failed: " + "; ".join(bad))
+
+        ext = None
+        local_err: str | None = None
         if rank == 0:
-            ext = _ext(clear_lock=True, tag=stage_tag)
-        dist.barrier(group=group)
+            try:
+                ext = _ext(clear_lock=True, tag=stage_tag)
+            except Exception as ex:
+                local_err = f"{type(ex).__name__}: {ex}"
+        _check_ok(local_err)
+        local_err = None
         if rank != 0:
-            ext = _ext(clear_lock=False, tag=stage_tag)
-        dist.barrier(group=group)
+            try:
+                ext = _ext(clear_lock=False, tag=stage_tag)
+            except Exception as ex:
+                local_err = f"{type(ex).__name__}: {ex}"
+        _check_ok(local_err)
 
         local_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, peer_dev_idx))
         local_cross_p2p = bool(torch.cuda.can_device_access_peer(dev_idx, remote_dev_idx))
@@ -946,40 +965,59 @@ class TP4HierAllReduce:
         if self.has_cross_p2p:
             ext.enable_p2p(dev_idx, remote_dev_idx)
 
-        tag = [f"tp4_v3_{os.getpid()}_{rank}"]
-        tags = [None] * 4
-        dist.all_gather_object(tags, tag[0], group=group)
-        base_name = tags[0]
-
         def _setup_shm(suffix, cap_bytes):
             align_2m = 2 * 1024 * 1024
             size = 4 * 128 * 128 + 4 * 2 * cap_bytes
             size = (size + align_2m - 1) // align_2m * align_2m
             path = f"/dev/shm/{base_name}_{suffix}"
+            c_err: str | None = None
             if rank == 0:
-                with open(path, "wb") as f:
-                    f.truncate(size)
-            dist.barrier(group=group)
+                try:
+                    with open(path, "wb") as f:
+                        f.truncate(size)
+                except Exception as ex:
+                    c_err = f"{suffix} create: {type(ex).__name__}: {ex}"
+            _check_ok(c_err)
             fd = None
             mm = None
+            o_err: str | None = None
             try:
                 fd = os.open(path, os.O_RDWR)
                 mm = mmap.mmap(fd, size)
+            except Exception as ex:
+                o_err = f"{suffix} mmap: {type(ex).__name__}: {ex}"
             finally:
                 if fd is not None:
                     os.close(fd)
-            dist.barrier(group=group)
+            errs = [None] * 4
+            dist.all_gather_object(errs, o_err, group=group)
             if rank == 0:
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
-            ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
-            _madvise_hugepages(ptr, size)
-            err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
-            if int(err) != 0:
-                mm.close()
-                raise RuntimeError(f"cudaHostRegister failed ({suffix}): {err}")
+            bad = [f"rank {i}: {e}" for i, e in enumerate(errs) if e]
+            if bad:
+                if mm is not None:
+                    mm.close()
+                self.close()
+                raise RuntimeError("TP4HierAllReduce shm failed: " + "; ".join(bad))
+            ptr = 0
+            r_err: str | None = None
+            try:
+                ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+                _madvise_hugepages(ptr, size)
+                err = torch.cuda.cudart().cudaHostRegister(ptr, size, 3)
+                if int(err) != 0:
+                    raise RuntimeError(f"cudaHostRegister failed ({suffix}): {err}")
+                self._shm_maps.append((mm, ptr))
+            except Exception as ex:
+                r_err = f"{suffix} register: {type(ex).__name__}: {ex}"
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            _check_ok(r_err)
             return mm, ptr
 
         self.host_cap_sm = ((max_small_bytes // 2) + 4095) // 4096 * 4096
@@ -992,12 +1030,15 @@ class TP4HierAllReduce:
         self.b1_lg_rm_cap = ((self.b1_lg_cap // 2) + 4095) // 4096 * 4096
 
         self._use_bar1_only = bool(self.has_cross_p2p and self.enable_bar1 and not self.force_ag)
-        if self._use_bar1_only:
-            self._mm_dir = self._mm_h2sm = self._mm_hier_sm = None
-            self._mm_ce = self._mm_ag = self._mm_agce = None
-            self.ptr_dir = self.ptr_h2sm = self.ptr_hier_sm = 0
-            self.ptr_ce = self.ptr_ag = self.ptr_agce = 0
-        else:
+        self._mm_dir = self._mm_h2sm = self._mm_hier_sm = None
+        self._mm_ce = self._mm_ag = self._mm_agce = None
+        self.ptr_dir = self.ptr_h2sm = self.ptr_hier_sm = 0
+        self.ptr_ce = self.ptr_ag = self.ptr_agce = 0
+        if self.has_pair_p2p and not self._use_bar1_only:
+            tag = [f"tp4_v3_{os.getpid()}_{rank}"]
+            tags = [None] * 4
+            dist.all_gather_object(tags, tag[0], group=group)
+            base_name = tags[0]
             self._mm_dir, self.ptr_dir = _setup_shm("dir", max_small_bytes)
             self._mm_h2sm, self.ptr_h2sm = _setup_shm("h2sm", self.host_cap_sm)
             self._mm_hier_sm, self.ptr_hier_sm = _setup_shm("hsm", self.host_cap_hier)
@@ -1038,12 +1079,25 @@ class TP4HierAllReduce:
             sz_b1_md = _align(3 * 128 * 128 + 4 * self.b1_md_cap + 2 * self.b1_md_rm_cap) if self.has_cross_p2p else 0
             sz_b1_lg = _align(3 * 128 * 128 + 4 * self.b1_lg_cap + 2 * self.b1_lg_rm_cap) if self.has_cross_p2p else 0
             total_ipc = sz_dir + sz_sm + sz_ce + sz_ag + sz_agce + sz_b1_sm + sz_b1_md + sz_b1_lg
-            my_base = ext.alloc_ipc_raw(total_ipc, dev_idx)
+            my_base = 0
+            handle_bytes = None
+            a_err: str | None = None
+            try:
+                my_base = ext.alloc_ipc_raw(total_ipc, dev_idx)
+                handle_bytes = bytes(ext.get_ipc_handle(my_base))
+            except Exception as ex:
+                a_err = f"alloc_ipc_raw: {type(ex).__name__}: {ex}"
+            _check_ok(a_err)
             hs = [None] * 4
-            dist.all_gather_object(hs, bytes(ext.get_ipc_handle(my_base)), group=group)
-            pr_base = ext.open_ipc_handle(list(hs[self.pair_peer]), dev_idx)
-            rm_base = ext.open_ipc_handle(list(hs[self.remote_peer]), dev_idx) if self.has_cross_p2p else 0
-            dist.barrier(group=group)
+            dist.all_gather_object(hs, handle_bytes, group=group)
+            pr_base = rm_base = 0
+            o_err: str | None = None
+            try:
+                pr_base = ext.open_ipc_handle(list(hs[self.pair_peer]), dev_idx)
+                rm_base = ext.open_ipc_handle(list(hs[self.remote_peer]), dev_idx) if self.has_cross_p2p else 0
+            except Exception as ex:
+                o_err = f"open_ipc_handle: {type(ex).__name__}: {ex}"
+            _check_ok(o_err)
             self._ipc_base_ptr = my_base
             off = 0
             if not self._use_bar1_only:
@@ -1196,3 +1250,29 @@ class TP4HierAllReduce:
             self.max_ag_sm_bytes, self.rank, self.seq_ag, self.blocks_ag,
         )
         return dst
+
+    def close(self) -> None:
+        maps = getattr(self, "_shm_maps", None)
+        if not maps:
+            return
+        self._shm_maps = []
+        try:
+            cudart = torch.cuda.cudart()
+        except Exception:
+            cudart = None
+        for mm, ptr in maps:
+            if cudart is not None and ptr:
+                try:
+                    cudart.cudaHostUnregister(ptr)
+                except Exception:
+                    pass
+            try:
+                mm.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

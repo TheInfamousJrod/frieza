@@ -1,0 +1,89 @@
+.TH FRIEZA 1 "December 2026" "frieza 0.1.0" "User Commands"
+.SH NAME
+frieza \- Linux RTX 3090 (SM86) LLM optimization suite
+.SH SYNOPSIS
+.B frieza
+[\fIGLOBAL OPTIONS\fR] [\fICOMMAND\fR] [\fIARGS...\fR]
+.SH DESCRIPTION
+.B frieza
+scans a Linux system for RTX 3090 (SM86) hardware and software LLM inference
+optimizations, separates zero-sudo actions from root or reboot changes,
+enforces NVML and thermal safety guardrails, runs memory/compute stress and
+30-minute thermal soak certification, installs reversible vLLM and SGLang
+multi-GPU communicators, and generates privacy-sanitized before/after
+shareable results cards.
+.PP
+Running \fBfrieza\fR with no arguments on an interactive terminal opens the
+guided menu and optimizer wizard.
+.SH GLOBAL OPTIONS
+.TP
+.B \-V, \-\-version
+Print version and exit.
+.TP
+.B \-\-check\-update
+Explicitly query GitHub Releases to check for a newer version and exit.
+.TP
+.B \-\-json
+Emit structured JSON output instead of formatted terminal cards.
+.TP
+.B \-\-dry\-run
+Preview planned actions without modifying files or GPU settings.
+.TP
+.B \-\-sudo\-mode \fIMODE\fR
+Privilege policy for root actions: \fBprompt\fR (default; preview then confirm
+each sudo command) or \fBnone\fR (print-only mode). Legacy \fBscoped\fR maps
+to \fBprompt\fR.
+.TP
+.B \-\-no\-color / \-\-ascii
+Disable ANSI colors (also honors \fBNO_COLOR\fR) or use plain ASCII glyphs.
+.SH COMMANDS
+.TP
+.B wizard
+Launch the interactive Guided Optimizer Wizard (use \fB\-\-json\fR to inspect
+actionable and active items without prompts).
+.TP
+.B doctor
+Scan hardware, BAR1 sizes, NVLink/P2P matrix, rootless NvAPI VRAM temps,
+driver P0 eligibility, host advisories, and optimization status.
+.TP
+.B plan
+Show the ordered action plan grouped by privilege tier.
+.TP
+.B apply \fITARGET\fR [\fI\-\-yes\fR] [\fI\-\-revert\fR] [\fI\-\-persist\fR] [\fI\-\-system\fR]
+Preview, apply, or revert targets including \fBp0\-unlock\fR,
+\fBcpu\-governor\fR, \fBpersistence\-mode\fR, \fBshm\-hugepages\fR,
+\fBpcie\-acs\fR, \fBpcie\-relaxed\-ordering\fR, \fBkernel\-flags\fR,
+\fBrebar\fR, \fBtensor\-unlock\fR, and \fBp2p\-driver\fR.
+.TP
+.B profile \fIstatus|list|balanced|eco|max|sprint|stock|remove\-systemd\fR
+Inspect or apply SM86 V/F undervolt, memory offset, clock clamp, and power
+limit profiles (supports \fB\-\-gpus\fR, \fB\-\-main\-gpus\fR,
+\fB\-\-worker\-gpus\fR, \fB\-\-keep\-pl\fR, \fB\-\-factory\-pl\fR, and
+\fB\-\-from\-binning\fR).
+.TP
+.B bench / tune / soak
+Run GPU compute/bandwidth/PCIe/P2P benchmarks (\fBbench\fR), per-card V/F and
+memory binning sweeps with retry-plateau checks (\fBtune\fR), and 30-minute
+thermal/Xid soak certification (\fBsoak\fR, optional \fB\-\-fan\-guard\fR).
+.TP
+.B comm \fIinstall|revert\fR \-\-engine \fIvllm|sglang\fR \-\-target\-dir \fIPATH\fR
+Install or cleanly revert fail-closed custom multi-GPU communicators for
+NVLink4 pairs and bridgeless PCIe-only setups.
+.TP
+.B env / docker\-args / vbios\-guide / sudo\-policy
+Print recommended runtime environment variables, Docker run flags, read-only
+PCI Subsystem ID / VBIOS / BAR1 checklist, or sudo privilege policy details.
+.TP
+.B snapshot / share
+Capture anonymized JSON snapshots and render a 4-file shareable bundle
+(\fB.svg\fR, \fB.png\fR when a rasterizer is present, \fB.txt\fR, and
+\fB_diff.json\fR).
+.SH FILES
+.I ~/.config/frieza/
+(snapshots, binning results, cached benchmark metadata) and
+.I ~/.nv/nvidia-application-profiles-rc
+(user-level CUDA P0 lock).
+.SH SEE ALSO
+https://github.com/TheInfamousJrod/frieza
+.br
+https://theinfamousjrod.github.io/frieza/

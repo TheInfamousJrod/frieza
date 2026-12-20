@@ -69,7 +69,7 @@ def resolve_user_home() -> Path:
 
 
 def chown_to_invoking_user(path: Path) -> None:
-    """When running under sudo, return ownership of written files to SUDO_UID:SUDO_GID."""
+    """When running under sudo, return ownership of written files and root-owned user parents to SUDO_UID:SUDO_GID."""
     if not is_root() or not hasattr(os, "chown"):
         return
     uid_s = os.environ.get("SUDO_UID", "").strip()
@@ -80,12 +80,30 @@ def chown_to_invoking_user(path: Path) -> None:
     if uid == 0:
         return
     try:
-        os.chown(path, uid, gid)
-        parent = path.parent
-        if parent.name == "frieza" and parent.parent.name == ".config":
-            os.chown(parent, uid, gid)
+        user_home = resolve_user_home().resolve()
     except OSError:
-        pass
+        user_home = None
+    try:
+        os.chown(path, uid, gid)
+    except OSError:
+        return
+    cur = path.parent
+    for _ in range(5):
+        if cur == cur.parent:
+            break
+        try:
+            resolved = cur.resolve()
+        except OSError:
+            break
+        in_home = user_home is not None and resolved != user_home and user_home in resolved.parents
+        if not in_home and not (cur.name == "frieza" and cur.parent.name == ".config"):
+            break
+        try:
+            if cur.stat().st_uid == 0:
+                os.chown(cur, uid, gid)
+        except OSError:
+            break
+        cur = cur.parent
 
 
 def normalize_bdf(raw: str) -> str:
@@ -270,23 +288,21 @@ def read_compute_apps_by_uuid() -> dict[str, list[dict[str, str]]]:
 
 def read_xid_count() -> int | None:
     """Count NVIDIA Xid / SXid / bus-drop messages in the current boot kernel log."""
-    try:
-        r = subprocess.run(
-            ["journalctl", "-k", "-b", "--no-pager"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if r.returncode != 0 or not r.stdout.strip():
-            return None
+    def _count(stdout: str) -> int:
         return sum(
             1
-            for ln in r.stdout.splitlines()
+            for ln in stdout.splitlines()
             if ("NVRM: Xid" in ln or "SXid" in ln or "fallen off the bus" in ln)
         )
-    except Exception:
-        return None
+
+    for cmd in (["journalctl", "-k", "-b", "--no-pager"], ["dmesg"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                return _count(r.stdout)
+        except Exception:
+            continue
+    return None
 
 
 def parse_nvidia_smi_rows(
@@ -360,6 +376,9 @@ def query_gpus(
         cmd[1:1] = ["-i", ",".join(str(g) for g in sorted(gpu_filter))]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        if p.returncode != 0 and "not a valid field" in ((p.stdout or "") + (p.stderr or "")).lower():
+            compat_cmd = [arg.replace("clocks_event_reasons.", "clocks_throttle_reasons.") for arg in cmd]
+            p = subprocess.run(compat_cmd, capture_output=True, text=True, timeout=5, check=False)
     except Exception:
         return [], {}
     if p.returncode != 0:

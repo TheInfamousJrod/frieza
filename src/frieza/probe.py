@@ -717,8 +717,21 @@ def _detect_cpu() -> dict[str, Any]:
 def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
     bl = detect_bootloader("/", distro_family=distro_family, distro_id=distro_id)
     cmdline = _read_text("/proc/cmdline")
-    cfg_txt = _read_text(bl.config_path) if bl.config_path else ""
+    cfg_txt = ""
+    if bl.config_path:
+        cp = Path(bl.config_path)
+        if cp.is_dir():
+            parts = []
+            try:
+                for conf in sorted(cp.glob("*.conf")):
+                    parts.append(_read_text(str(conf)))
+            except OSError:
+                pass
+            cfg_txt = "\n".join(parts)
+        else:
+            cfg_txt = _read_text(bl.config_path)
     pending_kflags = bool(cfg_txt) and ("iommu=pt" in cfg_txt) and ("pcie_aspm=off" in cfg_txt)
+    pending_realloc = bool(cfg_txt) and ("pci=realloc=on" in cfg_txt)
     return {
         "kind": bl.kind,
         "config_path": bl.config_path,
@@ -730,6 +743,7 @@ def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
         "has_pcie_aspm_off": "pcie_aspm=off" in cmdline.split(),
         "has_pci_realloc": "pci=realloc=on" in cmdline.split(),
         "pending_kflags": pending_kflags,
+        "pending_realloc": pending_realloc,
         "uefi": Path("/sys/firmware/efi").exists(),
     }
 
@@ -803,7 +817,17 @@ def build_eligibility_matrix(
     tuned_3090 = [
         g for g in g3090 if (g.get("gpc_offset_mhz") or 0) > 0 or (g.get("mem_offset_mhz") or 0) > 0
     ]
-    if tuned_3090:
+    if count == 0:
+        items.append(
+            {
+                "id": "vf_profile",
+                "title": "V/F Undervolt + Power Cap",
+                "status": "NOT_APPLICABLE",
+                "summary": "No RTX 3090 detected on this host.",
+                "command": "./frieza doctor",
+            }
+        )
+    elif tuned_3090:
         sample = ", ".join(
             f"G{g['index']}(+{g.get('gpc_offset_mhz') or 0}/+{g.get('mem_offset_mhz') or 0})"
             for g in tuned_3090[:4]
@@ -835,9 +859,13 @@ def build_eligibility_matrix(
     if kflags_ok and not need_realloc:
         k_status = "ALREADY_ACTIVE"
         k_summary = "iommu=pt and pcie_aspm=off active."
-    elif not kflags_ok and boot.get("pending_kflags"):
+    elif (not kflags_ok and boot.get("pending_kflags")) or (kflags_ok and need_realloc and boot.get("pending_realloc")):
         k_status = "PENDING_REBOOT"
-        k_summary = "Written to bootloader config; reboot to activate iommu=pt and pcie_aspm=off."
+        k_summary = (
+            "Written to bootloader config; reboot to activate pci=realloc=on."
+            if (kflags_ok and need_realloc)
+            else "Written to bootloader config; reboot to activate iommu=pt and pcie_aspm=off."
+        )
     else:
         k_status = "ELIGIBLE_REBOOT_REQUIRED"
         k_summary = "Adds iommu=pt and pcie_aspm=off" + (" (recommends pci=realloc=on for 4+ GPUs)." if need_realloc else ".")
@@ -851,29 +879,44 @@ def build_eligibility_matrix(
         }
     )
 
-    items.append(
-        {
-            "id": "tensor_unlock",
-            "title": "Tensor Core Unlock (71 -> 142 TFLOPS)",
-            "status": "ALREADY_ACTIVE" if (gpu_unlock.get("loaded") and not gpu_unlock.get("missing_bdfs")) else "ELIGIBLE_REBOOT_REQUIRED",
-            "summary": (
-                (
-                    f"gpu_unlock loaded (targets={gpu_unlock.get('targets_param') or 'n/a'}, {len(gpu_unlock.get('unlocked_bdfs') or [])} BDF(s) unlocked)."
-                    if gpu_unlock.get("unlocked_bdfs")
-                    else "gpu_unlock kernel module loaded."
-                )
-                if (gpu_unlock.get("loaded") and not gpu_unlock.get("missing_bdfs"))
-                else (
-                    f"gpu_unlock loaded but missing unlock log for BDF(s): {', '.join(gpu_unlock.get('missing_bdfs') or [])}."
-                    if gpu_unlock.get("loaded")
-                    else "External Zagitta/gpu-unlock DKMS build for BF16/FP16-acc32 Tensor rate on Ampere."
-                )
-            ),
-            "command": "./frieza apply tensor-unlock",
-        }
-    )
+    if count == 0:
+        items.append(
+            {
+                "id": "tensor_unlock",
+                "title": "Tensor Core Unlock (71 -> 142 TFLOPS)",
+                "status": "NOT_APPLICABLE",
+                "summary": "No RTX 3090 detected on this host.",
+                "command": "./frieza doctor",
+            }
+        )
+    else:
+        items.append(
+            {
+                "id": "tensor_unlock",
+                "title": "Tensor Core Unlock (71 -> 142 TFLOPS)",
+                "status": "ALREADY_ACTIVE" if (gpu_unlock.get("loaded") and not gpu_unlock.get("missing_bdfs")) else "ELIGIBLE_REBOOT_REQUIRED",
+                "summary": (
+                    (
+                        f"gpu_unlock loaded (targets={gpu_unlock.get('targets_param') or 'n/a'}, {len(gpu_unlock.get('unlocked_bdfs') or [])} BDF(s) unlocked)."
+                        if gpu_unlock.get("unlocked_bdfs")
+                        else "gpu_unlock kernel module loaded."
+                    )
+                    if (gpu_unlock.get("loaded") and not gpu_unlock.get("missing_bdfs"))
+                    else (
+                        f"gpu_unlock loaded but missing unlock log for BDF(s): {', '.join(gpu_unlock.get('missing_bdfs') or [])}."
+                        if gpu_unlock.get("loaded")
+                        else "External Zagitta/gpu-unlock DKMS build for BF16/FP16-acc32 Tensor rate on Ampere."
+                    )
+                ),
+                "command": "./frieza apply tensor-unlock",
+            }
+        )
 
-    if all_rebar:
+    if count == 0:
+        rb_status = "NOT_APPLICABLE"
+        rb_summary = "No RTX 3090 detected on this host."
+        rb_cmd = "./frieza doctor"
+    elif all_rebar:
         rb_status = "ALREADY_ACTIVE"
         rb_summary = "Full Resizable BAR1 (>= 24 GiB) active across RTX 3090 cards."
         rb_cmd = "./frieza vbios-guide"
@@ -964,6 +1007,7 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
         nvml = NVMLClient(tuple(g["index"] for g in rows if not g.get("needs_reset")))
     except Exception:
         nvml = None
+    read_pstate = 0 if p0.get("active") else 2
     try:
         for g in rows:
             bdf = g["pci_bus_id"]
@@ -981,7 +1025,7 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
             w_max = str(qd.get("pcie_width_max", "?")).lower().rstrip("x")
             g["pcie_width"] = f"x{w_cur}/x{w_max}"
             if nvml is not None and not g.get("needs_reset"):
-                go, mo, _ = nvml.read_offsets(g["index"])
+                go, mo, _ = nvml.read_offsets(g["index"], pstate=read_pstate)
                 g["gpc_offset_mhz"] = go
                 g["mem_offset_mhz"] = mo
                 g["pcie_replay_counter"] = nvml.read_pcie_replay_counter(g["index"])
