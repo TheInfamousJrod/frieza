@@ -62,8 +62,43 @@ class WizardItem:
     title: str
     status: str
     tier: str
+    group: str
     summary: str
     command_hint: str
+
+
+_GROUP_HEADERS: tuple[tuple[str, str], ...] = (
+    ("no_sudo", "NO SUDO (runs directly, no root required)"),
+    ("core_sudo", "CORE OPTIMIZATIONS (requires sudo)"),
+    ("host_advisory", "HOST ADVISORIES (detected OS settings, optional sudo fixes)"),
+    ("upstream_manual", "UPSTREAM & MANUAL GUIDES (print-only, never auto-executed)"),
+    ("optional", "OPTIONAL ENGINE HOOKS (no sudo, requires vLLM or SGLang path)"),
+)
+
+
+def _format_item_ranges(nums: list[int]) -> str:
+    """Format sorted or unsorted 1-based item numbers into compact ranges (e.g. '1-3, 5-6')."""
+    if not nums:
+        return ""
+    s = sorted(set(nums))
+    parts: list[str] = []
+    start = end = s[0]
+    for n in s[1:]:
+        if n == end + 1:
+            end = n
+        else:
+            parts.append(str(start) if start == end else f"{start}-{end}")
+            start = end = n
+    parts.append(str(start) if start == end else f"{start}-{end}")
+    return ", ".join(parts)
+
+
+def _sudo_mode_desc(mode: str) -> str:
+    if mode == "none":
+        return "never runs sudo, prints commands only"
+    if mode == "scoped":
+        return "12h scoped sudoers / asks before sudo"
+    return "asks before running sudo"
 
 
 def resolve_frieza_invocation(argv0: str | None = None) -> tuple[list[str], str]:
@@ -102,7 +137,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
 
     items: list[WizardItem] = []
 
-    def _add_opt(opt_id: str, tier: str) -> None:
+    def _add_opt(opt_id: str, tier: str, group: str) -> None:
         o = by_id.get(opt_id)
         if not o:
             return
@@ -112,17 +147,18 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 title=o["title"],
                 status=o["status"],
                 tier=tier,
+                group=group,
                 summary=o["summary"],
                 command_hint=o["command"],
             )
         )
 
     # 1. Zero-sudo core
-    _add_opt("p0_unlock", "no_sudo")
+    _add_opt("p0_unlock", "no_sudo", "no_sudo")
 
-    # 2. Runtime sudo core
-    _add_opt("cpu_governor", "sudo_runtime")
-    _add_opt("vf_profile", "sudo_runtime")
+    # 2. Runtime & reboot sudo core (kept contiguous)
+    _add_opt("cpu_governor", "sudo_runtime", "core_sudo")
+    _add_opt("vf_profile", "sudo_runtime", "core_sudo")
     if not p0_info.get("system_active"):
         sys_status = "ELIGIBLE_RUNTIME_SUDO" if not p0_info.get("active") else "OPTIONAL_ENGINE"
         items.append(
@@ -131,12 +167,17 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 title="CUDA P0 Memory Lock (System / Docker)",
                 status=sys_status,
                 tier="sudo_runtime",
+                group="core_sudo",
                 summary="Writes /etc/nvidia/nvidia-application-profiles-rc so Docker containers can bind-mount P0.",
                 command_hint="frieza apply p0-unlock --system --yes",
             )
         )
+    _add_opt("kernel_flags", "sudo_reboot", "core_sudo")
+    rebar_o = by_id.get("rebar")
+    if rebar_o and rebar_o.get("status") == "ELIGIBLE_REBOOT_REQUIRED":
+        _add_opt("rebar", "sudo_reboot", "core_sudo")
 
-    # 3. Detected host and environment warnings
+    # 3. Detected host and environment advisories
     pm_disabled = ha.get("persistence_mode_disabled_gpus") or []
     no_pm_flag = bool(ha.get("persistenced_no_pm_flag"))
     if pm_disabled or no_pm_flag:
@@ -150,8 +191,9 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
             WizardItem(
                 item_id="persistence_mode",
                 title="GPU Persistence Mode",
-                status="WARNING",
+                status="HOST_FIX_SUDO",
                 tier="sudo_runtime",
+                group="host_advisory",
                 summary=pm_sum,
                 command_hint="frieza apply persistence-mode --yes",
             )
@@ -170,8 +212,9 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
             WizardItem(
                 item_id="shm_hugepages",
                 title="/dev/shm Hugepages & Memlock",
-                status="WARNING",
+                status="HOST_FIX_SUDO",
                 tier="sudo_runtime",
+                group="host_advisory",
                 summary="; ".join(parts) + " for pinned IPC/UVA buffers.",
                 command_hint="frieza apply shm-hugepages --yes",
             )
@@ -183,31 +226,26 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
             WizardItem(
                 item_id="pcie_acs",
                 title="PCIe ACS Disable",
-                status="WARNING",
+                status="HOST_FIX_REBOOT",
                 tier="sudo_reboot",
+                group="host_advisory",
                 summary=f"{len(acs_ports)} PCIe bridge port(s) report ACS enabled; disabling can improve P2P routing.",
                 command_hint="frieza apply pcie-acs --yes",
             )
         )
 
-    # 4. Reboot-required Frieza-managed
-    _add_opt("kernel_flags", "sudo_reboot")
-    rebar_o = by_id.get("rebar")
-    if rebar_o and rebar_o.get("status") == "ELIGIBLE_REBOOT_REQUIRED":
-        _add_opt("rebar", "sudo_reboot")
-
-    # 5. External upstream builds & manual steps (print-only)
+    # 4. External upstream builds & manual steps (print-only)
     p2p_o = by_id.get("p2p_driver")
     if p2p_o:
         p2p_tier = "manual" if p2p_o.get("status") == "WARNING_SMALL_BAR1_HANG_RISK" else "upstream"
-        _add_opt("p2p_driver", p2p_tier)
-    _add_opt("tensor_unlock", "upstream")
+        _add_opt("p2p_driver", p2p_tier, "upstream_manual")
+    _add_opt("tensor_unlock", "upstream", "upstream_manual")
     if rebar_o and rebar_o.get("status") == "MANUAL_BIOS_OR_VBIOS":
-        _add_opt("rebar", "manual")
-    _add_opt("bios_checklist", "manual")
+        _add_opt("rebar", "manual", "upstream_manual")
+    _add_opt("bios_checklist", "manual", "upstream_manual")
 
-    # 6. Optional zero-sudo engine communicator
-    _add_opt("comm_patch", "optional_comm")
+    # 5. Optional zero-sudo engine communicator
+    _add_opt("comm_patch", "optional_comm", "optional")
 
     return items, active
 
@@ -638,6 +676,36 @@ class WizardSession:
             self.sudo_mode = "scoped"
             print(self.ui.card("SCOPED SUDOERS SNIPPET", _scoped_sudo_snippet().rstrip().splitlines(), accent="cyan"))
 
+    def _run_batch(self, selected: list[WizardItem], probe: dict[str, Any], label: str) -> dict[str, Any]:
+        ui = self.ui
+        before_done, before_total = _count_scored(probe)
+        changed = 0
+        manual_commands: list[str] = []
+        for idx, it in enumerate(selected, start=1):
+            print(ui.card(f"{label.upper()} {idx}/{len(selected)}: {it.title.upper()}", [f"{ui.status_pill(it.status)}  {it.summary}"], accent="border"))
+            print()
+            if self._run_item(it, probe, manual_commands):
+                changed += 1
+            print()
+        if changed > 0:
+            probe = self._probe()
+            after_done, after_total = _count_scored(probe)
+            print(
+                ui.banner_unlocked(
+                    f"{label} Complete ({changed} change{'s' if changed != 1 else ''} applied)",
+                    [
+                        f"Score: {before_done}/{before_total} -> {after_done}/{after_total}",
+                        ui.progress_bar(after_done, after_total, bar_width=24),
+                    ],
+                    badge="PROGRESS",
+                )
+            )
+            print()
+        if manual_commands:
+            self._print_manual_commands(manual_commands)
+            print()
+        return probe
+
     def run_wizard(self) -> int:
         ui = self.ui
         probe = self._probe()
@@ -645,33 +713,69 @@ class WizardSession:
             items, active = build_wizard_items(probe)
             done, total = _count_scored(probe)
             mode_tone = "green" if self.sudo_mode == "none" else "amber"
+            numbered = list(enumerate(items, start=1))
+            pill_col = max((visible_len(ui.status_pill(it.status)) for it in items), default=13) + 2
+            sum_indent = " " * (4 + pill_col)
+
             header_lines = [
                 f"{ui.c('muted', 'Score')}  {ui.progress_bar(done, total, bar_width=24)}   "
-                f"{ui.c('muted', 'Sudo:')} {ui.pill(self.sudo_mode, mode_tone)}",
-                "",
+                f"{ui.c('muted', 'Sudo policy:')} {ui.pill(self.sudo_mode, mode_tone)} "
+                f"{ui.c('muted', f'({_sudo_mode_desc(self.sudo_mode)})')}",
             ]
             if not items:
+                header_lines.append("")
                 header_lines.append(ui.c("green", f"{ui.g.check} All core optimizations and host checks are active."))
             else:
-                for idx, it in enumerate(items, start=1):
-                    pill = ui.status_pill(it.status)
-                    pad = " " * max(1, 15 - visible_len(pill))
-                    num = ui.bold(f"{idx:>2}")
-                    header_lines.append(f"{num}  {pill}{pad}{ui.bold(it.title)}")
-                    header_lines.append(f"                   {ui.c('muted', it.summary)}")
+                for grp_key, grp_title in _GROUP_HEADERS:
+                    grp_items = [(i, it) for i, it in numbered if it.group == grp_key]
+                    if not grp_items:
+                        continue
+                    header_lines.append("")
+                    header_lines.append(ui.c("cyan", grp_title))
+                    for idx, it in grp_items:
+                        pill = ui.status_pill(it.status)
+                        pad = " " * max(1, pill_col - visible_len(pill))
+                        num = ui.bold(f"{idx:>2}")
+                        header_lines.append(f"{num}  {pill}{pad}{ui.bold(it.title)}")
+                        header_lines.append(f"{sum_indent}{ui.c('muted', it.summary)}")
             if active:
                 header_lines.append("")
                 names = ", ".join(o["title"] for o in active)
                 header_lines.append(f"{ui.pill(f'{ui.g.check} ACTIVE', 'green')}  {ui.c('muted', names)}")
 
+            no_sudo_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "optional")]
+            core_sudo_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "core_sudo", "upstream_manual")]
+            all_batch = numbered
+
+            action_lines: list[str] = []
+            valid_keys: list[str] = []
+            if no_sudo_batch:
+                r_ns = _format_item_ranges([i for i, _ in no_sudo_batch])
+                action_lines.append(f"{ui.bold('n')}    Apply no-sudo items only (items: {r_ns})")
+                valid_keys.append("n")
+            if core_sudo_batch:
+                r_cs = _format_item_ranges([i for i, _ in core_sudo_batch])
+                action_lines.append(f"{ui.bold('c')}    Apply core optimizations: no-sudo + sudo (items: {r_cs})")
+                valid_keys.append("c")
+            if all_batch:
+                r_all = _format_item_ranges([i for i, _ in all_batch])
+                action_lines.append(f"{ui.bold('a')}    Apply all: core + sudo + host advisories + optional (items: {r_all})")
+                valid_keys.append("a")
+                item_label = "1" if len(items) == 1 else f"1-{len(items)}"
+                lbl_pad = " " * max(1, 5 - len(item_label))
+                action_lines.append(f"{ui.bold(item_label)}{lbl_pad}Run a single item by number")
+                valid_keys.append(item_label)
+            action_lines.append(f"{ui.bold('s')}    Change sudo policy (prompt = ask / none = print-only / scoped = 12h snippet)")
+            action_lines.append(f"{ui.bold('d')}    Refresh scan   {ui.c('muted', '|')}   {ui.bold('b')}  Back to main menu")
+            valid_keys.extend(["s", "d", "b"])
+
             print(ui.hero("Guided Optimizer Wizard", "Preview, apply zero-sudo changes in-process, or run/copy sudo commands", meta_right=f"v{__version__}"))
             print()
             print(ui.card("OPTIMIZATION STEPS", header_lines, accent="cyan"))
+            print()
+            print(ui.card("WIZARD ACTIONS", action_lines, accent="border"))
 
-            if items:
-                prompt = f"\nWizard: [a] Guided step-through  [1-{len(items)}] Run item  [d] Refresh  [s] Sudo mode  [b] Back: "
-            else:
-                prompt = "\nWizard: [d] Refresh  [s] Sudo mode  [b] Back: "
+            prompt = f"\nSelect action [{', '.join(valid_keys)}]: "
             raw = self._ask(prompt, default="b")
             if raw is None:
                 return 0
@@ -686,33 +790,14 @@ class WizardSession:
                 self._switch_sudo_mode()
                 print()
                 continue
-            if low == "a" and items:
-                before_done, before_total = _count_scored(probe)
-                changed = 0
-                manual_commands: list[str] = []
-                for idx, it in enumerate(items, start=1):
-                    print(ui.card(f"STEP {idx}/{len(items)}: {it.title.upper()}", [f"{ui.status_pill(it.status)}  {it.summary}"], accent="border"))
-                    print()
-                    if self._run_item(it, probe, manual_commands):
-                        changed += 1
-                    print()
-                if changed > 0:
-                    probe = self._probe()
-                    after_done, after_total = _count_scored(probe)
-                    print(
-                        ui.banner_unlocked(
-                            f"Guided Pass Complete ({changed} change{'s' if changed != 1 else ''} applied)",
-                            [
-                                f"Score: {before_done}/{before_total} -> {after_done}/{after_total}",
-                                ui.progress_bar(after_done, after_total, bar_width=24),
-                            ],
-                            badge="PROGRESS",
-                        )
-                    )
-                    print()
-                if manual_commands:
-                    self._print_manual_commands(manual_commands)
-                    print()
+            if low == "n" and no_sudo_batch:
+                probe = self._run_batch([it for _, it in no_sudo_batch], probe, "No-Sudo Pass")
+                continue
+            if low == "c" and core_sudo_batch:
+                probe = self._run_batch([it for _, it in core_sudo_batch], probe, "Core Pass")
+                continue
+            if low == "a" and all_batch:
+                probe = self._run_batch([it for _, it in all_batch], probe, "Full Pass")
                 continue
             if low.isdigit():
                 num = int(low)
@@ -980,7 +1065,7 @@ class WizardSession:
         ui = self.ui
         while True:
             priv = "root" if self.is_root_fn() else "user"
-            meta = f"v{__version__} {ui.g.dot} sudo: {self.sudo_mode} {ui.g.dot} {priv}"
+            meta = f"v{__version__} {ui.g.dot} sudo policy: {self.sudo_mode} {ui.g.dot} {priv}"
             print(ui.hero("RTX 3090 Optimization Suite", "Interactive console & guided optimizer", meta_right=meta))
             print()
             options = [
@@ -993,7 +1078,7 @@ class WizardSession:
                 f"{ui.bold('7')}  Benchmark, V/F tune & 30-min thermal soak (bench / tune / soak)",
                 f"{ui.bold('8')}  Snapshot & shareable before/after card (SVG + PNG)",
                 f"{ui.bold('9')}  Read-only VBIOS & BIOS checklist (frieza vbios-guide)",
-                f"{ui.bold('s')}  Sudo privilege mode [current: {self.sudo_mode}] (prompt / none / scoped)",
+                f"{ui.bold('s')}  Change sudo policy [current: {self.sudo_mode} - {_sudo_mode_desc(self.sudo_mode)}]",
                 f"{ui.bold('q')}  Quit",
             ]
             print(ui.card("MENU", options, accent="border"))

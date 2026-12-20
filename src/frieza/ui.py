@@ -346,6 +346,10 @@ class UI:
             return self.pill(f"{g.check} PASS", "green")
         if category == "UNLOCKED":
             return self.pill(f"{g.check} UNLOCKED", "green")
+        if category == "HOST_FIX_SUDO":
+            return self.pill(f"! FIX {g.dot} SUDO", "amber")
+        if category == "HOST_FIX_REBOOT":
+            return self.pill(f"{g.refresh} FIX {g.dot} REBOOT", "amber")
         if category == "WARNING_SMALL_BAR1_HANG_RISK":
             return self.pill("! WARNING", "amber")
         if category == "WARNING":

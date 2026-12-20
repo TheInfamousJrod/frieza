@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from frieza.cli import main
 from frieza.ui import UI
-from frieza.wizard import WizardSession, build_wizard_items, resolve_frieza_invocation
+from frieza.wizard import WizardSession, _format_item_ranges, build_wizard_items, resolve_frieza_invocation
 
 
 def _make_probe(
@@ -227,12 +227,130 @@ class TestWizard(unittest.TestCase):
             ],
         )
         self.assertEqual(items[0].tier, "no_sudo")
+        self.assertEqual(items[0].group, "no_sudo")
         self.assertEqual(items[1].tier, "sudo_runtime")
+        self.assertEqual(items[1].group, "core_sudo")
+        self.assertEqual(items[4].group, "host_advisory")
+        self.assertEqual(items[4].status, "HOST_FIX_SUDO")
+        self.assertEqual(items[5].status, "HOST_FIX_SUDO")
         self.assertEqual(items[6].tier, "sudo_reboot")
+        self.assertEqual(items[6].group, "host_advisory")
+        self.assertEqual(items[6].status, "HOST_FIX_REBOOT")
         self.assertEqual(items[7].tier, "optional_comm")
+        self.assertEqual(items[7].group, "optional")
         active_ids = [a["id"] for a in active]
         self.assertIn("kernel_flags", active_ids)
         self.assertIn("rebar", active_ids)
+
+        # Verify reboot kernel_flags lands in core_sudo before host_advisory
+        probe_kf = _make_probe(p0_active=False, p0_system_active=False, with_warnings=True, with_upstream_manual=False)
+        for o in probe_kf["optimizations"]:
+            if o["id"] == "kernel_flags":
+                o["status"] = "ELIGIBLE_REBOOT_REQUIRED"
+        items_kf, _ = build_wizard_items(probe_kf)
+        kf_ids = [i.item_id for i in items_kf]
+        self.assertLess(kf_ids.index("kernel_flags"), kf_ids.index("persistence_mode"))
+        self.assertEqual(items_kf[kf_ids.index("kernel_flags")].group, "core_sudo")
+
+    def test_tiered_batch_actions_n_c_a_and_range_formatting(self):
+        self.assertEqual(_format_item_ranges([1]), "1")
+        self.assertEqual(_format_item_ranges([1, 2, 3, 4]), "1-4")
+        self.assertEqual(_format_item_ranges([1, 7]), "1, 7")
+        self.assertEqual(_format_item_ranges([1, 2, 4, 5, 6]), "1-2, 4-6")
+
+        probe = _make_probe(p0_active=False, p0_system_active=False, with_warnings=True, with_upstream_manual=False)
+        calls: list[str] = []
+        runner_calls: list[list[str]] = []
+
+        def fake_p0(system=False, dry_run=True, revert=False):
+            if not dry_run:
+                calls.append("p0_sys" if system else "p0_user")
+            return {"status": "dry-run" if dry_run else "unlocked", "target": "rc", "notes": []}
+
+        # 1) 'n' runs only no_sudo + optional (p0_unlock + comm_patch), never touches sudo items or runner_fn
+        buf_n = io.StringIO()
+        sess_n = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["n", "y", "n", "b"]),
+            runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with (
+            patch("frieza.wizard.apply_p0_unlock", side_effect=fake_p0),
+            patch("frieza.wizard.apply_cpu_governor", side_effect=AssertionError("should not run")),
+            patch("frieza.wizard.apply_persistence_mode", side_effect=AssertionError("should not run")),
+            patch("frieza.wizard.apply_host_shm_memlock", side_effect=AssertionError("should not run")),
+            redirect_stdout(buf_n),
+        ):
+            sess_n.run_wizard()
+        self.assertEqual(calls, ["p0_user"])
+        self.assertEqual(runner_calls, [])
+        out_n = buf_n.getvalue()
+        self.assertIn("HOST ADVISORIES", out_n)
+        self.assertIn("WIZARD ACTIONS", out_n)
+        self.assertIn("Sudo policy:", out_n)
+        self.assertIn("Apply no-sudo items only (items: 1, 8)", out_n)
+        self.assertIn("Apply core optimizations: no-sudo + sudo (items: 1-4)", out_n)
+        self.assertIn("Apply all: core + sudo + host advisories + optional (items: 1-8)", out_n)
+        self.assertIn("NO-SUDO PASS 1/2", out_n)
+        self.assertIn("NO-SUDO PASS 2/2", out_n)
+
+        # 2) 'c' runs core (p0_unlock, cpu_governor, vf_profile, p0_unlock_system), skips host advisories & comm
+        calls.clear()
+        buf_c = io.StringIO()
+        sess_c = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["c", "y", "n", "s", "balanced", "", "", "s", "s", "b"]),
+            runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with (
+            patch("frieza.wizard.apply_p0_unlock", side_effect=fake_p0),
+            patch("frieza.wizard.apply_cpu_governor", return_value={"status": "dry-run", "preview": "perf"}),
+            patch("frieza.wizard.detect_p0_active", return_value=True),
+            patch("frieza.wizard.auto_detect_3090_indices", return_value=(0, 5)),
+            patch("frieza.wizard.collect_profile_status", side_effect=_fake_profile_status),
+            patch("frieza.wizard.apply_persistence_mode", side_effect=AssertionError("should not run")),
+            patch("frieza.wizard.apply_host_shm_memlock", side_effect=AssertionError("should not run")),
+            redirect_stdout(buf_c),
+        ):
+            sess_c.run_wizard()
+        self.assertEqual(calls, ["p0_user"])
+        self.assertIn("CORE PASS 1/4", buf_c.getvalue())
+        self.assertIn("CORE PASS 4/4", buf_c.getvalue())
+        self.assertNotIn("GPU PERSISTENCE MODE", buf_c.getvalue().split("WIZARD ACTIONS")[1])
+
+        # 3) 'a' steps through all 8 items including host advisories
+        calls.clear()
+        buf_a = io.StringIO()
+        # p0(n), cpu_gov(n,s), vf(balanced,'','',s), p0_sys(s), pm(n,s), shm(s), acs(s), comm(n), b
+        sess_a = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["a", "n", "n", "s", "balanced", "", "", "s", "s", "n", "s", "s", "s", "n", "b"]),
+            runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with (
+            patch("frieza.wizard.apply_p0_unlock", side_effect=fake_p0),
+            patch("frieza.wizard.apply_cpu_governor", return_value={"status": "dry-run", "preview": "perf"}),
+            patch("frieza.wizard.detect_p0_active", return_value=True),
+            patch("frieza.wizard.auto_detect_3090_indices", return_value=(0, 5)),
+            patch("frieza.wizard.collect_profile_status", side_effect=_fake_profile_status),
+            patch("frieza.wizard.apply_persistence_mode", return_value={"status": "dry-run", "preview": "pm"}),
+            patch("frieza.wizard.apply_host_shm_memlock", return_value={"status": "dry-run", "preview": "shm"}),
+            patch("frieza.wizard.apply_pcie_acs_disable", return_value={"status": "dry-run", "preview": "acs"}),
+            redirect_stdout(buf_a),
+        ):
+            sess_a.run_wizard()
+        self.assertIn("FULL PASS 5/8: GPU PERSISTENCE MODE", buf_a.getvalue())
+        self.assertIn("FULL PASS 6/8: /DEV/SHM HUGEPAGES & MEMLOCK", buf_a.getvalue())
+        self.assertIn("FULL PASS 8/8", buf_a.getvalue())
 
     def test_zero_sudo_p0_unlock_in_process_confirm_and_decline(self):
         calls: list[tuple[bool, bool]] = []
