@@ -927,7 +927,7 @@ class WizardSession:
                     hv = hum.get("version")
                     hmin = hum.get("min_recommended")
                     lines.append(
-                        f"      {self.ui.c('amber', f'humming-kernels {hv} (< {hmin}); consider upgrading.')}"
+                        f"      {self.ui.c('amber', f'humming-kernels {hv} (< {hmin}); separate pip package for W4A16 (not updated by comm patch).')}"
                     )
             if containers:
                 cnames = ", ".join(f"{c['name']} ({c['engine']})" for c in containers[:4])

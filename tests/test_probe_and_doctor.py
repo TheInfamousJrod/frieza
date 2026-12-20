@@ -198,6 +198,14 @@ class TestProbeAndDoctor(unittest.TestCase):
             res2 = audit_host_env([], env={}, mounts_text="", persistenced_args="", numa_balancing_text="0", memlock_kib="unlimited", humming_info=info2)
             self.assertFalse(any("humming-kernels" in w for w in res2["warnings"]))
 
+            hv.write_text('__version__ = "0.0.0"\n', encoding="utf-8")
+            info0 = detect_humming_version(vllm_dir)
+            self.assertTrue(info0["installed"])
+            self.assertTrue(info0["source_build"])
+            self.assertFalse(info0["needs_upgrade"])
+            res0 = audit_host_env([], env={}, mounts_text="", persistenced_args="", numa_balancing_text="0", memlock_kib="unlimited", humming_info=info0)
+            self.assertFalse(any("humming-kernels" in w for w in res0["warnings"]))
+
     def test_memlock_configured_on_disk_and_relogin_note(self):
         import tempfile
         from frieza.probe import _memlock_configured_on_disk

@@ -347,10 +347,12 @@ def detect_humming_version(target_vllm_dir: Path | None = None) -> dict[str, Any
                 continue
 
     parsed = _parse_humming_tuple(ver) if ver else None
-    needs_upgrade = parsed is not None and parsed < min_tup
+    source_build = parsed == (0, 0, 0, 0)
+    needs_upgrade = parsed is not None and not source_build and parsed < min_tup
     return {
         "installed": ver is not None,
         "version": ver,
+        "source_build": source_build,
         "needs_upgrade": needs_upgrade,
         "min_recommended": min_rec,
     }
