@@ -60,7 +60,7 @@ Frieza includes reversible, fail-closed communicator hooks for both **vLLM** and
 - **Bridgeless PCIe-only rigs benefit too:** `PCIE_COMM` requires zero NVLink bridges and zero PCIe P2P. It uses 2 MiB-aligned pinned `/dev/shm` (`MADV_HUGEPAGE`) plus pipelined Copy-Engine DMA with zero-copy `out=` AllGather to accelerate small-message decode over stock NCCL on PCIe-only multi-GPU boxes.
 
 Prerequisites & environment notes:
-- Run `./frieza env --engine <vllm|sglang> --tp <N>` to print exact recommended exports. Always set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and place NVLink-paired GPUs adjacent in `CUDA_VISIBLE_DEVICES` (for example `0,5,7,8` for `TP4` or `0,5,1,6,7,8` for `TP6`).
+- Run `./frieza env --engine <vllm|sglang> --tp <N>` to print exact recommended exports. Always set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and place NVLink-paired GPUs adjacent in `CUDA_VISIBLE_DEVICES` (for example `0,1,2,3` for `TP4` or `0,1,2,3,4,5` for `TP6`).
 - Avoid `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on `TP >= 2` (it can interfere with CUDA IPC/P2P graphs), and do not set `CUDA_DEVICE_MAX_CONNECTIONS=1` when using Copy-Engine DMA overlap.
 - First run compiles the CUDA extension inline; ensure `nvcc` and `ninja` are available on `PATH`.
 - Inside Docker containers, run `./frieza docker-args --tp <N>` for the matching `--ipc=host`, `--ulimit memlock=-1:-1`, `NCCL_P2P_LEVEL=SYS`, and read-only P0 profile bind-mount flags.

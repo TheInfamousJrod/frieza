@@ -101,8 +101,17 @@ class TestSoakAndUnlocks(unittest.TestCase):
         self.assertIn("replay", msg_rp)
 
     def test_new_host_unlock_dry_runs_and_cpu_dma_guard(self):
+        from frieza.unlocks import apply_p0_unlock
+
         self.assertEqual(apply_persistence_mode(dry_run=True, persist=True)["status"], "dry-run")
-        self.assertIn("huge=within_size", apply_host_shm_memlock(dry_run=True)["preview"])
+        shm_prev = apply_host_shm_memlock(dry_run=True)
+        self.assertIn("huge=within_size", shm_prev["preview"])
+        self.assertTrue(any("new SSH/login sessions" in n for n in shm_prev["notes"]))
+        p0_sys = apply_p0_unlock(system=True, dry_run=True)
+        self.assertFalse(any("apply p0-unlock --system --yes" in n for n in p0_sys["notes"]))
+        self.assertTrue(any("bind-mount" in n for n in p0_sys["notes"]))
+        p0_usr = apply_p0_unlock(system=False, dry_run=True)
+        self.assertTrue(any("apply p0-unlock --system --yes" in n for n in p0_usr["notes"]))
         acs = apply_pcie_acs_disable(dry_run=True)
         self.assertIn(acs["status"], ("dry-run", "skipped_vm"))
         ro = apply_pcie_relaxed_ordering(dry_run=True)

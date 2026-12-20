@@ -95,10 +95,15 @@ def apply_p0_unlock(system: bool = False, dry_run: bool = True, revert: bool = F
         if system
         else (resolve_user_home() / ".nv/nvidia-application-profiles-rc")
     )
+    docker_note = (
+        "For Docker workloads, bind-mount this file read-only: -v /etc/nvidia/nvidia-application-profiles-rc:/etc/nvidia/nvidia-application-profiles-rc:ro"
+        if system
+        else "For Docker workloads, apply the system profile (`sudo frieza apply p0-unlock --system --yes`), then bind-mount: -v /etc/nvidia/nvidia-application-profiles-rc:/etc/nvidia/nvidia-application-profiles-rc:ro"
+    )
     notes = [
         "CUDA P0 lifts memory base clock from P2 (9,501 MHz) to P0 (9,751 MHz) = +250 MHz real (+500 MHz effective).",
         "Reduce any existing P2 memory offset by 500 MHz before applying P0 (e.g., +2200 P2 -> +1700 P0).",
-        "For Docker workloads, run `sudo ./frieza apply p0-unlock --system --yes` first, then bind-mount: -v /etc/nvidia/nvidia-application-profiles-rc:/etc/nvidia/nvidia-application-profiles-rc:ro",
+        docker_note,
     ]
     if revert:
         if system and not dry_run and not is_root():
@@ -438,6 +443,7 @@ def apply_host_shm_memlock(dry_run: bool = True, revert: bool = False) -> dict[s
         "Remounting /dev/shm with huge=within_size reduces TLB misses for pinned host IPC buffers (MADV_COLLAPSE/THP).",
         "Persist across reboots by adding `huge=within_size` to the /dev/shm line in /etc/fstab.",
         "memlock=unlimited prevents pinned UVA/SHM table allocation failures on large multi-GPU setups.",
+        "Note: /etc/security/limits.d/ memlock changes take effect in new SSH/login sessions (your current shell keeps its old ulimit -l until you reconnect).",
     ]
     if dry_run:
         return {

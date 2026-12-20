@@ -22,7 +22,7 @@ Keep `gpu_unlock` strictly before `nvidia`, `nvidia_modeset`, `nvidia_uvm`, and 
 
 ## `SW_PWR_CAP` bouncing and high VRAM junction temperatures
 
-If a card spends most of a soak hitting `SW_PWR_CAP` while running warm on GDDR6X junction, clamp its upper graphics clock (`--cap 1950` for Main or `--worker-cap 1830` for Worker). Clamping prevents voltage-curve spikes at the power ceiling without materially reducing decode speed.
+If a card spends most of a soak hitting `SW_PWR_CAP` while running warm on GDDR6X junction, clamp its upper graphics clock (`--cap 1950` for primary GPUs or `--worker-cap 1830` for a lower-power secondary group). Clamping prevents voltage-curve spikes at the power ceiling without materially reducing decode speed.
 
 ## `[GPU requires reset]` in `nvidia-smi`
 

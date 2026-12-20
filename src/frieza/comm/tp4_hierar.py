@@ -938,7 +938,7 @@ class TP4HierAllReduce:
         if rank == 0 and self.pair_is_nvlink is False:
             print(
                 "[frieza] TP4 pair (0,1) does not share a physical NVLink bridge; "
-                "set CUDA_DEVICE_ORDER=PCI_BUS_ID and list NVLink pairs adjacent (e.g. 0,5,7,8).",
+                "set CUDA_DEVICE_ORDER=PCI_BUS_ID and list NVLink pairs adjacent (e.g. 0,1,2,3).",
                 flush=True,
             )
         if self.has_pair_p2p:

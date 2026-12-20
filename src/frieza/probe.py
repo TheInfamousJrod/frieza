@@ -1,6 +1,7 @@
 """Read-only RTX 3090 hardware, topology, driver, and eligibility auditor."""
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -349,6 +350,159 @@ def detect_humming_version(target_vllm_dir: Path | None = None) -> dict[str, Any
     }
 
 
+def _memlock_configured_on_disk(
+    limits_dir: Path = Path("/etc/security/limits.d"),
+    limits_conf: Path = Path("/etc/security/limits.conf"),
+) -> bool:
+    """Return True if '* soft/hard/- memlock unlimited' is configured on disk."""
+    candidates: list[Path] = []
+    try:
+        if limits_dir.is_dir():
+            candidates.extend(sorted(limits_dir.glob("*.conf")))
+    except OSError:
+        pass
+    try:
+        if limits_conf.is_file():
+            candidates.append(limits_conf)
+    except OSError:
+        pass
+    for p in candidates:
+        txt = _read_text(p)
+        for ln in txt.splitlines():
+            line = ln.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if (
+                len(parts) >= 4
+                and parts[0] == "*"
+                and parts[1] in ("soft", "hard", "-")
+                and parts[2] == "memlock"
+                and parts[3].lower() == "unlimited"
+            ):
+                return True
+    return False
+
+
+def detect_inference_engines(
+    search_roots: list[Path] | None = None,
+    check_docker: bool = True,
+) -> dict[str, Any]:
+    """Read-only bounded scan for host vLLM/SGLang packages and Docker containers."""
+    specs = {
+        "vllm": Path("distributed/device_communicators/cuda_communicator.py"),
+        "sglang": Path("srt/distributed/parallel_state.py"),
+    }
+    marker = "# >>> frieza-comm"
+    seen: set[Path] = set()
+    installs: list[dict[str, Any]] = []
+
+    def _record(eng: str, pkg_dir: Path, source: str) -> None:
+        anchor = pkg_dir / specs[eng]
+        try:
+            if not anchor.is_file():
+                return
+            resolved = pkg_dir.resolve()
+        except OSError:
+            return
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        patched = marker in _read_text(anchor)
+        humming = detect_humming_version(resolved) if eng == "vllm" else None
+        installs.append(
+            {
+                "engine": eng,
+                "path": str(resolved),
+                "patched": patched,
+                "humming": humming,
+                "source": source,
+            }
+        )
+
+    roots = search_roots if search_roots is not None else [resolve_user_home(), Path("/opt")]
+    for eng in ("vllm", "sglang"):
+        # 1. Active Python (only when using default system roots)
+        if search_roots is None:
+            try:
+                sp = importlib.util.find_spec(eng)
+                if sp and sp.submodule_search_locations:
+                    for loc in sp.submodule_search_locations:
+                        _record(eng, Path(loc), "active python")
+            except Exception:
+                pass
+            # 2. Executable on PATH
+            exe = shutil.which(eng)
+            if exe:
+                try:
+                    bin_dir = Path(exe).resolve().parent
+                    for cand in bin_dir.parent.glob(f"lib/python*/site-packages/{eng}"):
+                        _record(eng, cand, "PATH")
+                except OSError:
+                    pass
+            # 3. Active VIRTUAL_ENV / CONDA_PREFIX
+            for env_key, src_lbl in (("VIRTUAL_ENV", "venv"), ("CONDA_PREFIX", "conda")):
+                base = os.environ.get(env_key, "")
+                if base:
+                    try:
+                        for cand in Path(base).glob(f"lib/python*/site-packages/{eng}"):
+                            _record(eng, cand, src_lbl)
+                    except OSError:
+                        pass
+
+        # 4. Bounded scan of common venv/conda layouts under search_roots
+        patterns = (
+            f"*venv*/lib/python*/site-packages/{eng}",
+            f".*venv*/lib/python*/site-packages/{eng}",
+            f"*/*venv*/lib/python*/site-packages/{eng}",
+            f"*/.*venv*/lib/python*/site-packages/{eng}",
+            f"miniconda*/envs/*/lib/python*/site-packages/{eng}",
+            f"anaconda*/envs/*/lib/python*/site-packages/{eng}",
+            f"mambaforge/envs/*/lib/python*/site-packages/{eng}",
+            f"miniforge*/envs/*/lib/python*/site-packages/{eng}",
+        )
+        for root in roots:
+            try:
+                if not root.exists():
+                    continue
+            except OSError:
+                continue
+            for pat in patterns:
+                try:
+                    for cand in sorted(root.glob(pat)):
+                        _record(eng, cand, "venv/conda")
+                except OSError:
+                    continue
+
+    containers: list[dict[str, str]] = []
+    if check_docker and shutil.which("docker"):
+        try:
+            rp = subprocess.run(
+                ["docker", "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Command}}"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if rp.returncode == 0 and rp.stdout:
+                for ln in rp.stdout.splitlines():
+                    parts = ln.split("\t", 2)
+                    if len(parts) < 2:
+                        continue
+                    name = parts[0].strip()
+                    image = parts[1].strip()
+                    cmd = parts[2].strip() if len(parts) > 2 else ""
+                    hay = f"{image} {cmd}".lower()
+                    for eng in ("vllm", "sglang"):
+                        if eng in hay:
+                            containers.append({"name": name, "image": image, "engine": eng})
+                            break
+        except Exception:
+            pass
+
+    return {"installs": installs, "docker_containers": containers}
+
+
 def audit_host_env(
     gpus: list[dict[str, Any]],
     env: dict[str, str] | None = None,
@@ -357,11 +511,13 @@ def audit_host_env(
     numa_balancing_text: str | None = None,
     memlock_kib: int | str | None = None,
     humming_info: dict[str, Any] | None = None,
+    memlock_configured: bool | None = None,
 ) -> dict[str, Any]:
     """Read-only audit of persistence mode, /dev/shm, memlock, IOMMU, NUMA, PCIe link, and env vars."""
     e = env if env is not None else dict(os.environ)
     g3090 = [g for g in gpus if g.get("is_3090")]
     warnings: list[str] = []
+    notes: list[str] = []
 
     # Persistence mode check
     pm_disabled = [g["index"] for g in gpus if str(g.get("persistence_mode") or "").lower() == "disabled"]
@@ -412,8 +568,17 @@ def audit_host_env(
             memlock_val = "unlimited" if soft == resource.RLIM_INFINITY else int(soft // 1024)
         except Exception:
             pass
-    if isinstance(memlock_val, int) and memlock_val < 65536:
-        warnings.append(f"RLIMIT_MEMLOCK is low ({memlock_val} KiB); recommend unlimited for pinned UVA/SHM buffers.")
+    ml_cfg = memlock_configured if memlock_configured is not None else _memlock_configured_on_disk()
+    memlock_relogin_needed = False
+    if isinstance(memlock_val, int) and not isinstance(memlock_val, bool) and memlock_val < 65536:
+        if ml_cfg:
+            memlock_relogin_needed = True
+            notes.append(
+                f"RLIMIT_MEMLOCK is {memlock_val} KiB in this existing shell, but unlimited is configured in "
+                "/etc/security/limits.d/; open a new SSH/login session to pick it up."
+            )
+        else:
+            warnings.append(f"RLIMIT_MEMLOCK is low ({memlock_val} KiB); recommend unlimited for pinned UVA/SHM buffers.")
 
     # IOMMU group type and AER per 3090
     iommu_types: dict[str, str] = {}
@@ -484,6 +649,8 @@ def audit_host_env(
         "shm_gib": shm_gib,
         "shm_huge": shm_huge,
         "memlock_kib": memlock_val,
+        "memlock_configured": ml_cfg,
+        "memlock_relogin_needed": memlock_relogin_needed,
         "iommu_types": iommu_types,
         "aer": aer,
         "numa_nodes": numa_nodes,
@@ -492,6 +659,7 @@ def audit_host_env(
         "acs_enabled_ports": acs_enabled_ports,
         "humming": h_info,
         "warnings": warnings,
+        "notes": notes,
     }
 
 
@@ -643,7 +811,7 @@ def build_eligibility_matrix(
                 "id": "vf_profile",
                 "title": "V/F Undervolt + Power Cap",
                 "status": "ELIGIBLE_RUNTIME_SUDO",
-                "summary": "Tune per-GPU GPC offset, P0-safe GDDR6X offset, and SW_PWR_CAP clamp, then verify with a 30-min soak.",
+                "summary": "Tune per-GPU GPC offset, P0-safe GDDR6X offset, and power limit/clock ceiling, then verify with a 30-min soak.",
                 "command": "frieza tune && frieza soak --standalone",
             }
         )

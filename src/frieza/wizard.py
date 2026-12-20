@@ -14,7 +14,7 @@ from frieza import __version__
 from frieza.comm.patch_sglang import patch_sglang
 from frieza.comm.patch_vllm import patch_vllm
 from frieza.nvml import NVMLClient
-from frieza.probe import detect_humming_version, run_probe
+from frieza.probe import detect_humming_version, detect_inference_engines, run_probe
 from frieza.profiles import (
     apply_group,
     auto_detect_3090_indices,
@@ -294,11 +294,12 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
     shm_huge = ha.get("shm_huge")
     memlock_val = ha.get("memlock_kib")
     low_memlock = isinstance(memlock_val, int) and not isinstance(memlock_val, bool) and memlock_val < 65536
-    if shm_huge == "never" or low_memlock:
+    memlock_needs_fix = low_memlock and not bool(ha.get("memlock_configured"))
+    if shm_huge == "never" or memlock_needs_fix:
         parts: list[str] = []
         if shm_huge == "never":
             parts.append("/dev/shm lacks huge=within_size")
-        if low_memlock:
+        if memlock_needs_fix:
             parts.append(f"RLIMIT_MEMLOCK is {memlock_val} KiB (recommend unlimited)")
         shm_sum = "; ".join(parts) + " for pinned IPC/UVA buffers."
         what, impact = _describe_item("shm_hugepages", "HOST_FIX_SUDO", shm_sum)
@@ -379,6 +380,7 @@ class WizardSession:
         runner_fn: Callable[[list[str]], Any] = _default_run_cmd,
         probe_fn: Callable[..., dict[str, Any]] = run_probe,
         is_root_fn: Callable[[], bool] = is_root,
+        detect_engines_fn: Callable[..., dict[str, Any]] = detect_inference_engines,
     ) -> None:
         self.ui = ui
         self.sudo_mode = sudo_mode if sudo_mode in ("none", "prompt", "scoped") else "prompt"
@@ -390,6 +392,7 @@ class WizardSession:
         self.runner_fn = runner_fn
         self.probe_fn = probe_fn
         self.is_root_fn = is_root_fn
+        self.detect_engines_fn = detect_engines_fn
 
     def _probe(self) -> dict[str, Any]:
         return self.probe_fn(gddr6x_bin=self.gddr6x_bin)
@@ -497,11 +500,24 @@ class WizardSession:
     def _interactive_profile_apply(self, manual_commands: list[str]) -> bool:
         from frieza.cli import _render_profile_status
 
+        auto_g = auto_detect_3090_indices()
+        default_main = ",".join(str(g) for g in auto_g)
+        if not default_main:
+            self._print_error("No RTX 3090 GPUs detected on this host.")
+            return False
+
         p0 = detect_p0_active()
         profs = build_profiles(p0)
         mode_s = "P0 unlocked (<= +1700 MHz default)" if p0 else "P2 legacy (<= +2200 MHz default)"
         plist = [f"  {self.ui.bold(k)}{' ' * max(2, 10 - len(k))}{v.description}" for k, v in profs.items()]
-        print(self.ui.card("PROFILE SELECTION", [f"Detected memory mode: {mode_s}", "", *plist], accent="cyan"))
+        card_lines = [
+            f"Detected memory mode : {mode_s}",
+            f"Detected RTX 3090s   : {len(auto_g)}x (GPUs {default_main})",
+            self.ui.c("muted", "Format: Power limit, +core offset (undervolt), core ceiling (thermal cap), +mem offset (GDDR6X BW)."),
+            "",
+            *plist,
+        ]
+        print(self.ui.card("PROFILE SELECTION", card_lines, accent="cyan"))
         prof_name = self._ask("\nProfile [balanced]: ", default="balanced")
         if prof_name is None:
             return False
@@ -510,26 +526,39 @@ class WizardSession:
             self._print_error(f"Unknown profile '{prof_name}'. Choose one of: {', '.join(profs)}.")
             return False
 
-        auto_g = auto_detect_3090_indices()
-        default_main = ",".join(str(g) for g in auto_g)
-        if not default_main:
-            self._print_error("No RTX 3090 GPUs detected on this host.")
-            return False
-        main_raw = self._ask(f"Main GPUs [{default_main}]: ", default=default_main)
-        if main_raw is None:
-            return False
-        worker_raw = self._ask("Worker GPUs (optional, blank for none): ", default="")
-        if worker_raw is None:
-            return False
+        if len(auto_g) == 1:
+            main_gpus = auto_g
+            worker_gpus: tuple[int, ...] = ()
+        else:
+            all_ans = self._ask(f"Apply to all {len(auto_g)} detected RTX 3090s ({default_main})? [Y/n]: ", default="y")
+            if all_ans is None:
+                return False
+            if _is_yes(all_ans):
+                main_gpus = auto_g
+                worker_gpus = ()
+            else:
+                print(
+                    self.ui.c(
+                        "muted",
+                        "Optional two-tier split: Primary GPUs get the full profile cap; Secondary GPUs get a lower "
+                        "power/clock cap (e.g. 280W / 1830 MHz under balanced) for tighter cooling or a second workload.",
+                    )
+                )
+                main_raw = self._ask(f"Primary GPUs [{default_main}]: ", default=default_main)
+                if main_raw is None:
+                    return False
+                worker_raw = self._ask("Secondary (lower-power) GPUs (optional, blank for none): ", default="")
+                if worker_raw is None:
+                    return False
+                main_gpus = parse_gpu_list(main_raw)
+                worker_gpus = parse_gpu_list(worker_raw)
 
-        main_gpus = parse_gpu_list(main_raw)
-        worker_gpus = parse_gpu_list(worker_raw)
         if not main_gpus:
-            self._print_error("Main GPU list cannot be empty.")
+            self._print_error("Primary GPU list cannot be empty.")
             return False
         overlap = sorted(set(main_gpus) & set(worker_gpus))
         if overlap:
-            self._print_error(f"Main and worker GPUs must be disjoint; overlap on GPU(s) {overlap}.")
+            self._print_error(f"Primary and secondary GPUs must be disjoint; overlap on GPU(s) {overlap}.")
             return False
 
         st = collect_profile_status(main_gpus, worker_gpus, gddr6x_bin=self.gddr6x_bin)
@@ -549,9 +578,10 @@ class WizardSession:
             notes += apply_group(None, worker_gpus, w_spec, dry_run=True)
         main_csv = ",".join(str(g) for g in main_gpus)
         worker_csv = ",".join(str(g) for g in worker_gpus)
-        cli_args = ["profile", prof_name, "--main-gpus", main_csv]
         if worker_csv:
-            cli_args.extend(["--worker-gpus", worker_csv])
+            cli_args = ["profile", prof_name, "--main-gpus", main_csv, "--worker-gpus", worker_csv]
+        else:
+            cli_args = ["profile", prof_name, "--gpus", main_csv]
 
         def _apply_direct() -> None:
             all_g = tuple(sorted(set(main_gpus + worker_gpus)))
@@ -569,18 +599,7 @@ class WizardSession:
             direct_fn=_apply_direct,
         )
 
-    def _interactive_comm_flow(self, action: str = "install") -> bool:
-        eng_raw = self._ask("Engine [vllm/sglang] [vllm]: ", default="vllm")
-        if eng_raw is None:
-            return False
-        engine = eng_raw.lower()
-        if engine not in ("vllm", "sglang"):
-            self._print_error("Engine must be 'vllm' or 'sglang'.")
-            return False
-        target_raw = self._ask(f"Path to {engine} package directory (blank to cancel): ", default="")
-        if not target_raw:
-            return False
-        target_path = Path(target_raw).expanduser()
+    def _apply_single_comm(self, engine: str, target_path: Path, action: str) -> bool:
         fn = patch_vllm if engine == "vllm" else patch_sglang
         revert = action == "revert"
         preview = fn(target_path, revert=revert, dry_run=True)
@@ -617,6 +636,104 @@ class WizardSession:
                 ok_lines.append(h_adv)
             print(self.ui.banner_unlocked(f"{engine.upper()} Communicator Installed", ok_lines))
         return True
+
+    def _manual_comm_prompt(self, action: str) -> bool:
+        eng_raw = self._ask("Engine [vllm/sglang] [vllm]: ", default="vllm")
+        if eng_raw is None:
+            return False
+        engine = eng_raw.lower()
+        if engine not in ("vllm", "sglang"):
+            self._print_error("Engine must be 'vllm' or 'sglang'.")
+            return False
+        target_raw = self._ask(f"Path to {engine} package directory (blank to cancel): ", default="")
+        if not target_raw:
+            return False
+        return self._apply_single_comm(engine, Path(target_raw).expanduser(), action)
+
+    def _interactive_comm_flow(self, action: str = "install") -> bool:
+        detected = self.detect_engines_fn() or {}
+        installs = detected.get("installs") or []
+        containers = detected.get("docker_containers") or []
+
+        if installs:
+            lines = [self.ui.c("muted", "vLLM and SGLang patch separate packages and do not conflict."), ""]
+            for idx, inst in enumerate(installs, start=1):
+                eng_lbl = "vLLM" if inst["engine"] == "vllm" else "SGLang"
+                badge = self.ui.pill("PATCHED", "green") if inst.get("patched") else self.ui.pill("not installed", "cyan")
+                lines.append(f"{self.ui.bold(f'{idx:>2}')}  {badge}  {self.ui.bold(eng_lbl)} ({inst.get('source', 'detected')})")
+                lines.append(f"      {self.ui.c('muted', inst['path'])}")
+                hum = inst.get("humming") or {}
+                if inst["engine"] == "vllm" and hum.get("needs_upgrade") and action == "install":
+                    hv = hum.get("version")
+                    hmin = hum.get("min_recommended")
+                    lines.append(
+                        f"      {self.ui.c('amber', f'humming-kernels {hv} (< {hmin}); consider upgrading.')}"
+                    )
+            if containers:
+                cnames = ", ".join(f"{c['name']} ({c['engine']})" for c in containers[:4])
+                lines.extend(["", self.ui.c("muted", f"Docker container(s) also running: {cnames}")])
+            print(self.ui.card("DETECTED INFERENCE ENGINES", lines, accent="cyan"))
+
+            if action == "install":
+                unpatched = [i for i in installs if not i.get("patched")]
+                if unpatched:
+                    prompt = f"\nSelect: [1-{len(installs)}] Pick one  [a] Install for all unpatched  [m] Custom path  [s] Skip [s]: "
+                else:
+                    prompt = f"\nSelect: [1-{len(installs)}] Re-patch one  [m] Custom path  [s] Skip [s]: "
+                choice = self._ask(prompt, default="s")
+                if choice is None:
+                    return False
+                low = choice.lower()
+                if low == "s":
+                    return False
+                if low == "m":
+                    return self._manual_comm_prompt(action)
+                if low == "a" and unpatched:
+                    any_ok = False
+                    for inst in unpatched:
+                        print()
+                        if self._apply_single_comm(inst["engine"], Path(inst["path"]), action):
+                            any_ok = True
+                    return any_ok
+                if low.isdigit() and 1 <= int(low) <= len(installs):
+                    inst = installs[int(low) - 1]
+                    return self._apply_single_comm(inst["engine"], Path(inst["path"]), action)
+                return False
+
+            prompt = f"\nSelect: [1-{len(installs)}] Revert one  [m] Custom path  [s] Skip [s]: "
+            choice = self._ask(prompt, default="s")
+            if choice is None:
+                return False
+            low = choice.lower()
+            if low == "m":
+                return self._manual_comm_prompt(action)
+            if low.isdigit() and 1 <= int(low) <= len(installs):
+                inst = installs[int(low) - 1]
+                return self._apply_single_comm(inst["engine"], Path(inst["path"]), action)
+            return False
+
+        if containers:
+            c_summary = ", ".join(f"{c['name']} ({c['engine']})" for c in containers[:6])
+            clines = [f"Detected containerized engine(s): {c_summary}"]
+            clines.extend(
+                [
+                    "",
+                    "No host Python vLLM/SGLang packages found. Host patching applies to bare-metal Python virtualenvs;",
+                    "for Docker containers, use menu [6] Engine env & Docker flags or patch inside your image/mount.",
+                ]
+            )
+            print(self.ui.card("CONTAINERIZED ENGINES DETECTED", clines, accent="cyan"))
+        else:
+            print(
+                self.ui.c(
+                    "muted",
+                    "No host vLLM or SGLang packages detected automatically (normal if you run them in Docker or haven't installed them yet).",
+                )
+            )
+        choice = self._ask("\n[m] Enter a custom host package path  [s] Skip [s]: ", default="s")
+        if choice is not None and choice.lower() == "m":
+            return self._manual_comm_prompt(action)
+        return False
 
     def _run_item(self, item: WizardItem, probe: dict[str, Any], manual_commands: list[str]) -> bool:
         from frieza.cli import _render_apply_result, _render_upstream_guide, _render_vbios
@@ -746,9 +863,6 @@ class WizardSession:
                 return False
 
             if iid == "comm_patch":
-                ans = self._ask("Install multi-GPU communicator for vLLM or SGLang now? [y/N]: ", default="n")
-                if not _is_yes(ans):
-                    return False
                 return self._interactive_comm_flow(action="install")
 
             self._print_error(f"Unknown wizard item '{iid}'.")
@@ -854,6 +968,14 @@ class WizardSession:
                 header_lines.append("")
                 names = ", ".join(o["title"] for o in active)
                 header_lines.append(f"{ui.pill(f'{ui.g.check} ACTIVE', 'green')}  {ui.c('muted', names)}")
+            if (probe.get("host_audit") or {}).get("memlock_relogin_needed"):
+                header_lines.append("")
+                header_lines.append(
+                    ui.c(
+                        "muted",
+                        "Note: memlock=unlimited is configured in /etc/security/limits.d/; open a new SSH/login session for your shell to pick it up.",
+                    )
+                )
             header_lines.append("")
             header_lines.append(
                 ui.c(
@@ -1018,9 +1140,9 @@ class WizardSession:
         from frieza.cli import _render_bench_result, _render_soak_result
 
         lines = [
-            "1  Hardware benchmark: BF16/FP16 TFLOPS, GDDR6X BW, P2P (no sudo)",
-            "2  V/F and GDDR6X binning sweep (sudo + PyTorch)",
-            "3  Thermal equilibrium soak certifier (default 1800s / 30 min)",
+            "1  Bench (~30s): BF16/FP16 TFLOPS, GDDR6X BW, P2P (no sudo)",
+            "2  Tune: automated per-card V/F and GDDR6X OC binning (sudo + PyTorch)",
+            "3  Soak: 30-min thermal stability certifier (default 1800s)",
             "b  Back",
         ]
         print(self.ui.card("BENCHMARK, TUNE & SOAK", lines, accent="cyan"))
@@ -1066,7 +1188,7 @@ class WizardSession:
                 standalone = mode_raw.lower() != "e"
                 ep_specs: list[str] = []
                 if not standalone:
-                    ep_in = self._ask("Endpoint (name=http://host:port/v1,model=id): ", default="")
+                    ep_in = self._ask("Endpoint (name=http://host:port/v1=model_id): ", default="")
                     if not ep_in:
                         return
                     ep_specs.append(ep_in)
@@ -1130,6 +1252,8 @@ class WizardSession:
             "2  Capture 'after' snapshot (privacy-sanitized)",
             "3  Generate shareable SVG/PNG before/after card",
             "b  Back",
+            "",
+            self.ui.c("muted", "If no 'before' snapshot exists, Frieza compares against clean stock RTX 3090 defaults."),
         ]
         if existing:
             lines.append("")

@@ -152,6 +152,7 @@ class TestProbeAndDoctor(unittest.TestCase):
             persistenced_args="/usr/bin/nvidia-persistenced --no-persistence-mode",
             numa_balancing_text="0",
             memlock_kib=8192,
+            memlock_configured=False,
         )
         joined = "\n".join(res["warnings"])
         self.assertIn("Persistence mode disabled", joined)
@@ -196,6 +197,59 @@ class TestProbeAndDoctor(unittest.TestCase):
             self.assertFalse(info2["needs_upgrade"])
             res2 = audit_host_env([], env={}, mounts_text="", persistenced_args="", numa_balancing_text="0", memlock_kib="unlimited", humming_info=info2)
             self.assertFalse(any("humming-kernels" in w for w in res2["warnings"]))
+
+    def test_memlock_configured_on_disk_and_relogin_note(self):
+        import tempfile
+        from frieza.probe import _memlock_configured_on_disk
+
+        with tempfile.TemporaryDirectory() as td:
+            ld = Path(td) / "limits.d"
+            ld.mkdir()
+            lc = Path(td) / "limits.conf"
+            self.assertFalse(_memlock_configured_on_disk(limits_dir=ld, limits_conf=lc))
+            (ld / "99-frieza-memlock.conf").write_text("# comment\n* soft memlock unlimited\n", encoding="utf-8")
+            self.assertTrue(_memlock_configured_on_disk(limits_dir=ld, limits_conf=lc))
+
+        res = audit_host_env(
+            [],
+            env={},
+            mounts_text="tmpfs /dev/shm tmpfs rw,huge=within_size 0 0\n",
+            persistenced_args="",
+            numa_balancing_text="0",
+            memlock_kib=8192,
+            memlock_configured=True,
+        )
+        self.assertTrue(res["memlock_configured"])
+        self.assertTrue(res["memlock_relogin_needed"])
+        self.assertFalse(any("RLIMIT_MEMLOCK" in w for w in res["warnings"]))
+        self.assertTrue(any("new SSH/login session" in n for n in res["notes"]))
+
+    def test_detect_inference_engines_finds_vllm_and_sglang(self):
+        import tempfile
+        from frieza.probe import detect_inference_engines
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sp = root / ".venv-ai" / "lib" / "python3.12" / "site-packages"
+            v_anchor = sp / "vllm" / "distributed" / "device_communicators" / "cuda_communicator.py"
+            v_anchor.parent.mkdir(parents=True)
+            v_anchor.write_text("# stock vllm\n", encoding="utf-8")
+            hum_v = sp / "humming" / "_version.py"
+            hum_v.parent.mkdir(parents=True)
+            hum_v.write_text('__version__ = "0.1.20"\n', encoding="utf-8")
+
+            s_anchor = sp / "sglang" / "srt" / "distributed" / "parallel_state.py"
+            s_anchor.parent.mkdir(parents=True)
+            s_anchor.write_text("# >>> frieza-comm init\n", encoding="utf-8")
+
+            found = detect_inference_engines(search_roots=[root], check_docker=False)
+            installs = found["installs"]
+            self.assertEqual(len(installs), 2)
+            by_eng = {i["engine"]: i for i in installs}
+            self.assertFalse(by_eng["vllm"]["patched"])
+            self.assertTrue(by_eng["vllm"]["humming"]["needs_upgrade"])
+            self.assertTrue(by_eng["sglang"]["patched"])
+            self.assertEqual(found["docker_containers"], [])
 
 
 if __name__ == "__main__":

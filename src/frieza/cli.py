@@ -179,6 +179,11 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
         out.append("")
         wlines = [f"{ui.pill('! WARN', 'amber')} {w}" for w in ha_warns]
         out.append(ui.card("HOST & ENV WARNINGS", wlines, accent="amber"))
+    ha_notes = ha.get("notes") or []
+    if ha_notes:
+        out.append("")
+        nlines = [f"{ui.pill('INFO', 'cyan')} {n}" for n in ha_notes]
+        out.append(ui.card("HOST NOTES", nlines, accent="cyan"))
     out.append("")
     out.append(
         f"  {ui.c('muted', 'Next:')} {ui.c('text', 'frieza plan')} {ui.c('muted', 'to inspect actions')}  {ui.c('muted', ui.g.dot)}  "
@@ -219,40 +224,63 @@ def _render_plan(ui: UI, data: dict[str, Any]) -> str:
 
 def _render_profile_status(ui: UI, st: dict[str, Any]) -> str:
     mode = "P0 unlocked" if st["p0_active"] else "P2 legacy"
+    has_secondary = any(g.get("role") == "worker" for g in st["gpus"])
     rows = []
     for g in st["gpus"]:
+        role_disp = "secondary" if g.get("role") == "worker" else "primary"
         if g["needs_reset"]:
-            rows.append([str(g["index"]), g["role"], "ERR", "-", "-", "-", "[GPU requires reset]"])
+            if has_secondary:
+                rows.append([str(g["index"]), role_disp, "ERR", "-", "-", "-", "[GPU requires reset]"])
+            else:
+                rows.append([str(g["index"]), "ERR", "-", "-", "-", "[GPU requires reset]"])
             continue
         vram = f"{g['junc_c']:.0f}C" if g["junc_c"] is not None else "n/a"
         pwr = f"{g['power_w']:.0f}/{g['power_limit_w'] or '?'}W" if g["power_w"] is not None else "n/a"
         go = f"{g['gpc_offset_mhz']:+d}" if g["gpc_offset_mhz"] is not None else "n/a"
         mo = f"{g['mem_offset_mhz']:+d}" if g["mem_offset_mhz"] is not None else "n/a"
-        rows.append(
-            [
-                str(g["index"]),
-                g["role"],
-                g["pstate"] or "-",
-                f"{g['core_c']}C" if g["core_c"] is not None else "n/a",
-                vram,
-                pwr,
-                f"{g['gr_mhz'] or 0}/{g['mem_mhz'] or 0} ({go}/{mo})",
-            ]
+        clk = f"{g['gr_mhz'] or 0}/{g['mem_mhz'] or 0} ({go}/{mo})"
+        if has_secondary:
+            rows.append(
+                [
+                    str(g["index"]),
+                    role_disp,
+                    g["pstate"] or "-",
+                    f"{g['core_c']}C" if g["core_c"] is not None else "n/a",
+                    vram,
+                    pwr,
+                    clk,
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    str(g["index"]),
+                    g["pstate"] or "-",
+                    f"{g['core_c']}C" if g["core_c"] is not None else "n/a",
+                    vram,
+                    pwr,
+                    clk,
+                ]
+            )
+    if has_secondary:
+        lines = ui.table(
+            ["GPU", "TIER", "PST", "CORE", "VRAM", "POWER", "GR/MEM MHz (GPC/MEM OFF)"],
+            rows,
+            aligns=["r", "l", "c", "r", "r", "r", "l"],
         )
-    lines = ui.table(
-        ["GPU", "ROLE", "PST", "CORE", "VRAM", "POWER", "GR/MEM MHz (GPC/MEM OFF)"],
-        rows,
-        aligns=["r", "l", "c", "r", "r", "r", "l"],
-    )
+        subtitle = f"{mode} {ui.g.dot} Primary {st['main_total_w']:.0f}W {ui.g.dot} Secondary {st['worker_total_w']:.0f}W"
+    else:
+        lines = ui.table(
+            ["GPU", "PST", "CORE", "VRAM", "POWER", "GR/MEM MHz (GPC/MEM OFF)"],
+            rows,
+            aligns=["r", "c", "r", "r", "r", "l"],
+        )
+        subtitle = f"{mode} {ui.g.dot} Total {st['total_w']:.0f}W"
     if st["advisories"]:
         lines.append("")
         for a in st["advisories"]:
             lines.append(f"{ui.pill('TIP', 'amber')} {a}")
-    return ui.card(
-        "GPU PROFILE STATUS",
-        lines,
-        subtitle=f"{mode} {ui.g.dot} Main {st['main_total_w']:.0f}W {ui.g.dot} Worker {st['worker_total_w']:.0f}W",
-    )
+    return ui.card("GPU PROFILE STATUS", lines, subtitle=subtitle)
 
 
 def _render_upstream_guide(ui: UI, target: str, res: dict[str, Any]) -> str:
@@ -480,7 +508,7 @@ def build_docker_args(
         args.append("-e NCCL_IB_DISABLE=1")
     if Path("/etc/nvidia/nvidia-application-profiles-rc").exists() or (probe.get("p0_profile") or {}).get("system_active"):
         args.append("-v /etc/nvidia/nvidia-application-profiles-rc:/etc/nvidia/nvidia-application-profiles-rc:ro")
-    dev_csv = env_info["env"].get("CUDA_VISIBLE_DEVICES", "0,5,7,8")
+    dev_csv = env_info["env"].get("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     notes = [
         "SGLang TP >= 2: omit PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. vLLM long-context may keep it with Frieza's raw cudaMalloc communicators.",
         f"Restrict GPU exposure with --gpus '\"device={dev_csv}\"' matching PCI_BUS_ID order (NVLink pairs adjacent).",
@@ -552,15 +580,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof = sub.add_parser("profile", parents=[common], help="Inspect or apply SM86 V/F + power profiles.")
     p_prof.add_argument("action", choices=["status", "list", "stock", "eco", "balanced", "max", "sprint"])
     p_prof.add_argument("--gpus", default="", help="Comma-separated GPU indices (auto-detects RTX 3090s).")
-    p_prof.add_argument("--main-gpus", default="")
-    p_prof.add_argument("--worker-gpus", default="")
+    p_prof.add_argument("--main-gpus", default="", help="Primary GPU indices (used when splitting into two power tiers).")
+    p_prof.add_argument("--worker-gpus", default="", help="Optional secondary lower-power GPU indices.")
     p_prof.add_argument("--mem", type=int, default=None)
     p_prof.add_argument("--main-mem", type=int, default=None)
     p_prof.add_argument("--worker-mem", type=int, default=None)
-    p_prof.add_argument("--pl", type=int, default=None, help="Override Main GPU power limit (W), validated against hardware constraints.")
+    p_prof.add_argument("--pl", type=int, default=None, help="Override primary GPU power limit (W), validated against hardware constraints.")
     p_prof.add_argument("--from-binning", action="store_true", help="Load per-GPU GPC/MEM offsets from ~/.config/frieza/binning.json.")
-    p_prof.add_argument("--cap", "--main-cap", dest="main_cap", type=int, default=None, help="Override Main GPU clock cap (MHz).")
-    p_prof.add_argument("--worker-cap", type=int, default=None)
+    p_prof.add_argument("--cap", "--main-cap", dest="main_cap", type=int, default=None, help="Override primary GPU clock cap (MHz).")
+    p_prof.add_argument("--worker-cap", type=int, default=None, help="Override secondary GPU clock cap (MHz).")
     p_prof.add_argument("--allow-low-power", action="store_true")
     p_prof.add_argument("--allow-non-3090", action="store_true")
     p_prof.add_argument("--force-mem", action="store_true")

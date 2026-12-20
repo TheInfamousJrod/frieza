@@ -3,13 +3,13 @@
 
 Usage:
   # On a 4-GPU 2xNVLink-pair node (pairs (0,1) and (2,3) in PCI_BUS_ID order):
-  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,5,7,8 python3 verify_comm.py --mode tp4
+  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3 python3 verify_comm.py --mode tp4
 
   # On a 2-GPU NVLink pair:
-  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,6 python3 verify_comm.py --mode tp2
+  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 python3 verify_comm.py --mode tp2
 
   # On a 6-GPU 3xNVLink-pair node with BAR1-P2P (pairs (0,1), (2,3), (4,5) in PCI_BUS_ID order):
-  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,5,1,6,7,8 python3 verify_comm.py --mode tp6
+  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 python3 verify_comm.py --mode tp6
 
   # On ANY non-NVLink PCIe workstation (RTX 3090 / 4090 / 5090, zero NVLink/P2P):
   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 python3 verify_comm.py --mode tp2-pcie

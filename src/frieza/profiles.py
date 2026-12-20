@@ -72,32 +72,32 @@ def build_profiles(p0_active: bool) -> dict[str, ProfileDef]:
     return {
         "stock": ProfileDef(
             name="stock",
-            description="Stock V/F and memory clocks within simultaneous caps (Main 330W, Worker 260W).",
+            description="Stock V/F and memory clocks (330W cap; optional secondary tier 260W).",
             main=GroupSpec(pl_w=330, gpc_mhz=0, cap_mhz=0, mem_mhz=0),
             worker=GroupSpec(pl_w=260, gpc_mhz=0, cap_mhz=0, mem_mhz=0),
             is_oc=False,
         ),
         "eco": ProfileDef(
             name="eco",
-            description=f"Quiet efficiency ({mode} safe): Main 275W (+120/1920/M+{mem_default}), Worker 260W (+150/{DEFAULT_WORKER_CAP_MHZ}/M+{mem_default}).",
+            description=f"Quiet efficiency ({mode} safe): 275W, +120 MHz core, 1920 MHz cap, +{mem_default} MHz mem.",
             main=GroupSpec(pl_w=275, gpc_mhz=120, cap_mhz=1920, mem_mhz=mem_default),
             worker=GroupSpec(pl_w=260, gpc_mhz=150, cap_mhz=DEFAULT_WORKER_CAP_MHZ, mem_mhz=mem_default),
         ),
         "balanced": ProfileDef(
             name="balanced",
-            description=f"Daily tuned profile ({mode} safe): Main 310W (+120/1950/M+{mem_default}), Worker 280W (+150/{DEFAULT_WORKER_CAP_MHZ}/M+{mem_default}).",
+            description=f"Recommended daily profile ({mode} safe): 310W, +120 MHz core, 1950 MHz cap, +{mem_default} MHz mem.",
             main=GroupSpec(pl_w=310, gpc_mhz=120, cap_mhz=1950, mem_mhz=mem_default),
             worker=GroupSpec(pl_w=280, gpc_mhz=150, cap_mhz=DEFAULT_WORKER_CAP_MHZ, mem_mhz=mem_default),
         ),
         "max": ProfileDef(
             name="max",
-            description=f"Max simultaneous budget ({mode} safe): Main 330W (+120/1980/M+{mem_default}), Worker 280W (+150/{DEFAULT_WORKER_CAP_MHZ}/M+{mem_default}).",
+            description=f"Higher power budget ({mode} safe): 330W, +120 MHz core, 1980 MHz cap, +{mem_default} MHz mem.",
             main=GroupSpec(pl_w=330, gpc_mhz=120, cap_mhz=1980, mem_mhz=mem_default),
             worker=GroupSpec(pl_w=280, gpc_mhz=150, cap_mhz=DEFAULT_WORKER_CAP_MHZ, mem_mhz=mem_default),
         ),
         "sprint": ProfileDef(
             name="sprint",
-            description=f"Single-group sprint ({mode} safe 350W, +120/1980/M+{mem_default}); requires Worker GPUs idle.",
+            description=f"Peak 350W benchmark/single-group profile ({mode} safe): 350W, +120 MHz core, 1980 MHz cap, +{mem_default} MHz mem.",
             main=GroupSpec(pl_w=350, gpc_mhz=120, cap_mhz=1980, mem_mhz=mem_default),
             worker=None,
             requires_worker_idle=True,
@@ -510,7 +510,7 @@ def collect_profile_status(
                 r["pl_nvml_w"] = None
             if r.get("pwr_cap_active") and (r.get("util_pct") or 0) >= 80:
                 advisories.append(
-                    f"GPU {r['index']} reports active SW_PWR_CAP; consider clamping clock cap to 1830 MHz to drop VRAM junction heat."
+                    f"GPU {r['index']} is hitting its software power cap (SW_PWR_CAP); consider clamping clock cap to 1830 MHz to drop VRAM junction heat."
                 )
         main_w = round(sum(r["power_w"] or 0.0 for r in rows if r["role"] == "main"), 1)
         worker_w = round(sum(r["power_w"] or 0.0 for r in rows if r["role"] == "worker"), 1)
