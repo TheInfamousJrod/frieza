@@ -1,0 +1,482 @@
+"""Unit tests for the interactive menu and guided optimizer wizard."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from frieza.cli import main
+from frieza.ui import UI
+from frieza.wizard import WizardSession, build_wizard_items, resolve_frieza_invocation
+
+
+def _make_probe(
+    p0_active: bool = False,
+    p0_system_active: bool = False,
+    with_warnings: bool = True,
+    with_upstream_manual: bool = False,
+) -> dict:
+    opts = [
+        {
+            "id": "p0_unlock",
+            "title": "CUDA P0 Memory Lock",
+            "status": "ALREADY_ACTIVE" if p0_active else "ELIGIBLE_NO_SUDO",
+            "summary": "P0 summary",
+            "command": "frieza apply p0-unlock",
+        },
+        {
+            "id": "comm_patch",
+            "title": "Multi-GPU Comm (vLLM / SGLang)",
+            "status": "OPTIONAL_ENGINE",
+            "summary": "Comm summary",
+            "command": "frieza comm install --engine sglang --target-dir <path>",
+        },
+        {
+            "id": "cpu_governor",
+            "title": "CPU Performance Governor",
+            "status": "ELIGIBLE_RUNTIME_SUDO",
+            "summary": "Governor summary",
+            "command": "frieza apply cpu-governor",
+        },
+        {
+            "id": "vf_profile",
+            "title": "V/F Undervolt + Power Cap",
+            "status": "ELIGIBLE_RUNTIME_SUDO",
+            "summary": "VF summary",
+            "command": "frieza tune && frieza soak --standalone",
+        },
+        {
+            "id": "kernel_flags",
+            "title": "PCIe / IOMMU Kernel Flags",
+            "status": "ALREADY_ACTIVE",
+            "summary": "iommu=pt active",
+            "command": "frieza apply kernel-flags",
+        },
+        {
+            "id": "rebar",
+            "title": "32 GiB Resizable BAR1",
+            "status": "MANUAL_BIOS_OR_VBIOS" if with_upstream_manual else "ALREADY_ACTIVE",
+            "summary": "ReBAR summary",
+            "command": "frieza vbios-guide",
+        },
+        {
+            "id": "tensor_unlock",
+            "title": "Tensor Core Unlock",
+            "status": "ELIGIBLE_REBOOT_REQUIRED" if with_upstream_manual else "ALREADY_ACTIVE",
+            "summary": "Tensor summary",
+            "command": "frieza apply tensor-unlock",
+        },
+        {
+            "id": "p2p_driver",
+            "title": "BAR1 PCIe P2P + NVLink4 Driver",
+            "status": "ELIGIBLE_REBOOT_REQUIRED" if with_upstream_manual else "ALREADY_ACTIVE",
+            "summary": "P2P summary",
+            "command": "frieza apply p2p-driver",
+        },
+    ]
+    if with_upstream_manual:
+        opts.append(
+            {
+                "id": "bios_checklist",
+                "title": "BIOS / VBIOS Checklist",
+                "status": "MANUAL_BIOS_OR_VBIOS",
+                "summary": "Check BIOS",
+                "command": "frieza vbios-guide",
+            }
+        )
+    ha = (
+        {
+            "persistence_mode_disabled_gpus": [2, 4],
+            "persistenced_no_pm_flag": True,
+            "shm_huge": "never",
+            "memlock_kib": 8192,
+            "acs_enabled_ports": ["00:01.0"],
+        }
+        if with_warnings
+        else {
+            "persistence_mode_disabled_gpus": [],
+            "persistenced_no_pm_flag": False,
+            "shm_huge": "within_size",
+            "memlock_kib": "unlimited",
+            "acs_enabled_ports": [],
+        }
+    )
+    return {
+        "distro": {"id": "ubuntu", "name": "Ubuntu", "family": "debian", "is_omarchy": False, "is_immutable": False, "initramfs": "initramfs-tools", "pkg_manager": "apt"},
+        "boot": {"kind": "grub", "cmdline": "", "has_iommu_pt": True, "has_pcie_aspm_off": True, "has_pci_realloc": True, "uefi": True},
+        "secure_boot": "disabled",
+        "cpu": {"governor": "powersave", "epp": "balance_performance", "board_vendor": "Test", "board_name": "Board", "bios_version": "1.0", "ram_gib": 128.0},
+        "driver": {"version": "595.112.07"},
+        "p0_profile": {"active": p0_active, "system_active": p0_system_active},
+        "gpu_unlock": {"loaded": True, "targets_param": "all", "unlocked_bdfs": [], "missing_bdfs": []},
+        "host_audit": ha,
+        "xid_count": 0,
+        "gpus": [
+            {
+                "index": 0,
+                "name": "NVIDIA GeForce RTX 3090",
+                "pci_bus_id": "0000:01:00.0",
+                "is_3090": True,
+                "bar1_mib": 32768,
+                "vbios": "94.02.42.80.9F",
+                "pcie_gen": "4/4",
+                "pcie_width": "x16/x16",
+                "core_c": 30,
+                "junc_c": 42.0,
+                "power_w": 30.0,
+                "power_limit_w": 330,
+                "subsystem_id": "19da:1613",
+            },
+            {
+                "index": 5,
+                "name": "NVIDIA GeForce RTX 3090",
+                "pci_bus_id": "0000:41:00.0",
+                "is_3090": True,
+                "bar1_mib": 32768,
+                "vbios": "94.02.42.80.9F",
+                "pcie_gen": "4/4",
+                "pcie_width": "x16/x16",
+                "core_c": 31,
+                "junc_c": 44.0,
+                "power_w": 31.0,
+                "power_limit_w": 330,
+                "subsystem_id": "19da:1613",
+            },
+        ],
+        "topology": {
+            "nvlink_pairs": [[0, 5]],
+            "nvlink_pairs_count": 1,
+            "p2p_ok_3090_pairs": 2,
+            "p2p_total_3090_pairs": 2,
+        },
+        "optimizations": opts,
+        "is_root": False,
+    }
+
+
+def _fake_profile_status(main_gpus, worker_gpus, gddr6x_bin=""):
+    return {
+        "p0_active": True,
+        "main_total_w": 60.0,
+        "worker_total_w": 0.0,
+        "total_w": 60.0,
+        "advisories": [],
+        "gpus": [
+            {
+                "index": g,
+                "role": "main",
+                "pstate": "P0",
+                "core_c": 30,
+                "junc_c": 40.0,
+                "power_w": 30.0,
+                "power_limit_w": 330,
+                "gr_mhz": 210,
+                "mem_mhz": 405,
+                "gpc_offset_mhz": 0,
+                "mem_offset_mhz": 0,
+                "needs_reset": False,
+                "is_3090": True,
+                "name": "NVIDIA GeForce RTX 3090",
+                "util_pct": 0,
+                "apps": [],
+            }
+            for g in tuple(main_gpus) + tuple(worker_gpus)
+        ],
+    }
+
+
+def _make_inputs(answers: list[str]):
+    it = iter(answers)
+
+    def _input(_prompt: str) -> str:
+        try:
+            return next(it)
+        except StopIteration as ex:
+            raise EOFError from ex
+
+    return _input
+
+
+class TestWizard(unittest.TestCase):
+    def _ui(self) -> UI:
+        return UI(color=False, ascii_only=True, width=100)
+
+    def test_build_wizard_items_ordering_and_active_split(self):
+        probe = _make_probe(p0_active=False, p0_system_active=False, with_warnings=True, with_upstream_manual=False)
+        items, active = build_wizard_items(probe)
+        ids = [i.item_id for i in items]
+        self.assertEqual(
+            ids,
+            [
+                "p0_unlock",
+                "cpu_governor",
+                "vf_profile",
+                "p0_unlock_system",
+                "persistence_mode",
+                "shm_hugepages",
+                "pcie_acs",
+                "comm_patch",
+            ],
+        )
+        self.assertEqual(items[0].tier, "no_sudo")
+        self.assertEqual(items[1].tier, "sudo_runtime")
+        self.assertEqual(items[6].tier, "sudo_reboot")
+        self.assertEqual(items[7].tier, "optional_comm")
+        active_ids = [a["id"] for a in active]
+        self.assertIn("kernel_flags", active_ids)
+        self.assertIn("rebar", active_ids)
+
+    def test_zero_sudo_p0_unlock_in_process_confirm_and_decline(self):
+        calls: list[tuple[bool, bool]] = []
+        runner_calls: list[list[str]] = []
+
+        def fake_apply(system=False, dry_run=True, revert=False):
+            calls.append((system, dry_run))
+            return {
+                "status": "dry-run" if dry_run else "unlocked",
+                "target": "~/.nv/nvidia-application-profiles-rc",
+                "preview": "{}",
+                "notes": ["P0 ready"],
+            }
+
+        probe = _make_probe(p0_active=False, p0_system_active=True, with_warnings=False)
+        # First confirm 'y'
+        buf = io.StringIO()
+        sess = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["1", "y", "b"]),
+            runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with patch("frieza.wizard.apply_p0_unlock", side_effect=fake_apply), redirect_stdout(buf):
+            rc = sess.run_wizard()
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [(False, True), (False, False)])
+        self.assertEqual(runner_calls, [])
+        self.assertIn("UNLOCKED", buf.getvalue())
+
+        # Next decline 'n'
+        calls.clear()
+        buf2 = io.StringIO()
+        sess2 = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["1", "n", "b"]),
+            runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with patch("frieza.wizard.apply_p0_unlock", side_effect=fake_apply), redirect_stdout(buf2):
+            sess2.run_wizard()
+        self.assertEqual(calls, [(False, True)])
+        self.assertEqual(runner_calls, [])
+
+    def test_sudo_mode_none_never_invokes_runner_and_prints_summary(self):
+        runner_calls: list[list[str]] = []
+        probe = _make_probe(p0_active=True, p0_system_active=True, with_warnings=False)
+        buf = io.StringIO()
+        # Step through all: [1] cpu_governor (persist=n), [2] vf_profile (balanced, default GPUs, no worker), [3] comm_patch (n)
+        sess = WizardSession(
+            self._ui(),
+            sudo_mode="none",
+            argv0="",
+            input_fn=_make_inputs(["a", "n", "balanced", "", "", "n", "b"]),
+            runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with (
+            patch("frieza.wizard.apply_cpu_governor", return_value={"status": "dry-run", "preview": "perf"}),
+            patch("frieza.wizard.detect_p0_active", return_value=True),
+            patch("frieza.wizard.auto_detect_3090_indices", return_value=(0, 5)),
+            patch("frieza.wizard.collect_profile_status", side_effect=_fake_profile_status),
+            redirect_stdout(buf),
+        ):
+            rc = sess.run_wizard()
+        self.assertEqual(rc, 0)
+        self.assertEqual(runner_calls, [])
+        out = buf.getvalue()
+        self.assertIn("COPY-PASTE SUDO COMMANDS", out)
+        self.assertIn("sudo frieza apply cpu-governor --yes", out)
+        self.assertIn("sudo frieza profile balanced --main-gpus 0,5", out)
+
+    def test_sudo_mode_prompt_run_keep_and_skip(self):
+        runner_calls: list[list[str]] = []
+        probe = _make_probe(p0_active=True, p0_system_active=True, with_warnings=False)
+        # Item 1 is cpu_governor
+        for action, exp_runs, exp_summary in (
+            ("r", 1, False),
+            ("c", 0, True),
+            ("", 0, True),
+            ("s", 0, False),
+        ):
+            runner_calls.clear()
+            buf = io.StringIO()
+            sess = WizardSession(
+                self._ui(),
+                sudo_mode="prompt",
+                argv0="",
+                input_fn=_make_inputs(["1", "y", action, "b"]),
+                runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+                probe_fn=lambda gddr6x_bin="": probe,
+                is_root_fn=lambda: False,
+            )
+            with patch("frieza.wizard.apply_cpu_governor", return_value={"status": "dry-run", "preview": "perf"}), redirect_stdout(buf):
+                sess.run_wizard()
+            self.assertEqual(len(runner_calls), exp_runs, f"action={action!r}")
+            if exp_runs:
+                self.assertEqual(runner_calls[0][0], "sudo")
+                self.assertEqual(runner_calls[0][-4:], ["apply", "cpu-governor", "--persist", "--yes"])
+            out = buf.getvalue()
+            if exp_summary:
+                self.assertIn("COPY-PASTE SUDO COMMANDS", out)
+            else:
+                self.assertNotIn("COPY-PASTE SUDO COMMANDS", out)
+
+    def test_vf_profile_rechecks_p0_fresh_mid_wizard(self):
+        p0_state = {"val": False}
+        runner_calls: list[list[str]] = []
+        probe = _make_probe(p0_active=False, p0_system_active=True, with_warnings=False)
+
+        def fake_p0_apply(system=False, dry_run=True, revert=False):
+            if not dry_run:
+                p0_state["val"] = True
+            return {"status": "dry-run" if dry_run else "unlocked", "target": "~/.nv/rc", "notes": []}
+
+        buf = io.StringIO()
+        # Step through: p0_unlock ('y'), cpu_governor (persist='n', 's'), vf_profile (balanced, default GPUs, no worker, 'c'), comm_patch ('n')
+        sess = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["a", "y", "n", "s", "balanced", "", "", "c", "n", "b"]),
+            runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with (
+            patch("frieza.wizard.apply_p0_unlock", side_effect=fake_p0_apply),
+            patch("frieza.wizard.apply_cpu_governor", return_value={"status": "dry-run", "preview": "perf"}),
+            patch("frieza.wizard.detect_p0_active", side_effect=lambda: p0_state["val"]),
+            patch("frieza.wizard.auto_detect_3090_indices", return_value=(0, 5)),
+            patch("frieza.wizard.collect_profile_status", side_effect=_fake_profile_status),
+            redirect_stdout(buf),
+        ):
+            sess.run_wizard()
+        out = buf.getvalue()
+        self.assertIn("P0 unlocked (<= +1700 MHz default)", out)
+        self.assertIn("+1700", out)
+        self.assertNotIn("+2200", out)
+
+    def test_upstream_and_manual_items_never_invoke_runner(self):
+        runner_calls: list[list[str]] = []
+        probe = _make_probe(p0_active=True, p0_system_active=True, with_warnings=False, with_upstream_manual=True)
+        buf = io.StringIO()
+        # Step through all: skip cpu_gov & vf_profile, then upstream p2p_driver, tensor_unlock, manual rebar, bios_checklist, decline comm_patch
+        sess = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["a", "n", "s", "balanced", "", "", "s", "n", "b"]),
+            runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with (
+            patch("frieza.wizard.apply_cpu_governor", return_value={"status": "dry-run", "preview": "perf"}),
+            patch("frieza.wizard.detect_p0_active", return_value=True),
+            patch("frieza.wizard.auto_detect_3090_indices", return_value=(0, 5)),
+            patch("frieza.wizard.collect_profile_status", side_effect=_fake_profile_status),
+            patch("frieza.wizard.plan_p2p_driver", return_value={"commands": ["git clone p2p"], "notes": ["manual build"]}),
+            patch("frieza.wizard.plan_tensor_unlock", return_value={"commands": ["git clone gpu-unlock"], "notes": ["manual build"]}),
+            patch("frieza.wizard.build_vbios_guide", return_value={"cards": [], "steps": ["Enable ReBAR in BIOS"]}),
+            redirect_stdout(buf),
+        ):
+            sess.run_wizard()
+        self.assertEqual(runner_calls, [])
+        out = buf.getvalue()
+        self.assertIn("UPSTREAM GUIDE: P2P-DRIVER", out)
+        self.assertIn("UPSTREAM GUIDE: TENSOR-UNLOCK", out)
+        self.assertIn("VBIOS & BIOS CHECKLIST", out)
+
+    def test_menu_sudo_switch_env_docker_comm_and_cli_json(self):
+        probe = _make_probe(p0_active=True, p0_system_active=True, with_warnings=False)
+        with tempfile.TemporaryDirectory() as td:
+            vllm_dir = Path(td) / "vllm"
+            vllm_dir.mkdir()
+            comm_calls: list[bool] = []
+
+            def fake_patch_vllm(target_dir, revert=False, dry_run=True):
+                comm_calls.append(dry_run)
+                return {
+                    "status": "would_patch" if dry_run else "patched",
+                    "target": str(target_dir / "cuda_communicator.py"),
+                    "backup": str(target_dir / "cuda_communicator.py.bak"),
+                }
+
+            buf = io.StringIO()
+            # s -> 2 (none), s -> 3 (scoped), 6 (env/docker: vllm, 2), 5 (comm: install, vllm, dir, y), q
+            sess = WizardSession(
+                self._ui(),
+                sudo_mode="prompt",
+                input_fn=_make_inputs(["s", "2", "s", "3", "6", "vllm", "2", "5", "i", "vllm", str(vllm_dir), "y", "q"]),
+                probe_fn=lambda gddr6x_bin="": probe,
+                is_root_fn=lambda: False,
+            )
+            with (
+                patch("frieza.wizard.patch_vllm", side_effect=fake_patch_vllm),
+                patch("frieza.wizard.detect_humming_version", return_value={"installed": True, "version": "0.1.20", "needs_upgrade": True, "min_recommended": "0.1.21.post1"}),
+                redirect_stdout(buf),
+            ):
+                rc = sess.run_menu()
+            self.assertEqual(rc, 0)
+            self.assertEqual(sess.sudo_mode, "scoped")
+            self.assertEqual(comm_calls, [True, False])
+            out = buf.getvalue()
+            self.assertIn("SCOPED SUDOERS SNIPPET", out)
+            self.assertIn("/etc/sudoers.d/", out)
+            self.assertIn("ENV PROFILE: VLLM", out)
+            self.assertIn("DOCKER ARGS", out)
+            self.assertIn("0.1.21.post1", out)
+            self.assertIn("VLLM Communicator Installed", out)
+
+        out_j = io.StringIO()
+        with patch("frieza.cli.run_probe", return_value=probe), redirect_stdout(out_j):
+            rc_j = main(["--json", "wizard"])
+        self.assertEqual(rc_j, 0)
+        payload = json.loads(out_j.getvalue())
+        self.assertIn("actionable", payload)
+        self.assertIn("active", payload)
+        self.assertTrue(any(i["item_id"] == "cpu_governor" for i in payload["actionable"]))
+
+    def test_nonzero_sudo_rc_and_eof_exit_gracefully(self):
+        probe = _make_probe(p0_active=True, p0_system_active=True, with_warnings=False)
+        buf = io.StringIO()
+        sess = WizardSession(
+            self._ui(),
+            sudo_mode="prompt",
+            input_fn=_make_inputs(["1", "n", "r"]),  # EOF right after failure returns cleanly
+            runner_fn=lambda _cmd: SimpleNamespace(returncode=1),
+            probe_fn=lambda gddr6x_bin="": probe,
+            is_root_fn=lambda: False,
+        )
+        with patch("frieza.wizard.apply_cpu_governor", return_value={"status": "dry-run", "preview": "perf"}), redirect_stdout(buf):
+            rc = sess.run_wizard()
+        self.assertEqual(rc, 0)
+        self.assertIn("SUDO COMMAND FAILED", buf.getvalue())
+
+        exec_argv, display_cmd = resolve_frieza_invocation("")
+        self.assertEqual(exec_argv[-2:], ["-m", "frieza.cli"])
+        self.assertEqual(display_cmd, "frieza")
+
+
+if __name__ == "__main__":
+    unittest.main()

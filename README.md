@@ -19,7 +19,7 @@ chmod +x frieza
 ./frieza doctor
 ```
 
-Run `./frieza` with no arguments on a terminal to open the interactive menu.
+Run `./frieza` with no arguments on a terminal to open the interactive menu and Guided Optimizer Wizard (or `./frieza wizard` to jump straight into the wizard). Zero-sudo optimizations run directly in-process after a dry-run preview; root optimizations show a dry-run preview plus the exact copy-paste `sudo` command with `[r] Run with sudo now`, `[c] Keep command only`, or `[s] Skip` (respecting `--sudo-mode prompt|none|scoped`).
 
 Useful read-only commands (no root required):
 

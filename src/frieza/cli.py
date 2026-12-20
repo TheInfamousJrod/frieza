@@ -12,7 +12,7 @@ from frieza.comm.patch_sglang import patch_sglang
 from frieza.comm.patch_vllm import patch_vllm
 from frieza.nvml import NVMLClient
 from frieza.probe import detect_humming_version, run_probe
-from dataclasses import replace
+from dataclasses import asdict, replace
 from frieza.profiles import (
     SYSTEMD_SERVICE_PATH,
     apply_group,
@@ -255,59 +255,91 @@ def _render_profile_status(ui: UI, st: dict[str, Any]) -> str:
     )
 
 
-def _interactive_menu(ui: UI) -> int:
-    while True:
-        print(
-            ui.hero(
-                "RTX 3090 Optimization Suite",
-                "Select an action (read-only options require no sudo)",
-                meta_right=f"v{__version__}",
-            )
+def _render_upstream_guide(ui: UI, target: str, res: dict[str, Any]) -> str:
+    lines = [f"{ui.c('cyan', ui.g.arrow)} {cmd}" for cmd in res["commands"]]
+    if res.get("initramfs_content"):
+        lines.extend(["", ui.c("muted", f"Generated {res.get('initramfs_config', '')}:"), *str(res["initramfs_content"]).splitlines()])
+    lines.append("")
+    lines.extend(ui.c("muted", n) for n in res["notes"])
+    return ui.card(f"UPSTREAM GUIDE: {target.upper()}", lines, accent="cyan")
+
+
+def _render_apply_result(ui: UI, target: str, res: dict[str, Any], dry: bool) -> str:
+    if res.get("status") == "unlocked":
+        return ui.banner_unlocked(target, [f"Target: {res.get('target', 'system')}"] + res.get("notes", []))
+    lines = [f"Status : {res.get('status')}", f"Target : {res.get('target', '')}"]
+    if res.get("preview"):
+        lines.extend(["", *str(res["preview"]).splitlines()])
+    if res.get("notes"):
+        lines.extend(["", *(ui.c("muted", n) for n in res["notes"])])
+    if dry:
+        lines.extend(["", ui.c("amber", "Dry-run preview. Re-run with --yes to apply.")])
+    return ui.card(f"APPLY {target.upper()}", lines, accent="cyan")
+
+
+def _render_bench_result(ui: UI, res: dict[str, Any]) -> str:
+    xids_ok = res.get("new_xids") == 0
+    rows = []
+    for k, v in res["gpus"].items():
+        rows.append(
+            [
+                k,
+                f"{v['bf16_tflops']:.1f}",
+                f"{v['fp16_tflops']:.1f}",
+                f"{v['d2d_gb_s']:.1f} GB/s",
+                f"{v['mid_pstate'] or '-'} @ {v['mid_mem_mhz'] or 0}",
+                f"{v['junc_c']:.0f}C" if v["junc_c"] is not None else "n/a",
+            ]
         )
-        print()
-        options = [
-            "1  Scan system & eligibility matrix (frieza doctor)",
-            "2  Show prioritized action plan (frieza plan)",
-            "3  Show live GPU profile & VRAM temps (frieza profile status)",
-            "4  Preview sudo-tier modes (frieza sudo-policy)",
-            "5  Multi-GPU communicator info for vLLM & SGLang (NVLink + bridgeless PCIe)",
-            "6  Capture anonymized snapshot & generate shareable card",
-            "7  Read-only VBIOS & BIOS checklist (frieza vbios-guide)",
-            "q  Quit",
-        ]
-        print(ui.card("MENU", options, accent="border"))
-        try:
-            choice = input("\nSelect option [1-7, q]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
-        print()
-        if choice in ("q", "quit", "exit"):
-            return 0
-        if choice == "1":
-            print(_render_doctor(ui, run_probe()))
-        elif choice == "2":
-            print(_render_plan(ui, run_probe()))
-        elif choice == "3":
-            mg = auto_detect_3090_indices()
-            if not mg:
-                print(ui.card("GPU PROFILE STATUS", ["No RTX 3090 GPUs detected on this host."], accent="amber"))
-            else:
-                print(_render_profile_status(ui, collect_profile_status(mg, ())))
-        elif choice == "4":
-            print(_render_sudo_policy(ui))
-        elif choice == "5":
-            print(_render_comm_info(ui))
-        elif choice == "6":
-            snap = capture_snapshot(run_probe(), label="current")
-            p = save_snapshot(snap)
-            diff = compute_diff(stock_reference_baseline(snap), snap)
-            svg_p = Path.cwd() / "frieza-results.svg"
-            svg_p.write_text(render_svg_card(diff), encoding="utf-8")
-            print(ui.banner_unlocked("Shareable Card Generated", [f"Snapshot: {p}", f"SVG card: {svg_p}", f"Link: {REPO_URL}"], badge="READY"))
-        elif choice == "7":
-            print(_render_vbios(ui, build_vbios_guide()))
-        print()
+    lines = ui.table(["GPU", "BF16 TF", "FP16 TF", "D2D BW", "MID-LOAD MEM", "VRAM"], rows)
+    dma = res.get("pcie_dma", {})
+    xid_s = "n/a" if res.get("new_xids") is None else str(res["new_xids"])
+    if dma:
+        lines.append("")
+        fg = next(iter(res["gpus"]), "0")
+        bidir_s = f"  {ui.g.dot}  BiDir {dma.get('bidir_gb_s', 0):.1f} GB/s" if "bidir_gb_s" in dma else ""
+        lines.append(f"PCIe DMA (G{fg}): H2D {dma.get('h2d_gb_s', 0):.1f} GB/s  {ui.g.dot}  D2H {dma.get('d2h_gb_s', 0):.1f} GB/s{bidir_s}  {ui.g.dot}  New Xids: {xid_s}")
+    cd = res.get("counters_delta") or {}
+    if cd:
+        pr_tot = sum(v["pcie_replay_delta"] for v in cd.values() if v.get("pcie_replay_delta") is not None)
+        nl_tot = sum(v["nvlink_err_delta"] for v in cd.values() if v.get("nvlink_err_delta") is not None)
+        lines.append(f"Error deltas: PCIe replays +{pr_tot}  {ui.g.dot}  NVLink CRC/replay +{nl_tot}")
+    return ui.banner_unlocked("Hardware Benchmark Complete", lines, badge="BENCH") if xids_ok else ui.card("BENCH WARNING", lines, accent="red")
+
+
+def _render_soak_result(ui: UI, res: dict[str, Any]) -> str:
+    xid_s = "n/a" if res.get("new_xids") is None else str(res["new_xids"])
+    lines = [f"Duration: {res['duration_s']}s  {ui.g.dot}  Avg/Peak: {res['combined_power_w']['avg']:.0f}/{res['combined_power_w']['peak']:.0f}W  {ui.g.dot}  New Xids: {xid_s}"]
+    for idx, gs in res["gpus"].items():
+        j_s = f"VRAM {gs['last_5m_junc_c']:.0f}/{gs['peak_junc_c']:.0f}C" if gs["peak_junc_c"] is not None else "VRAM n/a"
+        brk_s = f"  {ui.g.dot}  PwrBrake {gs['hw_pwr_brake_samples']}" if gs.get("hw_pwr_brake_samples") else ""
+        lines.append(f"GPU {idx}: Core pk {gs['peak_core_c']}C (drift {gs['drift_last_10m_c']:+.2f}C)  {ui.g.dot}  {j_s}  {ui.g.dot}  {gs['busy_sm_mhz']:.0f} MHz{brk_s}")
+    for ep_n, es in (res.get("endpoints") or {}).items():
+        if es.get("ttft_med_ms") is not None:
+            lines.append(
+                f"EP {ep_n}: ok={es['reqs_ok']} err={es['reqs_err']}  {ui.g.dot}  TTFT {es['ttft_med_ms']}ms  "
+                f"{ui.g.dot}  ITL {es['itl_med_ms']}/{es['itl_p99_ms']}ms (med/p99)  {ui.g.dot}  drift {es['tok_s_drift_pct']}%"
+            )
+    for reason in res.get("fail_reasons", []):
+        lines.append(ui.c("red", f"Reason: {reason}"))
+    return ui.banner_unlocked("Thermal Soak Passed", lines, badge="PASS") if res["passed"] else ui.card("THERMAL SOAK FAILED", lines, accent="red")
+
+
+def _render_env_profile(ui: UI, info: dict[str, Any]) -> str:
+    lines = [f"export {k}={v}" for k, v in info["env"].items()]
+    lines.extend(f"unset {k}" for k in info["unset"])
+    if info["notes"]:
+        lines.append("")
+        lines.extend(ui.c("muted", n) for n in info["notes"])
+    return ui.card(f"ENV PROFILE: {info['engine'].upper()} (TP={info['tp']})", lines, accent="cyan")
+
+
+def _render_docker_args(ui: UI, info: dict[str, Any]) -> str:
+    lines = list(info["flags"])
+    if info["notes"]:
+        lines.append("")
+        lines.extend(ui.c("muted", n) for n in info["notes"])
+    return ui.card(f"DOCKER ARGS (TP={info['tp']})", lines, accent="cyan")
 
 
 def _render_sudo_policy(ui: UI) -> str:
@@ -489,6 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("doctor", parents=[common], help="Read-only system, GPU, topology, and eligibility scan.")
+    sub.add_parser("wizard", parents=[common], help="Launch the interactive guided optimization wizard.")
     sub.add_parser("plan", parents=[common], help="Show prioritized optimization plan by privilege tier.")
     p_sudo = sub.add_parser("sudo-policy", parents=[common], help="Explain none / prompt / scoped sudo modes.")
     p_sudo.add_argument("--print-scoped", action="store_true", help="Print a sample time-limited sudoers snippet.")
@@ -622,10 +655,34 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
 
     if args.cmd is None:
         if sys.stdin.isatty() and not args.json:
-            return _interactive_menu(ui)
+            from frieza.wizard import run_interactive_menu
+
+            return run_interactive_menu(
+                ui,
+                sudo_mode=args.sudo_mode,
+                gddr6x_bin=gddr6x_bin,
+                no_color=args.no_color,
+                ascii_only=args.ascii,
+            )
         data = run_probe(gddr6x_bin=gddr6x_bin)
         print(json.dumps(data, indent=2) if args.json else _render_doctor(ui, data))
         return 0
+
+    if args.cmd == "wizard":
+        from frieza.wizard import build_wizard_items, run_guided_wizard
+
+        if args.json:
+            probe = run_probe(gddr6x_bin=gddr6x_bin)
+            actionable, active = build_wizard_items(probe)
+            print(json.dumps({"actionable": [asdict(i) for i in actionable], "active": active}, indent=2))
+            return 0
+        return run_guided_wizard(
+            ui,
+            sudo_mode=args.sudo_mode,
+            gddr6x_bin=gddr6x_bin,
+            no_color=args.no_color,
+            ascii_only=args.ascii,
+        )
 
     if args.cmd == "doctor":
         data = run_probe(gddr6x_bin=gddr6x_bin)
@@ -664,12 +721,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
-                lines = [f"{ui.c('cyan', ui.g.arrow)} {cmd}" for cmd in res["commands"]]
-                if res.get("initramfs_content"):
-                    lines.extend(["", ui.c("muted", f"Generated {res.get('initramfs_config', '')}:"), *str(res["initramfs_content"]).splitlines()])
-                lines.append("")
-                lines.extend(ui.c("muted", n) for n in res["notes"])
-                print(ui.card(f"UPSTREAM GUIDE: {args.target.upper()}", lines, accent="cyan"))
+                print(_render_upstream_guide(ui, args.target, res))
             return 0
         needs_root = args.target in (
             "rebar-modprobe",
@@ -709,17 +761,8 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             )
         if args.json:
             print(json.dumps(res, indent=2))
-        elif res.get("status") == "unlocked":
-            print(ui.banner_unlocked(args.target, [f"Target: {res.get('target', 'system')}"] + res.get("notes", [])))
         else:
-            lines = [f"Status : {res.get('status')}", f"Target : {res.get('target', '')}"]
-            if res.get("preview"):
-                lines.extend(["", *str(res["preview"]).splitlines()])
-            if res.get("notes"):
-                lines.extend(["", *(ui.c("muted", n) for n in res["notes"])])
-            if dry:
-                lines.extend(["", ui.c("amber", "Dry-run preview. Re-run with --yes to apply.")])
-            print(ui.card(f"APPLY {args.target.upper()}", lines, accent="cyan"))
+            print(_render_apply_result(ui, args.target, res, dry))
         return 0
 
     if args.cmd == "profile":
@@ -876,32 +919,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         if args.json:
             print(json.dumps(res, indent=2))
         else:
-            rows = []
-            for k, v in res["gpus"].items():
-                rows.append(
-                    [
-                        k,
-                        f"{v['bf16_tflops']:.1f}",
-                        f"{v['fp16_tflops']:.1f}",
-                        f"{v['d2d_gb_s']:.1f} GB/s",
-                        f"{v['mid_pstate'] or '-'} @ {v['mid_mem_mhz'] or 0}",
-                        f"{v['junc_c']:.0f}C" if v["junc_c"] is not None else "n/a",
-                    ]
-                )
-            lines = ui.table(["GPU", "BF16 TF", "FP16 TF", "D2D BW", "MID-LOAD MEM", "VRAM"], rows)
-            dma = res.get("pcie_dma", {})
-            xid_s = "n/a" if res.get("new_xids") is None else str(res["new_xids"])
-            if dma:
-                lines.append("")
-                fg = next(iter(res["gpus"]), "0")
-                bidir_s = f"  {ui.g.dot}  BiDir {dma.get('bidir_gb_s', 0):.1f} GB/s" if "bidir_gb_s" in dma else ""
-                lines.append(f"PCIe DMA (G{fg}): H2D {dma.get('h2d_gb_s', 0):.1f} GB/s  {ui.g.dot}  D2H {dma.get('d2h_gb_s', 0):.1f} GB/s{bidir_s}  {ui.g.dot}  New Xids: {xid_s}")
-            cd = res.get("counters_delta") or {}
-            if cd:
-                pr_tot = sum(v["pcie_replay_delta"] for v in cd.values() if v.get("pcie_replay_delta") is not None)
-                nl_tot = sum(v["nvlink_err_delta"] for v in cd.values() if v.get("nvlink_err_delta") is not None)
-                lines.append(f"Error deltas: PCIe replays +{pr_tot}  {ui.g.dot}  NVLink CRC/replay +{nl_tot}")
-            print(ui.banner_unlocked("Hardware Benchmark Complete", lines, badge="BENCH") if xids_ok else ui.card("BENCH WARNING", lines, accent="red"))
+            print(_render_bench_result(ui, res))
         return 0 if xids_ok else 1
 
     if args.cmd == "tune":
@@ -947,46 +965,17 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         if args.json:
             print(json.dumps(res, indent=2))
         else:
-            xid_s = "n/a" if res.get("new_xids") is None else str(res["new_xids"])
-            lines = [f"Duration: {res['duration_s']}s  {ui.g.dot}  Avg/Peak: {res['combined_power_w']['avg']:.0f}/{res['combined_power_w']['peak']:.0f}W  {ui.g.dot}  New Xids: {xid_s}"]
-            for idx, gs in res["gpus"].items():
-                j_s = f"VRAM {gs['last_5m_junc_c']:.0f}/{gs['peak_junc_c']:.0f}C" if gs["peak_junc_c"] is not None else "VRAM n/a"
-                brk_s = f"  {ui.g.dot}  PwrBrake {gs['hw_pwr_brake_samples']}" if gs.get("hw_pwr_brake_samples") else ""
-                lines.append(f"GPU {idx}: Core pk {gs['peak_core_c']}C (drift {gs['drift_last_10m_c']:+.2f}C)  {ui.g.dot}  {j_s}  {ui.g.dot}  {gs['busy_sm_mhz']:.0f} MHz{brk_s}")
-            for ep_n, es in (res.get("endpoints") or {}).items():
-                if es.get("ttft_med_ms") is not None:
-                    lines.append(
-                        f"EP {ep_n}: ok={es['reqs_ok']} err={es['reqs_err']}  {ui.g.dot}  TTFT {es['ttft_med_ms']}ms  "
-                        f"{ui.g.dot}  ITL {es['itl_med_ms']}/{es['itl_p99_ms']}ms (med/p99)  {ui.g.dot}  drift {es['tok_s_drift_pct']}%"
-                    )
-            for reason in res.get("fail_reasons", []):
-                lines.append(ui.c("red", f"Reason: {reason}"))
-            print(ui.banner_unlocked("Thermal Soak Passed", lines, badge="PASS") if res["passed"] else ui.card("THERMAL SOAK FAILED", lines, accent="red"))
+            print(_render_soak_result(ui, res))
         return 0 if res["passed"] else 1
 
     if args.cmd == "env":
         info = build_env_profile(args.engine, run_probe(gddr6x_bin=gddr6x_bin), tp=args.tp, gpus=parse_gpu_list(args.gpus))
-        if args.json:
-            print(json.dumps(info, indent=2))
-        else:
-            lines = [f"export {k}={v}" for k, v in info["env"].items()]
-            lines.extend(f"unset {k}" for k in info["unset"])
-            if info["notes"]:
-                lines.append("")
-                lines.extend(ui.c("muted", n) for n in info["notes"])
-            print(ui.card(f"ENV PROFILE: {info['engine'].upper()} (TP={info['tp']})", lines, accent="cyan"))
+        print(json.dumps(info, indent=2) if args.json else _render_env_profile(ui, info))
         return 0
 
     if args.cmd == "docker-args":
         info = build_docker_args(run_probe(gddr6x_bin=gddr6x_bin), tp=args.tp, gpus=parse_gpu_list(args.gpus))
-        if args.json:
-            print(json.dumps(info, indent=2))
-        else:
-            lines = list(info["flags"])
-            if info["notes"]:
-                lines.append("")
-                lines.extend(ui.c("muted", n) for n in info["notes"])
-            print(ui.card(f"DOCKER ARGS (TP={info['tp']})", lines, accent="cyan"))
+        print(json.dumps(info, indent=2) if args.json else _render_docker_args(ui, info))
         return 0
 
     if args.cmd == "comm":
