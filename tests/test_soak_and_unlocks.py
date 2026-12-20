@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from frieza.stress import check_memory_retry_plateau, torch_device_bdf
+from frieza.soak import parse_endpoint, run_soak
+from frieza.stress import check_memory_retry_plateau, run_tune, torch_device_bdf
 from frieza.thermals import read_xid_count
 from frieza.unlocks import (
     CpuDmaLatencyGuard,
@@ -20,6 +21,7 @@ from frieza.unlocks import (
     apply_pcie_acs_disable,
     apply_pcie_relaxed_ordering,
     apply_persistence_mode,
+    build_vbios_guide,
     plan_p2p_driver,
     plan_tensor_unlock,
 )
@@ -78,9 +80,13 @@ class TestSoakAndUnlocks(unittest.TestCase):
         self.assertEqual(plan["targets_param"], "gpu_unlock.targets=all")
         self.assertIn("sudo make install", joined)
         self.assertIn("initramfs_content", plan)
+        self.assertIn("./frieza bench", plan["verify_commands"])
+        self.assertNotIn("query-tensor-rates || true", "\n".join(plan["verify_commands"]))
 
         p2p = plan_p2p_driver({"driver": {"version": "595.112.07"}, "secure_boot": "enabled"})
         self.assertIn("KERNELRELEASE", p2p["dkms_template"])
+        self.assertIn("git apply", "\n".join(p2p["commands"]))
+        self.assertTrue(any(k in "\n".join(p2p["commands"]) for k in ("update-initramfs", "mkinitcpio", "dracut")))
         self.assertTrue(any("MOK" in n for n in p2p["notes"]))
 
     def test_memory_retry_plateau_detector(self):
@@ -118,6 +124,106 @@ class TestSoakAndUnlocks(unittest.TestCase):
         self.assertIn("NVreg_EnablePCIERelaxedOrderingMode=1", ro["preview"])
         with CpuDmaLatencyGuard(5, dev_path=Path(tempfile.gettempdir()) / "nonexistent_dma_lat_guard") as g:
             self.assertFalse(g.active)
+
+    def test_parse_endpoint_v1_and_colon_models(self):
+        ep1 = parse_endpoint("main=http://localhost:8000/v1/=llama3:8b")
+        self.assertEqual(ep1["url"], "http://localhost:8000")
+        self.assertEqual(ep1["model"], "llama3:8b")
+        self.assertEqual(ep1["workers"], 2)
+        self.assertEqual(ep1["prefill_words"], 4500)
+
+        ep2 = parse_endpoint("w=http://127.0.0.1:8001/v1=qwen:35b:4:3000")
+        self.assertEqual(ep2["url"], "http://127.0.0.1:8001")
+        self.assertEqual(ep2["model"], "qwen:35b")
+        self.assertEqual(ep2["workers"], 4)
+        self.assertEqual(ep2["prefill_words"], 3000)
+
+        with self.assertRaises(ValueError):
+            parse_endpoint("bad=http://localhost:8000=")
+
+    def test_soak_therm_thr_and_drift_populate_fail_reasons(self):
+        # Advance simulated clock across 1205s in 300s steps so mid/end windows exist.
+        ticks = iter([0.0, 0.0, 350.0, 750.0, 1150.0, 1205.0, 1205.0])
+        rows_seq = iter(
+            [
+                [{"index": 0, "core_c": 60, "junc_c": 76.0, "junc_source": "nvapi", "hotspot_c": 68.0, "fan_pct": 55, "power_w": 300.0, "power_limit_w": 310, "gr_mhz": 1950, "mem_mhz": 10601, "pstate": "P0", "util_pct": 99, "pwr_cap_active": False, "hw_therm_thr": True, "sw_therm_thr": False}],
+                [{"index": 0, "core_c": 61, "junc_c": 77.0, "junc_source": "nvapi", "hotspot_c": 69.0, "fan_pct": 55, "power_w": 300.0, "power_limit_w": 310, "gr_mhz": 1950, "mem_mhz": 10601, "pstate": "P0", "util_pct": 99, "pwr_cap_active": False, "hw_therm_thr": False, "sw_therm_thr": False}],
+                [{"index": 0, "core_c": 63, "junc_c": 79.0, "junc_source": "nvapi", "hotspot_c": 71.0, "fan_pct": 60, "power_w": 300.0, "power_limit_w": 310, "gr_mhz": 1950, "mem_mhz": 10601, "pstate": "P0", "util_pct": 99, "pwr_cap_active": False, "hw_therm_thr": False, "sw_therm_thr": False}],
+                [{"index": 0, "core_c": 66, "junc_c": 82.0, "junc_source": "nvapi", "hotspot_c": 74.0, "fan_pct": 65, "power_w": 300.0, "power_limit_w": 310, "gr_mhz": 1950, "mem_mhz": 10601, "pstate": "P0", "util_pct": 99, "pwr_cap_active": False, "hw_therm_thr": False, "sw_therm_thr": False}],
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("frieza.soak.time.time", side_effect=lambda: next(ticks, 1205.0)),
+                patch("frieza.soak.time.sleep"),
+                patch("frieza.soak.query_gpus", side_effect=lambda **kw: (next(rows_seq), {})),
+                patch("frieza.soak.read_xid_count", return_value=0),
+                patch("frieza.soak._snapshot_hw_counters", return_value={}),
+                patch("frieza.soak.NVMLClient") as mock_nvml_cls,
+                patch("frieza.soak.detect_p0_active", return_value=True),
+                patch("frieza.soak._wait_health", return_value=True),
+                patch("frieza.soak.MemoryChannels", side_effect=OSError("no nvapi")),
+            ):
+                mock_nvml_cls.return_value.__enter__.return_value.read_offsets.return_value = (120, 1700, 310)
+                ep = [{"name": "t", "url": "http://127.0.0.1:9999", "model": "m", "workers": 0, "prefill_words": 10}]
+                summary = run_soak(gpu_ids=(0,), duration_s=1200, endpoints=ep, out_dir=td, standalone=False, print_fn=lambda _s: None)
+            self.assertFalse(summary["passed"])
+            joined = "\n".join(summary["fail_reasons"])
+            self.assertIn("thermal-throttle", joined)
+            self.assertIn("drifted", joined)
+            self.assertEqual(summary["applied_offsets"]["0"]["gpc_mhz"], 120)
+            self.assertTrue(Path(summary["summary_path"]).is_file())
+
+    def test_run_tune_finally_clock_cap_restore_and_p2_pstate(self):
+        from frieza.nvml import NVML_PSTATE_2
+
+        with self.assertRaises(ValueError):
+            run_tune((0,), p0_active=True, duration_per_step=0.0, dry_run=True)
+
+        fake_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "needs_reset": False, "core_c": 40, "junc_c": 50.0}]
+        fake_stress = {"ok": True, "gpus": {"0": {"median_gb_s": 940.0, "iqr_pct": 0.4}}}
+        fake_torch = MagicMock()
+
+        for prior_og, expect_rgc in ((120, False), (0, True)):
+            fake_nvml = MagicMock()
+            fake_nvml.read_offsets.return_value = (prior_og, 1500, 310)
+            fake_nvml.read_pcie_replay_counter.return_value = 0
+            cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, **_kw):
+                cmds.append(cmd)
+                return MagicMock(returncode=0)
+
+            with tempfile.TemporaryDirectory() as td:
+                with (
+                    patch("frieza.stress.is_root", return_value=True),
+                    patch("frieza.stress._require_torch", return_value=fake_torch),
+                    patch("frieza.stress.query_gpus", return_value=(fake_rows, {})),
+                    patch("frieza.stress.map_nvml_to_torch_devices", return_value={0: 0}),
+                    patch("frieza.stress.NVMLClient", return_value=fake_nvml),
+                    patch("frieza.stress.run_stress", return_value=fake_stress),
+                    patch("frieza.stress.resolve_user_home", return_value=Path(td)),
+                    patch("subprocess.run", side_effect=fake_subproc),
+                ):
+                    rep = run_tune((0,), p0_active=False, duration_per_step=1.0, dry_run=False)
+                self.assertIn("timestamp_utc", rep)
+                self.assertEqual(rep["gpus"]["0"]["pci_bus_id"], "0000:01:00.0")
+                self.assertEqual(any("-rgc" in c for c in cmds), expect_rgc)
+                self.assertTrue(any(c.kwargs.get("pstate") == NVML_PSTATE_2 for c in fake_nvml.set_offsets.call_args_list))
+
+    def test_acs_backup_notes_and_vbios_resource1_resize(self):
+        with patch("frieza.unlocks._is_virtualized", return_value=False):
+            acs = apply_pcie_acs_disable(dry_run=True)
+        self.assertTrue(any("acs_orig.json" in n for n in acs["notes"]))
+        self.assertTrue(any("resets on reboot" in n for n in acs["notes"]))
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_probe = {
+                "gpus": [{"index": 0, "is_3090": True, "pci_bus_id": "0000:01:00.0", "name": "RTX 3090", "bar1_mib": 256, "vbios": "94.02.26"}],
+            }
+            guide = build_vbios_guide(fake_probe)
+            self.assertIn("resource1_resize", guide["cards"][0])
+            self.assertTrue(any("resource1_resize" in s for s in guide["steps"]))
 
 
 if __name__ == "__main__":

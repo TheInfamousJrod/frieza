@@ -18,9 +18,10 @@ from typing import Any
 import urllib.request
 import uuid
 
+from frieza.nvml import NVMLClient
 from frieza.profiles import FanGuard, detect_p0_active
 from frieza.stress import _diff_hw_counters, _snapshot_hw_counters, map_nvml_to_torch_devices
-from frieza.thermals import MemoryChannels, query_gpus, read_xid_count, resolve_user_home
+from frieza.thermals import MemoryChannels, chown_to_invoking_user, query_gpus, read_xid_count, resolve_user_home
 
 VOCAB_CHUNK = (
     "distributed systems thermal equilibrium tensor parallel memory bandwidth kernel fusion "
@@ -43,12 +44,25 @@ def parse_endpoint(spec: str) -> dict[str, Any]:
     parts = spec.split("=", 2)
     if len(parts) != 3:
         raise ValueError(f"Invalid --endpoint {spec!r}; expected name=url=model[:workers[:prefill_words]]")
-    name, url, tail = parts
-    tparts = tail.split(":")
-    model = tparts[0]
-    workers = int(tparts[1]) if len(tparts) > 1 and tparts[1] else 2
-    prefill_words = int(tparts[2]) if len(tparts) > 2 and tparts[2] else 4500
-    return {"name": name, "url": url.rstrip("/"), "model": model, "workers": workers, "prefill_words": prefill_words}
+    name, raw_url, tail = parts
+    url = raw_url.rstrip("/")
+    if url.endswith("/v1"):
+        url = url[:-3].rstrip("/")
+    segs = tail.split(":")
+    workers = 2
+    prefill_words = 4500
+    if len(segs) >= 3 and segs[-1].isdigit() and segs[-2].isdigit():
+        workers = int(segs[-2])
+        prefill_words = int(segs[-1])
+        model = ":".join(segs[:-2])
+    elif len(segs) >= 2 and segs[-1].isdigit():
+        workers = int(segs[-1])
+        model = ":".join(segs[:-1])
+    else:
+        model = tail
+    if not model:
+        raise ValueError(f"Invalid --endpoint {spec!r}; model name cannot be empty.")
+    return {"name": name, "url": url, "model": model, "workers": workers, "prefill_words": prefill_words}
 
 
 def _wait_health(ep: dict[str, Any], api_key: str, timeout_s: int = 120) -> bool:
@@ -429,8 +443,12 @@ def run_soak(
         mid_avg = sum(w_mid) / len(w_mid) if w_mid else (peak_core or 0.0)
         end_avg = sum(w_end) / len(w_end) if w_end else (peak_core or 0.0)
         drift = end_avg - mid_avg if (w_mid and w_end) else 0.0
-        if therm_thr > 0 or (duration_s >= 1200 and drift >= 1.5):
+        if therm_thr > 0:
             any_fail = True
+            fail_reasons.append(f"GPU {idx} experienced {therm_thr} thermal-throttle sample(s).")
+        if duration_s >= 1200 and drift >= 1.5:
+            any_fail = True
+            fail_reasons.append(f"GPU {idx} core temperature drifted {drift:+.2f} C in the last 10 min (>= 1.5 C ceiling).")
 
         j_end = [r["junc_c"] for e, r in arr if e >= actual_s - 300 and r["junc_c"] is not None]
         vram_used_vals = [r["vram_used_mib"] for _, r in arr if r.get("vram_used_mib") is not None]
@@ -499,12 +517,22 @@ def run_soak(
 
     p0_active = detect_p0_active()
     target_list = sorted(gpu_ids) if gpu_ids else sorted(samples.keys())
+    applied_offsets: dict[str, dict[str, int | None]] = {}
+    if target_list:
+        try:
+            with NVMLClient(tuple(target_list)) as nvml_off:
+                for idx in target_list:
+                    og, om, opl = nvml_off.read_offsets(idx)
+                    applied_offsets[str(idx)] = {"gpc_mhz": og, "mem_mhz": om, "pl_w": opl}
+        except Exception:
+            pass
     summary = {
         "timestamp_utc": ts,
         "duration_s": round(actual_s, 1),
         "standalone": standalone,
         "target_gpus": target_list,
         "p0_active": p0_active,
+        "applied_offsets": applied_offsets,
         "aborted": aborted,
         "abort_reason": abort_reason,
         "fail_reasons": fail_reasons,
@@ -522,10 +550,12 @@ def run_soak(
         "summary_path": str(summary_path),
     }
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    chown_to_invoking_user(summary_path)
 
     if summary["passed"] and actual_s >= 1800:
         receipt_path = resolve_user_home() / ".config/frieza/soak_pass.json"
         receipt_path.parent.mkdir(parents=True, exist_ok=True)
         receipt_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        chown_to_invoking_user(receipt_path)
 
     return summary

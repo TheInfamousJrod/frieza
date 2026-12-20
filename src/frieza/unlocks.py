@@ -336,7 +336,7 @@ def plan_tensor_unlock(probe: dict[str, Any] | None = None) -> dict[str, Any]:
         "initramfs_config": init_plan.config_path,
         "initramfs_content": init_plan.new_content,
         "commands": cmds,
-        "verify_commands": list(init_plan.verify_commands) + ["journalctl -k -b | grep 'gpu_unlock: unlocked'", "query-tensor-rates || true"],
+        "verify_commands": list(init_plan.verify_commands) + ["journalctl -k -b | grep 'gpu_unlock: unlocked'", "./frieza bench"],
         "notes": notes,
     }
 
@@ -345,6 +345,11 @@ def plan_p2p_driver(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     data = probe or run_probe()
     distro = detect_distro("/")
     ver = data.get("driver", {}).get("version") or "<YOUR_DRIVER_VERSION>"
+    init_cmd = (
+        "sudo mkinitcpio -P"
+        if distro.initramfs == "mkinitcpio"
+        else ("sudo dracut --regenerate-all --force" if distro.initramfs == "dracut" else "sudo update-initramfs -u -k $(uname -r)")
+    )
     dkms_conf = (
         f'PACKAGE_NAME="nvidia-frieza-p2p"\n'
         f'PACKAGE_VERSION="{ver}"\n'
@@ -356,12 +361,13 @@ def plan_p2p_driver(probe: dict[str, Any] | None = None) -> dict[str, Any]:
     cmds = [
         build_prereqs_command(distro),
         f"WORKDIR=$(mktemp -d) && git clone --depth 1 --branch {ver} https://github.com/NVIDIA/open-gpu-kernel-modules.git \"$WORKDIR/nvidia-open-p2p\"",
-        "# Apply aikitoria (NVLink4 + BAR1-P2P) and QuixiAI (WRX80 CNS / p2p_caps) patches matching your driver tag.",
+        "# Fetch and apply the NVLink4 + BAR1-P2P patch matching your exact driver tag:",
         "# Upstream refs: https://github.com/aikitoria/open-gpu-kernel-modules  and  https://github.com/QuixiAI",
-        "cd \"$WORKDIR/nvidia-open-p2p\" && make -j$(nproc) modules KERNELRELEASE=$(uname -r) NV_EXCLUDE_BUILD_MODULES=''",
+        "cd \"$WORKDIR/nvidia-open-p2p\" && git apply /path/to/<driver-matching-p2p>.patch",
+        "make -j$(nproc) modules KERNELRELEASE=$(uname -r) NV_EXCLUDE_BUILD_MODULES=''",
         "sudo mkdir -p /lib/modules/$(uname -r)/updates/nvidia-frieza-p2p",
         "sudo cp kernel-open/*.ko /lib/modules/$(uname -r)/updates/nvidia-frieza-p2p/",
-        "sudo depmod -a && sudo update-initramfs -u -k $(uname -r)  # or mkinitcpio -P / dracut",
+        f"sudo depmod -a && {init_cmd}",
         'rm -rf "$WORKDIR"',
     ]
     return {
@@ -479,7 +485,17 @@ def apply_pcie_acs_disable(dry_run: bool = True, revert: bool = False) -> dict[s
             "preview": "Virtual machine detected; skipping ACS disable to preserve IOMMU isolation.",
             "notes": ["Do not disable PCIe ACS inside virtualized guests or VFIO passthrough hosts."],
         }
-    cmds: list[str] = []
+    state_path = Path("/var/lib/frieza/acs_orig.json")
+    saved: dict[str, str] = {}
+    try:
+        if state_path.is_file():
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                saved = {str(k): str(v) for k, v in raw.items()}
+    except Exception:
+        saved = {}
+
+    bdfs: list[str] = []
     if shutil.which("lspci"):
         try:
             r = subprocess.run(["lspci", "-d", "::0604"], capture_output=True, text=True, timeout=5, check=False)
@@ -487,31 +503,61 @@ def apply_pcie_acs_disable(dry_run: bool = True, revert: bool = False) -> dict[s
                 for ln in r.stdout.splitlines():
                     bdf = ln.split()[0] if ln.split() else ""
                     if bdf:
-                        val = "001d" if revert else "0000"
-                        cmds.append(f"sudo setpci -s {bdf} ECAP_ACS+0x6.w={val}")
+                        bdfs.append(bdf)
         except Exception:
             pass
-    if not cmds:
-        val = "001d" if revert else "0000"
-        cmds.append(f"sudo setpci -s <root-port-bdf> ECAP_ACS+0x6.w={val}")
+    if revert:
+        cmds = [f"sudo setpci -s {b} ECAP_ACS+0x6.w={saved[b]}" for b in bdfs if b in saved]
+        if not cmds:
+            cmds = [f"# No saved ACS register backup at {state_path}; reboot to restore BIOS defaults."]
+    else:
+        cmds = [f"sudo setpci -s {b} ECAP_ACS+0x6.w=0000" for b in bdfs] or ["sudo setpci -s <root-port-bdf> ECAP_ACS+0x6.w=0000"]
+
     notes = [
-        "Uses symbolic ECAP_ACS+0x6.w register addressing (never hardcoded config-space offsets).",
-        "Prefer disabling ACS in motherboard BIOS so settings persist cleanly across reboots.",
-        "If ACS is needed for VM/VFIO GPU passthrough, leave ACS enabled.",
+        "Live runtime tweak via setpci (takes effect immediately, resets on reboot).",
+        "Uses symbolic ECAP_ACS+0x6.w register addressing and saves original values to /var/lib/frieza/acs_orig.json before changing.",
+        "Prefer disabling ACS in motherboard BIOS for clean reboot persistence; leave ACS enabled for VM/VFIO GPU passthrough.",
     ]
     if dry_run:
         return {"status": "dry-run", "target": "PCIe ACS", "preview": "\n".join(cmds), "notes": notes}
     if not is_root():
         raise PermissionError("Modifying PCIe ACSCtl requires root (sudo).")
     applied = 0
-    for cmd in cmds:
-        parts = cmd.replace("sudo ", "").split()
-        if "<" in cmd:
-            continue
-        rc = subprocess.run(parts, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if revert:
+        for b in bdfs:
+            if b not in saved:
+                continue
+            rc = subprocess.run(
+                ["setpci", "-s", b, f"ECAP_ACS+0x6.w={saved[b]}"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            if rc == 0:
+                applied += 1
+        return {"status": "reverted", "target": f"PCIe ACS ({applied} port(s) restored)", "notes": notes}
+
+    new_saved = dict(saved)
+    for b in bdfs:
+        if b not in new_saved:
+            rr = subprocess.run(["setpci", "-s", b, "ECAP_ACS+0x6.w"], capture_output=True, text=True, check=False)
+            if rr.returncode == 0 and rr.stdout.strip():
+                new_saved[b] = rr.stdout.strip().splitlines()[0].strip()
+        rc = subprocess.run(
+            ["setpci", "-s", b, "ECAP_ACS+0x6.w=0000"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
         if rc == 0:
             applied += 1
-    return {"status": "reverted" if revert else "unlocked", "target": f"PCIe ACS ({applied} port(s))", "notes": notes}
+    if new_saved:
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(new_saved, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return {"status": "unlocked", "target": f"PCIe ACS ({applied} port(s))", "notes": notes}
 
 
 def apply_pcie_relaxed_ordering(dry_run: bool = True, revert: bool = False) -> dict[str, Any]:
@@ -626,15 +672,25 @@ def build_vbios_guide(probe: dict[str, Any] | None = None) -> dict[str, Any]:
         if not g.get("is_3090"):
             continue
         bar1 = g.get("bar1_mib")
+        bdf = g["pci_bus_id"]
+        resize_mask = ""
+        if bdf and bdf != "n/a":
+            rp = Path("/sys/bus/pci/devices") / bdf / "resource1_resize"
+            try:
+                if rp.exists():
+                    resize_mask = rp.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
         cards.append(
             {
                 "index": g["index"],
-                "pci_bus_id": g["pci_bus_id"],
+                "pci_bus_id": bdf,
                 "name": g["name"],
                 "pci_id": g.get("pci_id", ""),
                 "subsystem_id": g.get("subsystem_id", ""),
                 "vbios": g.get("vbios", "unknown"),
                 "bar1_mib": bar1,
+                "resource1_resize": resize_mask,
                 "needs_rebar_vbios": (bar1 is not None and bar1 <= 256),
             }
         )
@@ -644,8 +700,8 @@ def build_vbios_guide(probe: dict[str, Any] | None = None) -> dict[str, Any]:
         "steps": [
             "1. Frieza never executes nvflash or modifies GPU firmware automatically.",
             "2. First enable Above 4G Decoding and Re-Size BAR in motherboard BIOS (plus Native UEFI, Launch CSM Disabled, ACS Disabled).",
-            "3. Only if BAR1 remains 256 MiB after BIOS + NVreg_EnableResizableBar=1, back up each GPU's current ROM: sudo nvflash --index=<N> --save backup_gpu<N>.rom",
-            "4. Match any official OEM ReBAR VBIOS strictly to the exact PCI Subsystem ID shown above.",
-            "5. Keep stock backups on two separate drives before flashing one card at a time.",
+            "3. If resource1_resize is non-zero, your VBIOS already supports ReBAR (check BIOS + NVreg_EnableResizableBar=1 before considering a flash).",
+            "4. Only if BAR1 remains 256 MiB after BIOS + NVreg_EnableResizableBar=1, back up each GPU's current ROM: sudo nvflash --index=<N> --save backup_gpu<N>.rom",
+            "5. Vendor ReBAR update only: match exact PCI Subsystem ID shown above (never cross-flash another vendor's ROM). Keep stock backups on two drives.",
         ],
     }

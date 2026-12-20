@@ -68,6 +68,26 @@ def resolve_user_home() -> Path:
     return Path.home()
 
 
+def chown_to_invoking_user(path: Path) -> None:
+    """When running under sudo, return ownership of written files to SUDO_UID:SUDO_GID."""
+    if not is_root() or not hasattr(os, "chown"):
+        return
+    uid_s = os.environ.get("SUDO_UID", "").strip()
+    gid_s = os.environ.get("SUDO_GID", "").strip()
+    if not (uid_s.isdigit() and gid_s.isdigit()):
+        return
+    uid, gid = int(uid_s), int(gid_s)
+    if uid == 0:
+        return
+    try:
+        os.chown(path, uid, gid)
+        parent = path.parent
+        if parent.name == "frieza" and parent.parent.name == ".config":
+            os.chown(parent, uid, gid)
+    except OSError:
+        pass
+
+
 def normalize_bdf(raw: str) -> str:
     """Normalize nvidia-smi 8-digit domain BDFs (00000000:01:00.0) to sysfs format."""
     parts = raw.strip().lower().split(":")

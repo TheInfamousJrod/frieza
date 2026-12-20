@@ -35,8 +35,22 @@ class TestCLI(unittest.TestCase):
     def test_sudo_policy_print_scoped(self):
         rc, out, _ = self._run(["sudo-policy", "--print-scoped"])
         self.assertEqual(rc, 0)
-        self.assertIn("/etc/sudoers.d/", out)
-        self.assertIn("systemd-run", out)
+        self.assertIn("removed for security", out)
+        self.assertNotIn("/etc/sudoers.d/", out)
+        self.assertNotIn("systemd-run", out)
+
+        rc_j, out_j, _ = self._run(["--json", "sudo-policy", "--print-scoped"])
+        self.assertEqual(rc_j, 0)
+        self.assertTrue(json.loads(out_j)["removed"])
+
+        rc_m, out_m, _ = self._run(["--json", "sudo-policy"])
+        self.assertEqual(rc_m, 0)
+        self.assertEqual(json.loads(out_m)["modes"], ["none", "prompt"])
+
+        # Legacy --sudo-mode scoped stays accepted and behaves like prompt.
+        rc_s, out_s, _ = self._run(["--json", "--sudo-mode", "scoped", "sudo-policy"])
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(json.loads(out_s)["modes"], ["none", "prompt"])
 
     def test_comm_dry_run_does_not_mutate(self):
         with tempfile.TemporaryDirectory() as td:
@@ -182,6 +196,98 @@ class TestCLI(unittest.TestCase):
         )
         self.assertIn("WARNING: ACTION REQUIRED", rendered)
         self.assertIn("BAR1 < 24 GiB", rendered)
+
+    def test_render_tune_and_bench_new_xids_none_and_p2p(self):
+        from frieza.cli import _render_bench_result, _render_tune_result
+        from frieza.ui import UI
+
+        ui = UI(color=False, ascii_only=True, width=100)
+        dry_t = _render_tune_result(
+            ui,
+            {
+                "status": "dry-run",
+                "gpu_ids": [0],
+                "p0_active": True,
+                "gpc_steps_mhz": [90, 120],
+                "mem_steps_mhz": [1200, 1500],
+                "duration_per_step_s": 8.0,
+                "estimated_total_s": 40.0,
+            },
+        )
+        self.assertIn("TUNE DRY-RUN", dry_t)
+        self.assertIn("40.0s", dry_t)
+
+        done_t = _render_tune_result(
+            ui,
+            {"gpus": {"0": {"best_gpc_mhz": 120, "best_mem_mhz": 1500, "history": []}}},
+        )
+        self.assertIn("Per-Card Binning Complete", done_t)
+        self.assertIn("+120 MHz", done_t)
+        self.assertIn("+1500 MHz", done_t)
+
+        fake_bench = {
+            "gpus": {
+                "0": {"bf16_tflops": 141.0, "fp16_tflops": 142.0, "d2d_gb_s": 941.0, "mid_pstate": "P0", "mid_mem_mhz": 10601, "junc_c": 62.0}
+            },
+            "pcie_dma": {"h2d_gb_s": 26.0, "d2h_gb_s": 25.8, "bidir_gb_s": 44.5},
+            "p2p_pairs": {"0->1": 52.5, "1->0": 52.4},
+            "new_xids": None,
+        }
+        rendered_b = _render_bench_result(ui, fake_bench)
+        self.assertIn("P2P matrix (2 directed pair(s)): 52.4-52.5 GB/s", rendered_b)
+        self.assertIn("Xid count unavailable", rendered_b)
+        self.assertIn("Hardware Benchmark Complete", rendered_b)
+
+        with patch("frieza.cli.run_bench", return_value=fake_bench):
+            rc_none, _, _ = self._run(["bench", "--gpus", "0"])
+        self.assertEqual(rc_none, 0)
+
+        with patch("frieza.cli.run_bench", return_value=dict(fake_bench, new_xids=2)):
+            rc_bad, out_bad, _ = self._run(["bench", "--gpus", "0"])
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("NEW XIDS DETECTED", out_bad)
+
+    def test_auto_tp_three_gpus_comm_default_and_share_four_file_bundle(self):
+        from frieza.cli import build_env_profile, build_parser
+        from frieza.share import capture_snapshot, save_snapshot
+
+        ap = build_parser()
+        ns = ap.parse_args(["comm", "install"])
+        self.assertEqual(ns.engine, "vllm")
+
+        probe3 = {
+            "gpus": [{"index": i, "is_3090": True} for i in (0, 1, 2)],
+            "topology": {"nvlink_pairs": [], "nvlink_pairs_count": 0, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 6},
+            "p0_profile": {"active": True, "system_active": True},
+        }
+        env3 = build_env_profile("vllm", probe3, tp=None)
+        self.assertEqual(env3["tp"], 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            after_p = root / "after.json"
+            snap = capture_snapshot(
+                {
+                    "gpus": [{"index": 0, "is_3090": True, "bar1_mib": 32768, "core_c": 60, "junc_c": 78.0, "power_limit_w": 310, "pstate": "P0", "mem_mhz": 10601}],
+                    "topology": {"nvlink_pairs_count": 0, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 0},
+                    "driver": {"version": "595.112.07"},
+                    "distro": {"family": "ubuntu-debian"},
+                    "xid_count": 0,
+                    "optimizations": [{"id": "p0_unlock", "status": "ALREADY_ACTIVE"}],
+                },
+                label="after",
+            )
+            save_snapshot(snap, after_p)
+            out_base = root / "bundle"
+            with patch("frieza.cli.export_png", return_value=(False, "rasterizer unavailable")):
+                rc, out, _ = self._run(["--json", "share", "--after", str(after_p), "--out", str(out_base)])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out)
+            self.assertTrue(Path(payload["svg"]).is_file())
+            self.assertTrue(Path(payload["txt"]).is_file())
+            self.assertTrue(Path(payload["diff_json"]).is_file())
+            self.assertIn("Baseline: stock RTX 3090 reference defaults", Path(payload["txt"]).read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(Path(payload["diff_json"]).read_text(encoding="utf-8"))["reference_baseline"], True)
 
 
 if __name__ == "__main__":

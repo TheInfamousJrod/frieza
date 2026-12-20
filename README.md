@@ -4,7 +4,7 @@ Linux RTX 3090 (SM86) LLM Optimization Suite.
 
 Frieza scans your Linux system, maps every RTX 3090 hardware and software optimization you are eligible for, separates zero-sudo actions from root/reboot changes, enforces hardware safety guardrails, runs stress and 30-minute thermal soak certification, and exports privacy-sanitized before/after shareable results cards.
 
-- Pure Python 3.10+ standard library + `ctypes` (optional PyTorch/CUDA for stress, tuning, benchmarks, and communicators)
+- Pure Python 3.10+ standard library + `ctypes` (optional PyTorch/CUDA via `pip install -e .[gpu]` for stress, tuning, benchmarks, and communicators)
 - Apache-2.0 license
 - Companion live monitor (separate project, not bundled): [RigTop](https://github.com/TheInfamousJrod/rigtop)
 
@@ -19,7 +19,7 @@ chmod +x frieza
 ./frieza doctor
 ```
 
-Run `./frieza` with no arguments on a terminal to open the interactive menu and Guided Optimizer Wizard (or `./frieza wizard` to jump straight into the wizard). Zero-sudo optimizations run directly in-process after a dry-run preview; root optimizations show a dry-run preview plus the exact copy-paste `sudo` command with `[r] Run with sudo now`, `[c] Keep command only`, or `[s] Skip` (respecting `--sudo-mode prompt|none|scoped`).
+Run `./frieza` with no arguments on a terminal to open the interactive menu and Guided Optimizer Wizard (or `./frieza wizard` to jump straight into the wizard). Zero-sudo optimizations run directly in-process after a dry-run preview; root optimizations show a dry-run preview plus the exact copy-paste `sudo` command with `[r] Run with sudo now`, `[c] Keep command only`, or `[s] Skip` (respecting `--sudo-mode prompt|none`). Legacy `--sudo-mode scoped` is still accepted and maps to `prompt`.
 
 Useful read-only commands (no root required):
 
@@ -30,7 +30,7 @@ Useful read-only commands (no root required):
 ./frieza env --engine sglang # Recommended env vars (strips expandable_segments on TP >= 2)
 ./frieza docker-args --tp 4  # Recommended docker run flags for P0 + P2P containers
 ./frieza vbios-guide         # Read-only PCI Subsystem ID, VBIOS, and BAR1 checklist
-./frieza sudo-policy         # Privilege model (none / prompt / scoped)
+./frieza sudo-policy         # Privilege model (prompt / none)
 ```
 
 ---
@@ -61,7 +61,7 @@ Frieza includes reversible, fail-closed communicator hooks for both **vLLM** and
 
 Prerequisites & environment notes:
 - Run `./frieza env --engine <vllm|sglang> --tp <N>` to print exact recommended exports. Always set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and place NVLink-paired GPUs adjacent in `CUDA_VISIBLE_DEVICES` (for example `0,1,2,3` for `TP4` or `0,1,2,3,4,5` for `TP6`).
-- Avoid `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on `TP >= 2` (it can interfere with CUDA IPC/P2P graphs), and do not set `CUDA_DEVICE_MAX_CONNECTIONS=1` when using Copy-Engine DMA overlap.
+- Avoid `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on SGLang `TP >= 2` (or PyTorch-allocator custom IPC), and do not set `CUDA_DEVICE_MAX_CONNECTIONS=1` when using Copy-Engine DMA overlap. On vLLM long-context runs with Frieza's raw `cudaMalloc` communicators, `expandable_segments:True` is safe and helps prevent KV-cache fragmentation.
 - First run compiles the CUDA extension inline; ensure `nvcc` and `ninja` are available on `PATH`.
 - Inside Docker containers, run `./frieza docker-args --tp <N>` for the matching `--ipc=host`, `--ulimit memlock=-1:-1`, `NCCL_P2P_LEVEL=SYS`, and read-only P0 profile bind-mount flags.
 
@@ -148,18 +148,28 @@ Practical guidance:
 
 ![Frieza Before/After Results Card](assets/before-after-example.png)
 
-Capture a privacy-sanitized snapshot before tuning (zero hostnames, IPs, usernames, or local paths), then generate a `1200x675` dark-theme SVG/PNG comparison card plus copyable summary text:
+Capture a privacy-sanitized snapshot before tuning (zero hostnames, IPs, usernames, or local paths), then generate a 4-file shareable bundle: `1200x675` dark-theme `.svg`, `.png` (when a rasterizer is available), copyable `.txt`, and `_diff.json` (snapshots include `frieza_version`, `repo_url`, and `generator` metadata):
 
 ```bash
+./frieza bench --json > before_bench.json
 ./frieza snapshot --label before --bench-json before_bench.json
 # ... apply optimizations and re-benchmark ...
+./frieza bench --json > after_bench.json
 ./frieza snapshot --label after --bench-json after_bench.json --soak-json soak_summary.json
 ./frieza share --before ~/.config/frieza/snapshots/before.json \
                --after  ~/.config/frieza/snapshots/after.json \
                --out    ./rtx3090-results
 ```
 
-If you already unlocked your rig before capturing a baseline, omit `--before` to compare against clean stock RTX 3090 reference defaults (clearly labeled on the card). PNG conversion uses `rsvg-convert`, `inkscape`, `cairosvg`, or headless Chromium when available, and always writes the self-contained `.svg`.
+If you already unlocked your rig before capturing a baseline, omit `--before` to compare against clean stock RTX 3090 reference defaults (clearly labeled `(reference)` on the card and in the `.txt` summary). PNG conversion uses `rsvg-convert`, `inkscape`, `cairosvg`, or headless Chromium when available, and always writes `.svg`, `.txt`, and `_diff.json`.
+
+---
+
+## Persistence & Undo
+
+- **Runtime-only (reset on reboot):** GPU power limits, graphics clock caps, GPC/memory offsets, live `pcie-acs` disables (original register values are backed up to `/var/lib/frieza/acs_orig.json` for `--revert`), non-persistent CPU governor changes, non-persistent persistence mode, and live `/dev/shm` remounts.
+- **Persistent on disk:** User/system CUDA P0 profiles (`~/.nv/nvidia-application-profiles-rc` or `/etc/nvidia/nvidia-application-profiles-rc`), `--persist` systemd drop-ins (`cpu-governor`, `persistence-mode`, `profile systemd`), `/etc/security/limits.d/99-frieza-memlock.conf`, bootloader flags (`kernel-flags`, `pcie-relaxed-ordering`, `rebar`), and engine communicator patches (`.frieza_comm_orig` backups).
+- **Undo commands:** Run `./frieza apply <target> --revert` (add `sudo` for system targets), `./frieza comm revert --engine <vllm|sglang> --target-dir <path>`, or `sudo ./frieza profile stock --gpus <ids> --factory-pl` to reset power limits back to NVML factory defaults. Use `--keep-pl` when tuning offsets without changing existing power caps.
 
 ---
 

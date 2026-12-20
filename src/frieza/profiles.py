@@ -12,7 +12,7 @@ import subprocess
 import threading
 from typing import Any, Callable
 
-from frieza.nvml import NVMLClient
+from frieza.nvml import NVML_PSTATE_0, NVML_PSTATE_2, NVMLClient
 from frieza.thermals import is_root, query_gpus, resolve_user_home
 
 MAIN_SIMUL_MAX_W = 330
@@ -26,6 +26,8 @@ MAX_MEM_OFFSET_P2 = 2200
 MAX_MEM_OFFSET_P0 = 1700
 DEFAULT_P0_MEM_OFFSET = 1700
 DEFAULT_P2_MEM_OFFSET = 2200
+SAFE_P0_MEM_OFFSET = 1000
+SAFE_P2_MEM_OFFSET = 1500
 DEFAULT_WORKER_CAP_MHZ = 1830
 MIN_CAP_MHZ = 1500
 MAX_CAP_MHZ = 1980
@@ -173,9 +175,21 @@ def file_enables_p0(path: Path) -> bool:
     return False
 
 
+def _read_proc_driver_version() -> str:
+    import re
+
+    try:
+        txt = Path("/proc/driver/nvidia/version").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"Module\s+(\d+\.\d+(?:\.\d+)?)", txt)
+    return m.group(1) if m else ""
+
+
 def detect_p0_active(driver_version: str = "") -> bool:
-    if driver_version:
-        parsed = _parse_driver_tuple(driver_version)
+    ver = driver_version or _read_proc_driver_version()
+    if ver:
+        parsed = _parse_driver_tuple(ver)
         if parsed is not None and parsed < (595, 45, 4):
             return False
     candidates = [
@@ -221,11 +235,12 @@ def validate_spec(
     allow_low_power: bool = False,
     force_mem: bool = False,
     force_unlocked_vf: bool = False,
+    single_gpu: bool = False,
 ) -> list[str]:
     """Validate power, clock cap, GPC offset, and P0/P2 -500 MHz memory guardrails."""
     warnings: list[str] = []
     is_main = role == "main" or role.startswith("main(")
-    max_w = MAIN_SPRINT_MAX_W if (is_main and is_sprint) else (MAIN_SIMUL_MAX_W if is_main else WORKER_MAX_W)
+    max_w = MAIN_SPRINT_MAX_W if (is_main and (is_sprint or single_gpu)) else (MAIN_SIMUL_MAX_W if is_main else WORKER_MAX_W)
     floor_w = LOW_POWER_HARD_MIN_W if allow_low_power else MIN_PL_W
     if not (floor_w <= spec.pl_w <= max_w):
         hint = " (pass --allow-low-power to test below 260W; 210W causes severe decode drop on RTX 3090)" if spec.pl_w < MIN_PL_W else ""
@@ -331,33 +346,51 @@ def apply_group(
     dry_run: bool,
     also_pstate2: bool = False,
     per_gpu_specs: dict[int, GroupSpec] | None = None,
+    p0_active: bool = True,
+    keep_pl: bool = False,
+    factory_pl: bool = False,
 ) -> list[str]:
     notes: list[str] = []
+    target_pstate = NVML_PSTATE_0 if p0_active else NVML_PSTATE_2
     for g in gpu_ids:
         gspec = per_gpu_specs.get(g, spec) if per_gpu_specs else spec
         steps = build_apply_steps((g,), gspec)
+        applied_pl_s = "keep" if keep_pl else ("factory" if factory_pl else f"{gspec.pl_w}W")
         for step in steps:
             if dry_run:
                 if step["op"] == "power_limit":
                     cap_s = f"210,{gspec.cap_mhz} MHz" if gspec.cap_mhz > 0 else "unlocked"
-                    notes.append(f"GPU {g}: PL={gspec.pl_w}W -> CAP={cap_s} -> GPC=+{gspec.gpc_mhz} / MEM=+{gspec.mem_mhz} MHz")
+                    pst_s = "" if p0_active else " (P2)"
+                    notes.append(f"GPU {g}: PL={applied_pl_s} -> CAP={cap_s} -> GPC=+{gspec.gpc_mhz} / MEM=+{gspec.mem_mhz} MHz{pst_s}")
                 continue
             if nvml is None:
                 raise RuntimeError("NVMLClient is required when dry_run=False.")
             if step["op"] == "power_limit":
+                if keep_pl:
+                    applied_pl_s = "keep"
+                    continue
+                target_pl = step["pl_w"]
+                if factory_pl:
+                    fac = nvml.read_default_power_limit_w(g)
+                    if fac is not None:
+                        target_pl = fac
+                    applied_pl_s = f"{target_pl}W (factory)"
                 lo_w, hi_w = nvml.read_power_constraints_w(g)
-                if (lo_w is not None and step["pl_w"] < lo_w) or (hi_w is not None and step["pl_w"] > hi_w):
+                if (lo_w is not None and target_pl < lo_w) or (hi_w is not None and target_pl > hi_w):
                     raise ValueError(
-                        f"GPU {g}: power limit {step['pl_w']}W outside hardware constraints [{lo_w}..{hi_w}]W."
+                        f"GPU {g}: power limit {target_pl}W outside hardware constraints [{lo_w}..{hi_w}]W."
                     )
-                nvml.set_power_limit_w(g, step["pl_w"])
+                nvml.set_power_limit_w(g, target_pl)
             elif step["op"] == "lock_clocks":
                 nvml.set_locked_gpu_clocks(g, step["min_mhz"], step["max_mhz"])
             elif step["op"] == "reset_clocks":
                 nvml.reset_locked_gpu_clocks(g)
             elif step["op"] == "offsets":
-                api = nvml.set_offsets(g, step["gpc_mhz"], step["mem_mhz"], also_pstate2=also_pstate2)
-                notes.append(f"GPU {g}: applied via NVML {api} API (PL={gspec.pl_w}W, +{step['gpc_mhz']} / +{step['mem_mhz']} MHz)")
+                if target_pstate == NVML_PSTATE_0:
+                    api = nvml.set_offsets(g, step["gpc_mhz"], step["mem_mhz"], also_pstate2=also_pstate2)
+                else:
+                    api = nvml.set_offsets(g, step["gpc_mhz"], step["mem_mhz"], pstate=target_pstate, also_pstate2=also_pstate2)
+                notes.append(f"GPU {g}: applied via NVML {api} API (PL={applied_pl_s}, +{step['gpc_mhz']} / +{step['mem_mhz']} MHz)")
     return notes
 
 
@@ -577,6 +610,8 @@ def generate_systemd_unit(
     worker_cap: int | None = None,
     main_pl: int | None = None,
     from_binning: bool = False,
+    binning_path: str = "",
+    keep_pl: bool = False,
     force_mem: bool = False,
     allow_low_power: bool = False,
     force_unlocked_vf: bool = False,
@@ -587,6 +622,8 @@ def generate_systemd_unit(
     args = [frieza_bin, "profile", profile_name, "--main-gpus", ",".join(str(g) for g in main_gpus)]
     if worker_gpus:
         args += ["--worker-gpus", ",".join(str(g) for g in worker_gpus)]
+    if keep_pl:
+        args.append("--keep-pl")
     if main_mem is not None:
         args += ["--main-mem", str(main_mem)]
     elif mem_mhz is not None:
@@ -598,10 +635,12 @@ def generate_systemd_unit(
             args += ["--worker-cap", str(worker_cap)]
     if main_cap is not None:
         args += ["--main-cap", str(main_cap)]
-    if main_pl is not None:
+    if main_pl is not None and not keep_pl:
         args += ["--pl", str(main_pl)]
     if from_binning:
         args.append("--from-binning")
+        if binning_path:
+            args += ["--binning-path", binning_path]
     if force_mem:
         args.append("--force-mem")
     if allow_low_power:
@@ -661,6 +700,7 @@ def has_valid_soak_receipt(
     path: Path | None = None,
     target_gpus: tuple[int, ...] | None = None,
     p0_active: bool | None = None,
+    expected_offsets: dict[int, tuple[int, int]] | None = None,
 ) -> tuple[bool, str]:
     candidates = [path] if path is not None else soak_receipt_paths()
     found_path = next((p for p in candidates if p.exists()), None)
@@ -679,6 +719,20 @@ def has_valid_soak_receipt(
         if p0_active is not None:
             if data.get("p0_active") != p0_active:
                 return False, f"Soak receipt P0 state ({data.get('p0_active')}) does not match current P0 state ({p0_active})."
+        applied = data.get("applied_offsets")
+        if expected_offsets and isinstance(applied, dict):
+            for g, (exp_gpc, exp_mem) in expected_offsets.items():
+                entry = applied.get(str(g))
+                if not isinstance(entry, dict):
+                    return False, f"Soak receipt lacks applied offset record for GPU {g}."
+                got_gpc = int(entry.get("gpc_mhz") or 0)
+                got_mem = int(entry.get("mem_mhz") or 0)
+                if got_gpc < exp_gpc or got_mem < exp_mem:
+                    return (
+                        False,
+                        f"Soak receipt GPU {g} soaked at +{got_gpc}/+{got_mem} MHz, below requested +{exp_gpc}/+{exp_mem} MHz. "
+                        "Re-run a 30-min soak at the target profile before persisting.",
+                    )
         return True, f"Verified soak receipt from {data.get('timestamp_utc', 'unknown')} ({data.get('duration_s')}s, 0 Xids)."
     except Exception as ex:
         return False, f"Unreadable soak receipt: {ex}"

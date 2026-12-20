@@ -196,7 +196,13 @@ def _detect_driver() -> dict[str, Any]:
     m = re.search(r"^EnableResizableBar:\s*(\d+)", params_text, re.MULTILINE)
     if m:
         rebar_param = int(m.group(1))
-    return {"version": ver, "open_kernel_module": is_open, "rebar_param": rebar_param}
+    rebar_cfg = Path("/etc/modprobe.d/99-frieza-rebar.conf").is_file()
+    return {
+        "version": ver,
+        "open_kernel_module": is_open,
+        "rebar_param": rebar_param,
+        "rebar_modprobe_configured": rebar_cfg,
+    }
 
 
 def _detect_secure_boot() -> str:
@@ -610,9 +616,9 @@ def audit_host_env(
     numa_nodes = len(list(Path("/sys/devices/system/node").glob("node[0-9]*"))) if Path("/sys/devices/system/node").exists() else 0
     numa_bal = numa_balancing_text if numa_balancing_text is not None else _read_text("/proc/sys/kernel/numa_balancing")
 
-    # PCIe ACSCtl (root only)
+    # PCIe ACSCtl (root only, multi-GPU P2P rigs only)
     acs_enabled_ports: list[str] = []
-    if is_root() and shutil.which("lspci"):
+    if len(g3090) >= 2 and is_root() and shutil.which("lspci"):
         try:
             ra = subprocess.run(["lspci", "-vvv", "-d", "::0604"], capture_output=True, text=True, timeout=5, check=False)
             if ra.returncode == 0:
@@ -711,6 +717,8 @@ def _detect_cpu() -> dict[str, Any]:
 def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
     bl = detect_bootloader("/", distro_family=distro_family, distro_id=distro_id)
     cmdline = _read_text("/proc/cmdline")
+    cfg_txt = _read_text(bl.config_path) if bl.config_path else ""
+    pending_kflags = bool(cfg_txt) and ("iommu=pt" in cfg_txt) and ("pcie_aspm=off" in cfg_txt)
     return {
         "kind": bl.kind,
         "config_path": bl.config_path,
@@ -721,6 +729,7 @@ def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
         "has_iommu_pt": "iommu=pt" in cmdline.split(),
         "has_pcie_aspm_off": "pcie_aspm=off" in cmdline.split(),
         "has_pci_realloc": "pci=realloc=on" in cmdline.split(),
+        "pending_kflags": pending_kflags,
         "uefi": Path("/sys/firmware/efi").exists(),
     }
 
@@ -737,7 +746,7 @@ def build_eligibility_matrix(
     """Classify every RTX 3090 optimization into clear sudo/reboot/manual tiers."""
     g3090 = [g for g in gpus if g.get("is_3090")]
     count = len(g3090)
-    all_rebar = bool(g3090) and all((g.get("bar1_mib") or 0) >= 16384 for g in g3090)
+    all_rebar = bool(g3090) and all((g.get("bar1_mib") or 0) >= 24576 for g in g3090)
     any_256 = any((g.get("bar1_mib") or 0) <= 256 for g in g3090 if g.get("bar1_mib") is not None)
     p2p_ok = topology.get("p2p_ok_3090_pairs", 0)
     p2p_tot = topology.get("p2p_total_3090_pairs", 0)
@@ -745,17 +754,22 @@ def build_eligibility_matrix(
 
     items: list[dict[str, Any]] = []
 
+    if p0.get("driver_supported") is False:
+        p0_status = "UNSUPPORTED_DRIVER"
+        p0_sum = f"Requires NVIDIA driver >= 595.45.4 (detected {driver.get('version') or 'older'}); upgrade driver to unlock CUDA P0."
+    elif p0.get("active"):
+        p0_status = "ALREADY_ACTIVE"
+        p0_sum = "Active (CudaNoStablePerfLimit 0x166c5e=0)."
+    else:
+        p0_status = "ELIGIBLE_NO_SUDO"
+        p0_sum = "User-level ~/.nv profile lifts CUDA from P2 (9,501 MHz) to P0 (9,751 MHz) without root."
     items.append(
         {
             "id": "p0_unlock",
             "title": "CUDA P0 Memory Lock",
-            "status": "ALREADY_ACTIVE" if p0.get("active") else "ELIGIBLE_NO_SUDO",
-            "summary": (
-                "Active (CudaNoStablePerfLimit 0x166c5e=0)."
-                if p0.get("active")
-                else "User-level ~/.nv profile lifts CUDA from P2 (9,501 MHz) to P0 (9,751 MHz) without root."
-            ),
-            "command": "frieza apply p0-unlock",
+            "status": p0_status,
+            "summary": p0_sum,
+            "command": "./frieza apply p0-unlock",
         }
     )
 
@@ -771,7 +785,7 @@ def build_eligibility_matrix(
                 "title": "Multi-GPU Comm (vLLM / SGLang)",
                 "status": "OPTIONAL_ENGINE",
                 "summary": comm_note,
-                "command": "frieza comm install --engine sglang --target-dir <path>",
+                "command": "./frieza comm install --engine vllm --target-dir <path>",
             }
         )
 
@@ -782,7 +796,7 @@ def build_eligibility_matrix(
             "title": "CPU Performance Governor",
             "status": "ALREADY_ACTIVE" if gov_ok else "ELIGIBLE_RUNTIME_SUDO",
             "summary": f"Current governor: {cpu.get('governor', 'unknown')} / EPP: {cpu.get('epp', 'unknown')}.",
-            "command": "frieza apply cpu-governor",
+            "command": "./frieza apply cpu-governor",
         }
     )
 
@@ -802,7 +816,7 @@ def build_eligibility_matrix(
                 "title": "V/F Undervolt + Power Cap",
                 "status": "ALREADY_ACTIVE",
                 "summary": f"Live NVML offsets detected on {len(tuned_3090)}/{count} RTX 3090(s): {sample}.",
-                "command": "frieza profile status",
+                "command": "./frieza profile status",
             }
         )
     else:
@@ -811,25 +825,29 @@ def build_eligibility_matrix(
                 "id": "vf_profile",
                 "title": "V/F Undervolt + Power Cap",
                 "status": "ELIGIBLE_RUNTIME_SUDO",
-                "summary": "Tune per-GPU GPC offset, P0-safe GDDR6X offset, and power limit/clock ceiling, then verify with a 30-min soak.",
-                "command": "frieza tune && frieza soak --standalone",
+                "summary": "Apply a preset or run per-card binning, then verify stability with a 30-min soak.",
+                "command": "./frieza wizard",
             }
         )
 
     kflags_ok = boot.get("has_iommu_pt") and boot.get("has_pcie_aspm_off")
     need_realloc = count >= 4 and not boot.get("has_pci_realloc")
-    k_summary = "iommu=pt and pcie_aspm=off active." if kflags_ok else "Adds iommu=pt and pcie_aspm=off"
-    if need_realloc:
-        k_summary += " (recommends pci=realloc=on for 4+ GPUs)."
-    elif not kflags_ok:
-        k_summary += "."
+    if kflags_ok and not need_realloc:
+        k_status = "ALREADY_ACTIVE"
+        k_summary = "iommu=pt and pcie_aspm=off active."
+    elif not kflags_ok and boot.get("pending_kflags"):
+        k_status = "PENDING_REBOOT"
+        k_summary = "Written to bootloader config; reboot to activate iommu=pt and pcie_aspm=off."
+    else:
+        k_status = "ELIGIBLE_REBOOT_REQUIRED"
+        k_summary = "Adds iommu=pt and pcie_aspm=off" + (" (recommends pci=realloc=on for 4+ GPUs)." if need_realloc else ".")
     items.append(
         {
             "id": "kernel_flags",
             "title": "PCIe / IOMMU Kernel Flags",
-            "status": "ALREADY_ACTIVE" if (kflags_ok and not need_realloc) else "ELIGIBLE_REBOOT_REQUIRED",
+            "status": k_status,
             "summary": k_summary,
-            "command": "frieza apply kernel-flags",
+            "command": "./frieza apply kernel-flags",
         }
     )
 
@@ -851,21 +869,33 @@ def build_eligibility_matrix(
                     else "External Zagitta/gpu-unlock DKMS build for BF16/FP16-acc32 Tensor rate on Ampere."
                 )
             ),
-            "command": "frieza apply tensor-unlock",
+            "command": "./frieza apply tensor-unlock",
         }
     )
 
+    if all_rebar:
+        rb_status = "ALREADY_ACTIVE"
+        rb_summary = "Full Resizable BAR1 (>= 24 GiB) active across RTX 3090 cards."
+        rb_cmd = "./frieza vbios-guide"
+    elif any_256:
+        rb_status = "MANUAL_BIOS_OR_VBIOS"
+        rb_summary = "One or more cards show 256 MiB BAR1; enable Above 4G/ReBAR in BIOS or review OEM VBIOS."
+        rb_cmd = "./frieza vbios-guide"
+    elif driver.get("rebar_modprobe_configured"):
+        rb_status = "PENDING_REBOOT"
+        rb_summary = "NVreg_EnableResizableBar=1 written to /etc/modprobe.d/; rebuild initramfs and reboot."
+        rb_cmd = "./frieza vbios-guide"
+    else:
+        rb_status = "ELIGIBLE_REBOOT_REQUIRED"
+        rb_summary = "Set NVreg_EnableResizableBar=1 and reboot."
+        rb_cmd = "./frieza apply rebar-modprobe"
     items.append(
         {
             "id": "rebar",
             "title": "32 GiB Resizable BAR1",
-            "status": "ALREADY_ACTIVE" if all_rebar else ("MANUAL_BIOS_OR_VBIOS" if any_256 else "ELIGIBLE_REBOOT_REQUIRED"),
-            "summary": (
-                "Full Resizable BAR1 active across RTX 3090 cards."
-                if all_rebar
-                else ("One or more cards show 256 MiB BAR1; enable Above 4G/ReBAR in BIOS or review OEM VBIOS." if any_256 else "Set NVreg_EnableResizableBar=1 and reboot.")
-            ),
-            "command": "frieza vbios-guide" if any_256 else "frieza apply rebar-modprobe",
+            "status": rb_status,
+            "summary": rb_summary,
+            "command": rb_cmd,
         }
     )
 
@@ -878,15 +908,15 @@ def build_eligibility_matrix(
                 f"P2P matrix {p2p_ok}/{p2p_tot} OK, BUT GPU(s) {small_bar1_gpus} have BAR1 < 24 GiB "
                 "(risk of BAR1 exhaustion hangs under P2P; enable 32 GiB ReBAR)."
             )
-            p2p_cmd = "frieza vbios-guide"
+            p2p_cmd = "./frieza vbios-guide"
         elif all_p2p:
             p2p_status = "ALREADY_ACTIVE"
             p2p_summary = f"P2P matrix {p2p_ok}/{p2p_tot} OK across RTX 3090s (BAR1 >= 24 GiB)."
-            p2p_cmd = "frieza apply p2p-driver"
+            p2p_cmd = "./frieza apply p2p-driver"
         else:
             p2p_status = "ELIGIBLE_REBOOT_REQUIRED"
             p2p_summary = f"P2P matrix {p2p_ok}/{p2p_tot} OK. External patched open-gpu-kernel-modules enables BAR1-P2P + NVLink4."
-            p2p_cmd = "frieza apply p2p-driver"
+            p2p_cmd = "./frieza apply p2p-driver"
         items.append(
             {
                 "id": "p2p_driver",
@@ -897,14 +927,14 @@ def build_eligibility_matrix(
             }
         )
 
-    if any_256 or not boot.get("uefi"):
+    if not boot.get("uefi") and rb_status != "MANUAL_BIOS_OR_VBIOS":
         items.append(
             {
                 "id": "bios_checklist",
                 "title": "BIOS / VBIOS Checklist",
                 "status": "MANUAL_BIOS_OR_VBIOS",
                 "summary": "Check Native UEFI, Above 4G Decoding, Re-Size BAR, ACS Disabled, and OEM ReBAR VBIOS (manual only).",
-                "command": "frieza vbios-guide",
+                "command": "./frieza vbios-guide",
             }
         )
 

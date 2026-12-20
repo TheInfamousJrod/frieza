@@ -251,6 +251,54 @@ class TestProbeAndDoctor(unittest.TestCase):
             self.assertTrue(by_eng["sglang"]["patched"])
             self.assertEqual(found["docker_containers"], [])
 
+    def test_unsupported_driver_pending_reboot_bar1_24g_and_no_dup_bios(self):
+        gpus_16g = [{"index": 0, "is_3090": True, "bar1_mib": 16384}]
+        opts_16 = build_eligibility_matrix(
+            gpus_16g,
+            {"nvlink_pairs_count": 0, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 0},
+            driver={"version": "590.48.01", "rebar_modprobe_configured": True},
+            p0={"active": False, "driver_supported": False},
+            gpu_unlock={"loaded": True},
+            cpu={"governor": "performance", "epp": "performance"},
+            boot={
+                "has_iommu_pt": False,
+                "has_pcie_aspm_off": False,
+                "has_pci_realloc": False,
+                "pending_kflags": True,
+                "uefi": True,
+            },
+        )
+        by_id = {o["id"]: o for o in opts_16}
+        self.assertEqual(by_id["p0_unlock"]["status"], "UNSUPPORTED_DRIVER")
+        self.assertEqual(by_id["kernel_flags"]["status"], "PENDING_REBOOT")
+        self.assertEqual(by_id["rebar"]["status"], "PENDING_REBOOT")
+        self.assertNotEqual(by_id["rebar"]["status"], "ALREADY_ACTIVE")
+
+        # Non-UEFI + 256 MiB BAR1 must NOT emit duplicate bios_checklist alongside rebar MANUAL_BIOS_OR_VBIOS.
+        opts_dup = build_eligibility_matrix(
+            [{"index": 0, "is_3090": True, "bar1_mib": 256}],
+            {"nvlink_pairs_count": 0, "p2p_ok_3090_pairs": 0, "p2p_total_3090_pairs": 0},
+            driver={"version": "595.112.07"},
+            p0={"active": True},
+            gpu_unlock={"loaded": True},
+            cpu={"governor": "performance", "epp": "performance"},
+            boot={"has_iommu_pt": True, "has_pcie_aspm_off": True, "has_pci_realloc": False, "uefi": False},
+        )
+        ids_dup = [o["id"] for o in opts_dup]
+        self.assertIn("rebar", ids_dup)
+        self.assertNotIn("bios_checklist", ids_dup)
+
+    def test_single_gpu_skips_acs_scan(self):
+        from unittest.mock import patch
+
+        one_gpu = [{"index": 0, "is_3090": True, "pci_bus_id": "0000:01:00.0", "persistence_mode": "Enabled"}]
+        with (
+            patch("frieza.probe.is_root", return_value=True),
+            patch("frieza.probe.subprocess.run", side_effect=AssertionError("lspci should not run on 1x GPU")),
+        ):
+            res = audit_host_env(one_gpu, env={}, mounts_text="", persistenced_args="", numa_balancing_text="0", memlock_kib="unlimited", memlock_configured=True)
+        self.assertEqual(res["acs_enabled_ports"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

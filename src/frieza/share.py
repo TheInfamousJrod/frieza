@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from frieza import __version__
 from frieza.thermals import is_root, resolve_user_home
 
 REPO_URL = "https://github.com/TheInfamousJrod/frieza"
@@ -138,6 +139,9 @@ def capture_snapshot(
         "tok_s": round(float(tok_s), 1) if tok_s is not None else None,
         "tok_s_label": str(tok_s_label)[:40],
         "reference_baseline": False,
+        "frieza_version": __version__,
+        "repo_url": REPO_URL,
+        "generator": {"tool": "frieza", "version": __version__, "repo_url": REPO_URL},
     }
 
 
@@ -170,6 +174,9 @@ def stock_reference_baseline(after: dict[str, Any]) -> dict[str, Any]:
         "tok_s": None,
         "tok_s_label": "",
         "reference_baseline": True,
+        "frieza_version": __version__,
+        "repo_url": REPO_URL,
+        "generator": {"tool": "frieza", "version": __version__, "repo_url": REPO_URL},
     }
 
 
@@ -405,7 +412,7 @@ def render_svg_card(diff: dict[str, Any], title: str = "RTX 3090 Optimization Re
         # Header
         '  <text x="64" y="82" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="2">FRIEZA</text>',
         f'  <text x="64" y="122" fill="#f1f5f9" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="34" font-weight="700">{escape(raw_title)}</text>',
-        f'  <text x="64" y="152" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">{hw}  |  {b_lbl} -&gt; {a_lbl}</text>',
+        f'  <text x="64" y="152" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">{hw}  |  {b_lbl}{" (reference)" if diff.get("reference_baseline") else ""} -&gt; {a_lbl}</text>',
         # Xid status pill
         f'  <rect x="980" y="68" width="152" height="36" rx="18" fill="{xid_bg}" stroke="{xid_color}" stroke-width="1.5"/>',
         f'  <text x="1056" y="92" text-anchor="middle" fill="{xid_color}" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700">{xid_txt}</text>',
@@ -490,7 +497,7 @@ def render_svg_card(diff: dict[str, Any], title: str = "RTX 3090 Optimization Re
         [
             '  <line x1="64" y1="598" x2="1136" y2="598" stroke="#1e293b" stroke-width="1.5"/>',
             f'  <text x="64" y="628" fill="#38bdf8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="600">{escape(REPO_DISPLAY)}</text>',
-            f'  <text x="1136" y="628" text-anchor="end" fill="#64748b" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">Apache-2.0  |  {date_s}  |  Linux RTX 3090 Suite</text>',
+            f'  <text x="1136" y="628" text-anchor="end" fill="#64748b" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">Frieza v{escape(__version__)}  |  Apache-2.0  |  {date_s}</text>',
             "</svg>",
         ]
     )
@@ -559,12 +566,20 @@ def export_png(svg_path: str | Path, png_path: str | Path) -> tuple[bool, str]:
 
 
 def format_share_text(diff: dict[str, Any]) -> str:
-    lines = [f"RTX 3090 optimization results ({diff.get('hardware_summary', 'RTX 3090')}):"]
+    b_lbl = diff.get("before_label", "Before")
+    a_lbl = diff.get("after_label", "After")
+    lines = [f"RTX 3090 optimization results ({diff.get('hardware_summary', 'RTX 3090')} | {b_lbl} -> {a_lbl}):"]
+    if diff.get("reference_baseline"):
+        lines.append("- Baseline: stock RTX 3090 reference defaults (not measured on this rig)")
     for m in diff.get("metrics", []):
         lines.append(f"- {m['label']}: {m['before']} -> {m['after']} ({m['delta']})")
+    active = diff.get("active_optimizations") or []
+    if active:
+        names = ", ".join(OPT_LABELS.get(oid, oid) for oid in active)
+        lines.append(f"- Active optimizations ({len(active)}): {names}")
     xids = diff.get("xid_count")
     xid_s = "Xid n/a" if xids is None else f"{xids} Xids"
     lines.append(f"- Stability: {xid_s}")
     lines.append("")
-    lines.append(f"Scanned and tuned with Frieza (Apache-2.0): {REPO_URL}")
+    lines.append(f"Scanned and tuned with Frieza v{__version__} (Apache-2.0): {REPO_URL}")
     return "\n".join(lines)

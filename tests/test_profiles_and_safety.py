@@ -232,6 +232,71 @@ class TestProfilesAndSafety(unittest.TestCase):
         self.assertEqual(rows_ext[0]["vram_used_mib"], 21308)
         self.assertEqual(rows_ext[0]["clocks_event_active"], "0x0000000000000004")
 
+    def test_single_gpu_350w_keep_factory_pl_p2_pstate_and_receipt_offsets(self):
+        import json
+        import tempfile
+        from unittest.mock import MagicMock
+        from frieza.nvml import NVML_PSTATE_2
+        from frieza.profiles import apply_group, generate_systemd_unit, has_valid_soak_receipt
+
+        # Single-GPU rigs allow up to 350W without requiring sprint mode.
+        self.assertEqual(validate_spec("main", GroupSpec(350, 120, 1950, 1700), False, True, single_gpu=True), [])
+
+        fake_nvml = MagicMock()
+        fake_nvml.read_power_constraints_w.return_value = (100, 385)
+        fake_nvml.read_default_power_limit_w.return_value = 350
+        fake_nvml.set_offsets.return_value = "modern"
+
+        # keep_pl leaves power limit untouched, p0_active=False targets NVML_PSTATE_2.
+        notes_k = apply_group(fake_nvml, (0,), GroupSpec(310, 120, 1950, 2200), dry_run=False, p0_active=False, keep_pl=True)
+        fake_nvml.set_power_limit_w.assert_not_called()
+        fake_nvml.set_offsets.assert_called_once_with(0, 120, 2200, pstate=NVML_PSTATE_2, also_pstate2=False)
+        self.assertIn("PL=keep", notes_k[0])
+
+        # factory_pl queries NVML default PL and applies it.
+        fake_nvml.reset_mock()
+        notes_f = apply_group(fake_nvml, (0,), GroupSpec(330, 0, 0, 0), dry_run=False, factory_pl=True)
+        fake_nvml.read_default_power_limit_w.assert_called_once_with(0)
+        fake_nvml.set_power_limit_w.assert_called_once_with(0, 350)
+        self.assertIn("350W (factory)", notes_f[0])
+
+        # systemd unit carries --binning-path and --keep-pl (dropping --pl when --keep-pl).
+        unit = generate_systemd_unit(
+            "/usr/local/bin/frieza",
+            "balanced",
+            (0, 1),
+            (),
+            main_pl=310,
+            from_binning=True,
+            binning_path="/home/u/.config/frieza/binning.json",
+            keep_pl=True,
+        )
+        self.assertIn("--keep-pl", unit)
+        self.assertIn("--binning-path /home/u/.config/frieza/binning.json", unit)
+        self.assertNotIn("--pl 310", unit)
+
+        # Soak receipt rejects higher target offsets than what was soaked.
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "soak_pass.json"
+            rp.write_text(
+                json.dumps(
+                    {
+                        "passed": True,
+                        "duration_s": 1805.0,
+                        "new_xids": 0,
+                        "xid_verified": True,
+                        "target_gpus": [0],
+                        "p0_active": True,
+                        "applied_offsets": {"0": {"gpc_mhz": 0, "mem_mhz": 0}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_low, msg_low = has_valid_soak_receipt(rp, target_gpus=(0,), p0_active=True, expected_offsets={0: (120, 1700)})
+            self.assertFalse(ok_low)
+            self.assertIn("below requested", msg_low)
+            self.assertTrue(has_valid_soak_receipt(rp, target_gpus=(0,), p0_active=True, expected_offsets={0: (0, 0)})[0])
+
 
 if __name__ == "__main__":
     unittest.main()

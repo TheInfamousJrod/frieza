@@ -350,6 +350,12 @@ class UI:
             return self.pill(f"! FIX {g.dot} SUDO", "amber")
         if category == "HOST_FIX_REBOOT":
             return self.pill(f"{g.refresh} FIX {g.dot} REBOOT", "amber")
+        if category == "PENDING_REBOOT":
+            return self.pill(f"{g.refresh} PENDING REBOOT", "cyan")
+        if category == "UPSTREAM_GUIDE":
+            return self.pill("UPSTREAM GUIDE", "muted")
+        if category == "UNSUPPORTED_DRIVER":
+            return self.pill("DRV >= 595.45", "muted")
         if category == "WARNING_SMALL_BAR1_HANG_RISK":
             return self.pill("! WARNING", "amber")
         if category == "WARNING":

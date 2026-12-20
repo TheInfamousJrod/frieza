@@ -1,7 +1,8 @@
 """Interactive menu and guided optimization wizard for Frieza."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
 import os
 from pathlib import Path
 import shlex
@@ -16,16 +17,22 @@ from frieza.comm.patch_vllm import patch_vllm
 from frieza.nvml import NVMLClient
 from frieza.probe import detect_humming_version, detect_inference_engines, run_probe
 from frieza.profiles import (
+    DEFAULT_P0_MEM_OFFSET,
+    DEFAULT_P2_MEM_OFFSET,
+    SAFE_P0_MEM_OFFSET,
+    SAFE_P2_MEM_OFFSET,
     apply_group,
     auto_detect_3090_indices,
     build_profiles,
     check_preapply_safety,
     collect_profile_status,
     detect_p0_active,
+    load_binning_specs,
     parse_gpu_list,
     resolve_specs,
     validate_spec,
 )
+from frieza.thermals import is_root, resolve_user_home
 from frieza.share import (
     REPO_URL,
     capture_snapshot,
@@ -98,8 +105,6 @@ def _format_item_ranges(nums: list[int]) -> str:
 def _sudo_mode_desc(mode: str) -> str:
     if mode == "none":
         return "never runs sudo, prints commands only"
-    if mode == "scoped":
-        return "12h scoped sudoers / asks before sudo"
     return "asks before running sudo"
 
 
@@ -129,42 +134,53 @@ def resolve_frieza_invocation(argv0: str | None = None) -> tuple[list[str], str]
     return [sys.executable, "-m", "frieza.cli"], "frieza"
 
 
-def _describe_item(opt_id: str, status: str, summary: str, acs_count: int = 0) -> tuple[str, str]:
+def _describe_item(opt_id: str, status: str, summary: str, acs_count: int = 0, gpu_count: int = 1) -> tuple[str, str]:
     s_clean = summary.rstrip(".")
+    multi = gpu_count >= 2
     if opt_id == "p0_unlock":
         return (
-            "Writes a user-level ~/.nv rule (0x166c5e=0) so CUDA stops downclocking memory from P0 (9,751 MHz) to P2 (9,501 MHz).",
-            "~+2-3% GDDR6X bandwidth (+20-25 GB/s per card) and ~+1-3% memory-bound decode tok/s (lowers safe OC offset cap by 500 MHz).",
+            "Writes a user-level ~/.nv rule (0x166c5e=0) so CUDA stays at P0 (9,751 MHz) instead of dropping to P2 (9,501 MHz).",
+            "~+2-3% GDDR6X bandwidth (+20-25 GB/s per card) at stock memory clocks. Does not stack with OC: P0 +1700 hits the same clock as P2 +2200.",
         )
     if opt_id == "p0_unlock_system":
         return (
             "Writes the same P0 memory lock to /etc/nvidia/nvidia-application-profiles-rc so Docker containers can bind-mount it (:ro).",
-            "Brings the ~+2-3% GDDR6X bandwidth and ~+1-3% decode gain into containerized vLLM and SGLang workloads.",
+            "Brings CUDA P0 (+250 MHz real / +500 MHz effective base) into containerized vLLM and SGLang workloads.",
         )
     if opt_id == "cpu_governor":
         return (
-            f"Sets Linux CPU frequency governor and EPP to performance mode ({s_clean}).",
+            f"Sets Linux CPU frequency governor and EPP (Energy Performance Preference) to performance ({s_clean}).",
             "Cuts host kernel-launch jitter and lowers small-batch token latency (TTFT/ITL), especially during speculative decoding.",
         )
     if opt_id == "vf_profile":
         return (
-            "Applies a clock-capped V/F undervolt, P0-safe GDDR6X memory offset, and power cap across your RTX 3090s.",
-            "Raises memory bandwidth (+5-15% depending on silicon binning) while cutting power draw (20-100 W/card) and VRAM junction temps.",
+            "Applies a clock-capped V/F undervolt (+core offset + ceiling = lower voltage at same MHz), memory offset, and power cap (or keeps current PL).",
+            "Improves bandwidth with binned offsets while cutting power draw and VRAM junction heat (run tune for your card's safe limit).",
         )
     if opt_id == "kernel_flags":
+        imp = (
+            "Removes IOMMU translation overhead and PCIe link-sleep stalls (trades slightly higher idle watts; note VFIO/VM passthrough caveat)."
+            if not multi
+            else "Removes IOMMU translation overhead and PCIe link-sleep stalls for DMA/multi-GPU BAR1 stability (note VFIO/VM caveat and idle watts)."
+        )
         return (
             f"Updates bootloader kernel flags with iommu=pt and pcie_aspm=off (+ pci=realloc=on on 4+ GPUs). ({s_clean})",
-            "Removes IOMMU translation overhead and PCIe link-sleep stalls, boosting host-GPU DMA throughput and multi-GPU BAR1 stability.",
+            imp,
         )
     if opt_id == "rebar" and status == "ELIGIBLE_REBOOT_REQUIRED":
+        imp = (
+            "Exposes full 32 GiB PCIe BAR1 aperture (does not increase 24 GiB VRAM); helps large host-GPU transfers."
+            if not multi
+            else "Required for hang-free BAR1 PCIe P2P across RTX 3090s (does not increase 24 GiB VRAM)."
+        )
         return (
-            "Writes NVreg_EnableResizableBar=1 to /etc/modprobe.d/ so Linux exposes the full 32 GiB BAR1 aperture after reboot.",
-            "Required for hang-free BAR1 PCIe P2P across RTX 3090s and eliminates 256 MiB aperture bottlenecks on peer transfers.",
+            "Writes NVreg_EnableResizableBar=1 to /etc/modprobe.d/ so Linux exposes full Resizable BAR1 after reboot.",
+            imp,
         )
     if opt_id == "rebar":
         return (
-            "Checks GPU Subsystem IDs and VBIOS versions for OEM Resizable BAR1 support (requires BIOS Above 4G + Re-Size BAR).",
-            "Expands BAR1 from 256 MiB to 32 GiB per card to unlock safe multi-GPU BAR1 PCIe P2P (read-only checklist, never flashes VBIOS).",
+            "Checks GPU Subsystem IDs, VBIOS versions, and resource1_resize for OEM ReBAR support (requires BIOS Above 4G + Re-Size BAR).",
+            "Expands BAR1 from 256 MiB to 32 GiB per card (read-only checklist; vendor ReBAR ROM only, matching Subsystem ID).",
         )
     if opt_id == "persistence_mode":
         return (
@@ -174,17 +190,17 @@ def _describe_item(opt_id: str, status: str, summary: str, acs_count: int = 0) -
     if opt_id == "shm_hugepages":
         return (
             f"Remounts /dev/shm with 2 MiB transparent hugepages (huge=within_size) and sets RLIMIT_MEMLOCK to unlimited ({s_clean}).",
-            "Cuts TLB misses on pinned shared-memory/UVA IPC buffers and prevents memory-lock failures on multi-GPU tensor parallelism.",
+            "Cuts TLB misses on pinned host/UVA buffers and prevents memory-lock failures (add huge=within_size to /etc/fstab to persist).",
         )
     if opt_id == "pcie_acs":
         return (
-            f"Disables PCIe Access Control Services (ACS) redirect bits on {acs_count} detected bridge port(s) so peer traffic stays direct.",
+            f"Live runtime setpci tweak disabling ACS redirect bits on {acs_count} bridge port(s) (resets on reboot; leave enabled for VM/VFIO passthrough).",
             "Avoids CPU root-complex hairpinning during GPU-to-GPU transfers, improving multi-GPU PCIe P2P bandwidth and latency.",
         )
     if opt_id == "tensor_unlock":
         return (
-            "Prints the upstream Zagitta/gpu-unlock DKMS build guide to lift consumer Ampere's FP32-accumulated BF16/FP16 Tensor Core cap.",
-            "Up to ~2x BF16/FP16-acc32 compute (71 -> ~142 TFLOPS per 3090), sharply accelerating prompt prefill (TTFT) and compute-heavy batching.",
+            "Prints the upstream Zagitta/gpu-unlock DKMS build guide to lift Ampere's FP32-accumulated BF16/FP16 Tensor Core cap.",
+            "Up to ~2x BF16/FP16-acc32 compute (71 -> ~142 TFLOPS per 3090), speeding up prompt prefill (TTFT) and batched compute (batch=1 decode is mostly memory-BW bound).",
         )
     if opt_id == "p2p_driver" and status == "WARNING_SMALL_BAR1_HANG_RISK":
         return (
@@ -203,32 +219,69 @@ def _describe_item(opt_id: str, status: str, summary: str, acs_count: int = 0) -
         )
     if opt_id == "comm_patch":
         return (
-            f"Installs reversible custom AllReduce/AllGather communicators into your vLLM or SGLang package ({s_clean}).",
-            "~1.1x-3.3x lower small/medium AllReduce micro-latency vs stock NCCL (speeds up multi-GPU decode tok/s on NVLink4 and bridgeless PCIe).",
+            f"Installs reversible custom AllReduce/AllGather communicators into your vLLM or SGLang package (requires nvcc + ninja for first-run JIT; {s_clean}).",
+            "~1.1x-3.3x lower small/medium AllReduce micro-latency vs stock NCCL (typically ~0-5% end-to-end decode gain; on 2x NVLink stock CustomAR can match or beat it).",
         )
     return (summary, "Improves RTX 3090 inference performance or stability.")
+
+
+def _detailed_explain(item: WizardItem) -> list[str]:
+    undo_map = {
+        "p0_unlock": "./frieza apply p0-unlock --revert",
+        "p0_unlock_system": "sudo ./frieza apply p0-unlock --system --revert --yes",
+        "cpu_governor": "sudo ./frieza apply cpu-governor --revert --yes",
+        "vf_profile": "sudo ./frieza profile stock --gpus <ids>  (or --remove-systemd if persisted)",
+        "kernel_flags": "sudo ./frieza apply kernel-flags --revert --yes  (then reboot)",
+        "rebar": "sudo ./frieza apply rebar-modprobe --revert --yes  (then rebuild initramfs + reboot)",
+        "persistence_mode": "sudo ./frieza apply persistence-mode --revert --yes",
+        "shm_hugepages": "sudo ./frieza apply shm-hugepages --revert --yes",
+        "pcie_acs": "sudo ./frieza apply pcie-acs --revert --yes  (or reboot)",
+        "comm_patch": "./frieza comm revert --engine <vllm|sglang> --target-dir <path>",
+    }
+    caveat_map = {
+        "p0_unlock": "Takes effect on newly launched CUDA processes (restart running vLLM/SGLang engines). Requires driver >= 595.45.4.",
+        "vf_profile": "Resets on reboot unless installed via --install-systemd after a passing 30-min soak.",
+        "kernel_flags": "pcie_aspm=off increases idle power slightly; iommu=pt reduces host DMA isolation for VMs.",
+        "pcie_acs": "Do NOT disable ACS if you use GPU VFIO passthrough to VMs. Live setpci change resets on reboot.",
+        "shm_hugepages": "limits.d applies to new SSH/login sessions. Add huge=within_size to /etc/fstab /dev/shm line to persist remount.",
+        "tensor_unlock": "External out-of-tree DKMS module; requires MOK enrollment if Secure Boot is enabled.",
+        "p2p_driver": "External patched open-gpu-kernel-modules build; requires 24+ GiB BAR1 and MOK enrollment if Secure Boot is enabled.",
+        "comm_patch": "Applies to bare-metal Python packages (not running Docker images). First run JIT-compiles CUDA kernels.",
+    }
+    lines = [
+        f"What   : {item.what}",
+        f"Impact : {item.impact}",
+    ]
+    if item.item_id in caveat_map:
+        lines.append(f"Notes  : {caveat_map[item.item_id]}")
+    if item.item_id in undo_map:
+        lines.append(f"Undo   : {undo_map[item.item_id]}")
+    return lines
 
 
 def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[dict[str, Any]]]:
     """Build ordered actionable wizard items and active items from a probe dict."""
     opts = probe.get("optimizations") or []
     active = [o for o in opts if o.get("status") == "ALREADY_ACTIVE"]
-    by_id = {o["id"]: o for o in opts if o.get("status") != "ALREADY_ACTIVE"}
+    skip_statuses = {"ALREADY_ACTIVE", "PENDING_REBOOT", "UNSUPPORTED_DRIVER"}
+    by_id = {o["id"]: o for o in opts if o.get("status") not in skip_statuses}
     p0_info = probe.get("p0_profile") or {}
     ha = probe.get("host_audit") or {}
+    gpu_count = max(1, sum(1 for g in (probe.get("gpus") or []) if g.get("is_3090")))
 
     items: list[WizardItem] = []
 
-    def _add_opt(opt_id: str, tier: str, group: str) -> None:
+    def _add_opt(opt_id: str, tier: str, group: str, status_override: str | None = None) -> None:
         o = by_id.get(opt_id)
         if not o:
             return
-        what, impact = _describe_item(opt_id, o["status"], o["summary"])
+        st_val = status_override or o["status"]
+        what, impact = _describe_item(opt_id, o["status"], o["summary"], gpu_count=gpu_count)
         items.append(
             WizardItem(
                 item_id=opt_id,
                 title=o["title"],
-                status=o["status"],
+                status=st_val,
                 tier=tier,
                 group=group,
                 summary=o["summary"],
@@ -244,19 +297,21 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
     # 2. Runtime & reboot sudo core (kept contiguous)
     _add_opt("cpu_governor", "sudo_runtime", "core_sudo")
     _add_opt("vf_profile", "sudo_runtime", "core_sudo")
-    if not p0_info.get("system_active"):
-        sys_status = "ELIGIBLE_RUNTIME_SUDO" if not p0_info.get("active") else "OPTIONAL_ENGINE"
+    if p0_info.get("driver_supported") is not False and not p0_info.get("system_active"):
+        sys_active_user = bool(p0_info.get("active"))
+        sys_status = "OPTIONAL_ENGINE" if sys_active_user else "ELIGIBLE_RUNTIME_SUDO"
+        sys_group = "optional" if sys_active_user else "core_sudo"
         sys_sum = "Writes /etc/nvidia/nvidia-application-profiles-rc so Docker containers can bind-mount P0."
-        what, impact = _describe_item("p0_unlock_system", sys_status, sys_sum)
+        what, impact = _describe_item("p0_unlock_system", sys_status, sys_sum, gpu_count=gpu_count)
         items.append(
             WizardItem(
                 item_id="p0_unlock_system",
                 title="CUDA P0 Memory Lock (System / Docker)",
                 status=sys_status,
                 tier="sudo_runtime",
-                group="core_sudo",
+                group=sys_group,
                 summary=sys_sum,
-                command_hint="frieza apply p0-unlock --system --yes",
+                command_hint="./frieza apply p0-unlock --system --yes",
                 what=what,
                 impact=impact,
             )
@@ -276,7 +331,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
             pm_sum = f"Disabled on GPU(s) {pm_disabled}; enable to keep clocks and power limits stable."
         else:
             pm_sum = "nvidia-persistenced runs with --no-persistence-mode; install systemd drop-in override."
-        what, impact = _describe_item("persistence_mode", "HOST_FIX_SUDO", pm_sum)
+        what, impact = _describe_item("persistence_mode", "HOST_FIX_SUDO", pm_sum, gpu_count=gpu_count)
         items.append(
             WizardItem(
                 item_id="persistence_mode",
@@ -285,7 +340,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 tier="sudo_runtime",
                 group="host_advisory",
                 summary=pm_sum,
-                command_hint="frieza apply persistence-mode --yes",
+                command_hint="./frieza apply persistence-mode --yes",
                 what=what,
                 impact=impact,
             )
@@ -302,7 +357,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
         if memlock_needs_fix:
             parts.append(f"RLIMIT_MEMLOCK is {memlock_val} KiB (recommend unlimited)")
         shm_sum = "; ".join(parts) + " for pinned IPC/UVA buffers."
-        what, impact = _describe_item("shm_hugepages", "HOST_FIX_SUDO", shm_sum)
+        what, impact = _describe_item("shm_hugepages", "HOST_FIX_SUDO", shm_sum, gpu_count=gpu_count)
         items.append(
             WizardItem(
                 item_id="shm_hugepages",
@@ -311,25 +366,25 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 tier="sudo_runtime",
                 group="host_advisory",
                 summary=shm_sum,
-                command_hint="frieza apply shm-hugepages --yes",
+                command_hint="./frieza apply shm-hugepages --yes",
                 what=what,
                 impact=impact,
             )
         )
 
     acs_ports = ha.get("acs_enabled_ports") or []
-    if acs_ports:
-        acs_sum = f"{len(acs_ports)} PCIe bridge port(s) report ACS enabled; disabling can improve P2P routing."
-        what, impact = _describe_item("pcie_acs", "HOST_FIX_REBOOT", acs_sum, acs_count=len(acs_ports))
+    if acs_ports and gpu_count >= 2:
+        acs_sum = f"{len(acs_ports)} PCIe bridge port(s) report ACS enabled; live setpci fix (resets on reboot)."
+        what, impact = _describe_item("pcie_acs", "HOST_FIX_SUDO", acs_sum, acs_count=len(acs_ports), gpu_count=gpu_count)
         items.append(
             WizardItem(
                 item_id="pcie_acs",
-                title="PCIe ACS Disable",
-                status="HOST_FIX_REBOOT",
-                tier="sudo_reboot",
+                title="PCIe ACS Disable (Live / Runtime)",
+                status="HOST_FIX_SUDO",
+                tier="sudo_runtime",
                 group="host_advisory",
                 summary=acs_sum,
-                command_hint="frieza apply pcie-acs --yes",
+                command_hint="./frieza apply pcie-acs --yes",
                 what=what,
                 impact=impact,
             )
@@ -338,9 +393,9 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
     # 4. External upstream builds & manual steps (print-only)
     p2p_o = by_id.get("p2p_driver")
     if p2p_o:
-        p2p_tier = "manual" if p2p_o.get("status") == "WARNING_SMALL_BAR1_HANG_RISK" else "upstream"
-        _add_opt("p2p_driver", p2p_tier, "upstream_manual")
-    _add_opt("tensor_unlock", "upstream", "upstream_manual")
+        is_warn = p2p_o.get("status") == "WARNING_SMALL_BAR1_HANG_RISK"
+        _add_opt("p2p_driver", "manual" if is_warn else "upstream", "upstream_manual", status_override=None if is_warn else "UPSTREAM_GUIDE")
+    _add_opt("tensor_unlock", "upstream", "upstream_manual", status_override="UPSTREAM_GUIDE")
     if rebar_o and rebar_o.get("status") == "MANUAL_BIOS_OR_VBIOS":
         _add_opt("rebar", "manual", "upstream_manual")
     _add_opt("bios_checklist", "manual", "upstream_manual")
@@ -352,7 +407,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
 
 
 def _count_scored(probe: dict[str, Any]) -> tuple[int, int]:
-    scored = [o for o in (probe.get("optimizations") or []) if o.get("status") != "OPTIONAL_ENGINE"]
+    scored = [o for o in (probe.get("optimizations") or []) if o.get("status") not in ("OPTIONAL_ENGINE", "UNSUPPORTED_DRIVER")]
     done = sum(1 for o in scored if o.get("status") == "ALREADY_ACTIVE")
     return done, max(1, len(scored))
 
@@ -383,7 +438,7 @@ class WizardSession:
         detect_engines_fn: Callable[..., dict[str, Any]] = detect_inference_engines,
     ) -> None:
         self.ui = ui
-        self.sudo_mode = sudo_mode if sudo_mode in ("none", "prompt", "scoped") else "prompt"
+        self.sudo_mode = "none" if sudo_mode == "none" else "prompt"
         self.gddr6x_bin = gddr6x_bin
         self.no_color = no_color
         self.ascii_only = ascii_only
@@ -393,6 +448,9 @@ class WizardSession:
         self.probe_fn = probe_fn
         self.is_root_fn = is_root_fn
         self.detect_engines_fn = detect_engines_fn
+        self._baseline_prompted = False
+        self._last_bench: dict[str, Any] | None = None
+        self._last_soak: dict[str, Any] | None = None
 
     def _probe(self) -> dict[str, Any]:
         return self.probe_fn(gddr6x_bin=self.gddr6x_bin)
@@ -410,7 +468,7 @@ class WizardSession:
         if cmd and cmd not in manual_commands:
             manual_commands.append(cmd)
 
-    def _format_cli_cmd(self, cli_args: list[str], use_sudo: bool) -> tuple[list[str], str]:
+    def _format_cli_cmd(self, cli_args: list[str], use_sudo: bool, preserve_python: bool = False) -> tuple[list[str], str]:
         exec_argv, display_bin = resolve_frieza_invocation(self.argv0)
         forwarded: list[str] = []
         if self.no_color:
@@ -419,7 +477,15 @@ class WizardSession:
             forwarded.append("--ascii")
         if self.gddr6x_bin:
             forwarded.extend(["--gddr6x-bin", self.gddr6x_bin])
-        exec_cmd = (["sudo"] if use_sudo else []) + exec_argv + forwarded + cli_args
+        if preserve_python and use_sudo:
+            # Preserve the active virtualenv Python so sudo does not drop PyTorch.
+            if exec_argv and len(exec_argv) == 1 and exec_argv[0].endswith("frieza"):
+                py_exec = [sys.executable, exec_argv[0]]
+            else:
+                py_exec = exec_argv
+            exec_cmd = ["sudo", *py_exec, *forwarded, *cli_args]
+        else:
+            exec_cmd = (["sudo"] if use_sudo else []) + exec_argv + forwarded + cli_args
         display_str = shlex.join((["sudo"] if use_sudo else []) + [display_bin, *cli_args])
         return exec_cmd, display_str
 
@@ -433,6 +499,7 @@ class WizardSession:
         cli_args: list[str],
         manual_commands: list[str],
         direct_fn: Callable[[], None] | None = None,
+        preserve_python: bool = False,
     ) -> bool:
         print(self.ui.card(f"PREVIEW: {title}", preview_lines, accent="cyan"))
         if self.is_root_fn():
@@ -450,14 +517,14 @@ class WizardSession:
                 return True
             return False
 
-        exec_cmd, display_str = self._format_cli_cmd(cli_args, use_sudo=True)
+        exec_cmd, display_str = self._format_cli_cmd(cli_args, use_sudo=True, preserve_python=preserve_python)
         print(f"\n  {self.ui.c('cyan', self.ui.g.arrow)} {display_str}")
         if self.sudo_mode == "none":
             print(f"  {self.ui.c('muted', 'Zero-sudo mode active: Frieza will not invoke sudo. Copy the command above to run manually.')}")
             self._record_manual(manual_commands, display_str)
             return False
 
-        choice = self._ask("\nAction: [r] Run with sudo now  [c] Keep command only  [s] Skip [c]: ", default="c")
+        choice = self._ask("\nAction: [r] Run with sudo now  [c] Save command for later  [s] Skip [c]: ", default="c")
         if choice is None:
             return False
         low = choice.lower()
@@ -497,6 +564,37 @@ class WizardSession:
             lines.extend(self.ui.c("muted", str(n)) for n in res["notes"])
         return lines or ["No changes previewed."]
 
+    def _run_tune_flow(self, manual_commands: list[str]) -> bool:
+        from frieza.cli import _render_tune_result
+
+        g_raw = self._ask("GPUs to tune (comma-separated, blank for detected 3090s): ", default="")
+        if g_raw is None:
+            return False
+        dur_raw = self._ask("Seconds per offset step [8]: ", default="8")
+        if dur_raw is None:
+            return False
+        dur = float(dur_raw)
+        gpus = parse_gpu_list(g_raw) or auto_detect_3090_indices()
+        prev = run_tune(gpus, detect_p0_active(), duration_per_step=dur, dry_run=True)
+        cli_args = ["tune", "--duration-per-step", str(dur)]
+        if g_raw:
+            cli_args.extend(["--gpus", g_raw])
+        prev_lines = [
+            f"GPUs          : {list(gpus)}",
+            f"GPC steps MHz : {prev.get('gpc_steps_mhz')}",
+            f"MEM steps MHz : {prev.get('mem_steps_mhz')}",
+            f"Step duration : {dur}s (est. total ~{prev.get('estimated_total_s')}s)",
+            self.ui.c("muted", "Saves per-card optimal offsets to ~/.config/frieza/binning.json and restores safe caps on exit."),
+        ]
+        return self._handle_sudo_step(
+            "TUNE",
+            prev_lines,
+            cli_args,
+            manual_commands,
+            direct_fn=lambda: print(_render_tune_result(self.ui, run_tune(gpus, detect_p0_active(), duration_per_step=dur, dry_run=False))),
+            preserve_python=True,
+        )
+
     def _interactive_profile_apply(self, manual_commands: list[str]) -> bool:
         from frieza.cli import _render_profile_status
 
@@ -508,7 +606,37 @@ class WizardSession:
 
         p0 = detect_p0_active()
         profs = build_profiles(p0)
-        mode_s = "P0 unlocked (<= +1700 MHz default)" if p0 else "P2 legacy (<= +2200 MHz default)"
+        bin_file = resolve_user_home() / ".config/frieza/binning.json"
+        has_binning = bin_file.is_file()
+
+        mode_opts = "[p] Preset profile"
+        if has_binning:
+            mode_opts += "  [b] Apply saved binning.json"
+        mode_opts += "  [t] Per-card tune first (sudo + idle GPUs + PyTorch) [p]: "
+        print(
+            self.ui.card(
+                "V/F UNDERVOLT & POWER CAP",
+                [
+                    "A +core offset with a clock ceiling runs the same MHz at lower voltage (cooler & less power-cap bouncing).",
+                    "Presets let you choose safe unbinned memory offsets (+1000 P0 / +1500 P2), full/binned (+1700 / +2200), or keep current power limits.",
+                ],
+                accent="cyan",
+            )
+        )
+        wf = self._ask(f"\nMethod: {mode_opts}", default="p")
+        if wf is None:
+            return False
+        wf_low = wf.lower()
+        if wf_low == "t":
+            ran = self._run_tune_flow(manual_commands)
+            if not ran:
+                return False
+            has_binning = bin_file.is_file()
+            use_bin = has_binning
+        else:
+            use_bin = wf_low == "b" and has_binning
+
+        mode_s = "P0 unlocked (+1700 P0 == +2200 P2 clock)" if p0 else "P2 legacy (<= +2200 MHz default)"
         plist = [f"  {self.ui.bold(k)}{' ' * max(2, 10 - len(k))}{v.description}" for k, v in profs.items()]
         card_lines = [
             f"Detected memory mode : {mode_s}",
@@ -540,8 +668,7 @@ class WizardSession:
                 print(
                     self.ui.c(
                         "muted",
-                        "Optional two-tier split: Primary GPUs get the full profile cap; Secondary GPUs get a lower "
-                        "power/clock cap (e.g. 280W / 1830 MHz under balanced) for tighter cooling or a second workload.",
+                        "Enter a subset of GPUs (leave Secondary blank), or split into Primary (full cap) and Secondary (lower power/clock cap).",
                     )
                 )
                 main_raw = self._ask(f"Primary GPUs [{default_main}]: ", default=default_main)
@@ -561,11 +688,53 @@ class WizardSession:
             self._print_error(f"Primary and secondary GPUs must be disjoint; overlap on GPU(s) {overlap}.")
             return False
 
+        prof = profs[prof_name]
+        keep_pl = False
+        factory_pl = False
+        mem_override: int | None = None
+        if prof.is_oc:
+            pl_ans = self._ask(
+                f"Power limit: [p] Profile cap ({prof.main.pl_w}W)  [k] Keep current GPU power limits [p]: ",
+                default="p",
+            )
+            if pl_ans is None:
+                return False
+            keep_pl = pl_ans.lower() == "k"
+            if not use_bin:
+                safe_m = SAFE_P0_MEM_OFFSET if p0 else SAFE_P2_MEM_OFFSET
+                full_m = DEFAULT_P0_MEM_OFFSET if p0 else DEFAULT_P2_MEM_OFFSET
+                m_ans = self._ask(
+                    f"Memory offset: [s] Safe unbinned (+{safe_m} MHz)  [t] Full/binned (+{full_m} MHz) [s]: ",
+                    default="s",
+                )
+                if m_ans is None:
+                    return False
+                mem_override = full_m if m_ans.lower() == "t" else safe_m
+        else:
+            pl_ans = self._ask(
+                "Stock power limit: [k] Keep current PL  [f] Reset to factory default  [c] Cap at 330W [k]: ",
+                default="k",
+            )
+            if pl_ans is None:
+                return False
+            if pl_ans.lower() == "k":
+                keep_pl = True
+            elif pl_ans.lower() == "f":
+                factory_pl = True
+
         st = collect_profile_status(main_gpus, worker_gpus, gddr6x_bin=self.gddr6x_bin)
         print(_render_profile_status(self.ui, st))
-        prof = profs[prof_name]
-        m_spec, w_spec = resolve_specs(prof)
-        warns = validate_spec("main", m_spec, prof.name == "sprint", p0)
+        m_spec, w_spec = resolve_specs(prof, mem=mem_override)
+        per_gpu_main: dict[int, Any] | None = None
+        per_gpu_worker: dict[int, Any] | None = None
+        if use_bin and prof.is_oc:
+            bin_map = load_binning_specs(bin_file)
+            per_gpu_main = {g: replace(m_spec, gpc_mhz=bin_map[g][0], mem_mhz=bin_map[g][1]) for g in main_gpus if g in bin_map}
+            if w_spec and worker_gpus:
+                per_gpu_worker = {g: replace(w_spec, gpc_mhz=bin_map[g][0], mem_mhz=bin_map[g][1]) for g in worker_gpus if g in bin_map}
+
+        is_single = len(main_gpus) == 1 and not worker_gpus
+        warns = validate_spec("main", m_spec, prof.name == "sprint", p0, single_gpu=is_single)
         if w_spec and worker_gpus:
             warns += validate_spec("worker", w_spec, False, p0)
         ok, msg = check_preapply_safety(st["gpus"], main_gpus, worker_gpus, prof)
@@ -573,22 +742,36 @@ class WizardSession:
             self._print_error(msg)
             return False
 
-        notes = apply_group(None, main_gpus, m_spec, dry_run=True)
+        notes = apply_group(None, main_gpus, m_spec, dry_run=True, per_gpu_specs=per_gpu_main, p0_active=p0, keep_pl=keep_pl, factory_pl=factory_pl)
         if w_spec and worker_gpus:
-            notes += apply_group(None, worker_gpus, w_spec, dry_run=True)
+            notes += apply_group(None, worker_gpus, w_spec, dry_run=True, per_gpu_specs=per_gpu_worker, p0_active=p0, keep_pl=keep_pl, factory_pl=factory_pl)
         main_csv = ",".join(str(g) for g in main_gpus)
         worker_csv = ",".join(str(g) for g in worker_gpus)
         if worker_csv:
             cli_args = ["profile", prof_name, "--main-gpus", main_csv, "--worker-gpus", worker_csv]
         else:
             cli_args = ["profile", prof_name, "--gpus", main_csv]
+        if keep_pl:
+            cli_args.append("--keep-pl")
+        if factory_pl:
+            cli_args.append("--factory-pl")
+        if use_bin and prof.is_oc:
+            cli_args.append("--from-binning")
+        elif mem_override is not None and prof.is_oc:
+            cli_args.extend(["--mem", str(mem_override)])
 
         def _apply_direct() -> None:
             all_g = tuple(sorted(set(main_gpus + worker_gpus)))
             with NVMLClient(all_g) as nvml:
-                done_notes = apply_group(nvml, main_gpus, m_spec, dry_run=False, also_pstate2=not prof.is_oc)
+                done_notes = apply_group(
+                    nvml, main_gpus, m_spec, dry_run=False, also_pstate2=not prof.is_oc,
+                    per_gpu_specs=per_gpu_main, p0_active=p0, keep_pl=keep_pl, factory_pl=factory_pl,
+                )
                 if w_spec and worker_gpus:
-                    done_notes += apply_group(nvml, worker_gpus, w_spec, dry_run=False, also_pstate2=not prof.is_oc)
+                    done_notes += apply_group(
+                        nvml, worker_gpus, w_spec, dry_run=False, also_pstate2=not prof.is_oc,
+                        per_gpu_specs=per_gpu_worker, p0_active=p0, keep_pl=keep_pl, factory_pl=factory_pl,
+                    )
             print(self.ui.banner_unlocked(f"Profile '{prof.name}' Applied", done_notes + warns, badge="APPLIED"))
 
         return self._handle_sudo_step(
@@ -871,29 +1054,117 @@ class WizardSession:
             self._print_error(str(ex))
             return False
 
+    def _save_bench_cache(self, res: dict[str, Any]) -> Path:
+        self._last_bench = res
+        bp = resolve_user_home() / ".config/frieza/latest_bench.json"
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        return bp
+
+    def _load_latest_bench(self) -> dict[str, Any] | None:
+        if self._last_bench is not None:
+            return self._last_bench
+        bp = resolve_user_home() / ".config/frieza/latest_bench.json"
+        if bp.is_file():
+            try:
+                return json.loads(bp.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+        return None
+
+    def _write_share_bundle(self, before: dict[str, Any], after: dict[str, Any], out_raw: str, title: str) -> None:
+        diff = compute_diff(before, after)
+        text_summary = format_share_text(diff)
+        out_base = Path(out_raw).expanduser()
+        if out_base.suffix.lower() in (".svg", ".png", ".txt", ".json"):
+            out_base = out_base.with_suffix("")
+        out_base.parent.mkdir(parents=True, exist_ok=True)
+        svg_path = out_base.with_suffix(".svg")
+        png_path = out_base.with_suffix(".png")
+        txt_path = out_base.with_suffix(".txt")
+        diff_path = out_base.with_name(f"{out_base.name}_diff.json")
+        svg_path.write_text(render_svg_card(diff, title=title), encoding="utf-8")
+        txt_path.write_text(text_summary + "\n", encoding="utf-8")
+        diff_path.write_text(json.dumps(diff, indent=2) + "\n", encoding="utf-8")
+        png_ok, png_msg = export_png(svg_path, png_path)
+        card_lines = [
+            f"SVG card  : {svg_path}",
+            f"PNG card  : {png_path if png_ok else png_msg}",
+            f"Text post : {txt_path}",
+            f"Diff JSON : {diff_path}",
+            f"GitHub    : {REPO_URL}",
+            "",
+            *text_summary.splitlines(),
+        ]
+        print(self.ui.banner_unlocked("Shareable Results Bundle Ready", card_lines, badge="SHARE"))
+
     def _switch_sudo_mode(self) -> None:
-        from frieza.cli import _render_sudo_policy, _scoped_sudo_snippet
+        from frieza.cli import _render_sudo_policy
 
         print(_render_sudo_policy(self.ui))
         print()
-        choice = self._ask(f"Select mode [1] prompt  [2] none  [3] scoped  [b] Keep ({self.sudo_mode}) [b]: ", default="b")
+        choice = self._ask(f"Select policy [1] prompt  [2] none  [b] Keep ({self.sudo_mode}) [b]: ", default="b")
         if choice is None:
             return
         low = choice.lower()
         if low in ("1", "prompt"):
             self.sudo_mode = "prompt"
-            print(self.ui.card("SUDO MODE UPDATED", [f"Mode set to: {self.ui.pill('prompt', 'amber')}"], accent="cyan"))
+            print(self.ui.card("SUDO POLICY UPDATED", [f"Policy set to: {self.ui.pill('prompt', 'amber')}"], accent="cyan"))
         elif low in ("2", "none"):
             self.sudo_mode = "none"
-            print(self.ui.card("SUDO MODE UPDATED", [f"Mode set to: {self.ui.pill('none', 'green')} (never invokes sudo)"], accent="green"))
-        elif low in ("3", "scoped"):
-            self.sudo_mode = "scoped"
-            print(self.ui.card("SCOPED SUDOERS SNIPPET", _scoped_sudo_snippet().rstrip().splitlines(), accent="cyan"))
+            print(self.ui.card("SUDO POLICY UPDATED", [f"Policy set to: {self.ui.pill('none', 'green')} (never invokes sudo)"], accent="green"))
+
+    def _maybe_prompt_baseline(self, probe: dict[str, Any]) -> None:
+        from frieza.cli import _render_bench_result
+
+        if self._baseline_prompted:
+            return
+        self._baseline_prompted = True
+        sdir = snapshot_dir()
+        if (sdir / "before.json").is_file():
+            return
+        done, total = _count_scored(probe)
+        if done >= total:
+            return
+        busy_3090 = [g["index"] for g in (probe.get("gpus") or []) if g.get("is_3090") and (g.get("compute_apps") or [])]
+        lines = [
+            "No 'before' snapshot found yet. Recording a baseline lets Frieza generate a measured before/after card later.",
+        ]
+        if busy_3090:
+            lines.append(self.ui.c("amber", f"Note: GPU(s) {busy_3090} have active compute processes; PyTorch bench allocates VRAM."))
+        print(self.ui.card("OPTIONAL BASELINE", lines, accent="cyan"))
+        ans = self._ask(
+            "Baseline: [b] Quick bench + save 'before' (~30s, no sudo)  [s] Hardware-only snapshot  [Enter] Skip: ",
+            default="",
+        )
+        if not ans:
+            print()
+            return
+        low = ans.lower()
+        print()
+        try:
+            if low == "b":
+                res = run_bench(auto_detect_3090_indices())
+                self._save_bench_cache(res)
+                print(_render_bench_result(self.ui, res))
+                snap = capture_snapshot(probe, bench_data=res, label="before")
+                saved = save_snapshot(snap, sdir / "before.json")
+                print(self.ui.card("BASELINE SAVED", [f"Saved measured baseline to {saved}"], accent="green"))
+            elif low == "s":
+                snap = capture_snapshot(probe, label="before")
+                saved = save_snapshot(snap, sdir / "before.json")
+                print(self.ui.card("BASELINE SAVED", [f"Saved hardware snapshot to {saved}"], accent="green"))
+        except (ValueError, RuntimeError, OSError) as ex:
+            self._print_error(str(ex))
+        print()
 
     def _run_batch(self, selected: list[WizardItem], probe: dict[str, Any], label: str) -> dict[str, Any]:
+        from frieza.cli import _render_bench_result, _render_soak_result
+
         ui = self.ui
         before_done, before_total = _count_scored(probe)
         changed = 0
+        applied_ids: list[str] = []
         manual_commands: list[str] = []
         for idx, it in enumerate(selected, start=1):
             print(
@@ -910,22 +1181,52 @@ class WizardSession:
             print()
             if self._run_item(it, probe, manual_commands):
                 changed += 1
+                applied_ids.append(it.item_id)
             print()
         if changed > 0:
             probe = self._probe()
             after_done, after_total = _count_scored(probe)
-            print(
-                ui.banner_unlocked(
-                    f"{label} Complete ({changed} change{'s' if changed != 1 else ''} applied)",
-                    [
-                        f"Score: {before_done}/{before_total} -> {after_done}/{after_total}",
-                        ui.progress_bar(after_done, after_total, bar_width=24),
-                        "Measure actual before/after gains: run menu [7] Bench and [8] Snapshot/Share.",
-                    ],
-                    badge="PROGRESS",
-                )
-            )
+            reboot_needed = any(iid in ("kernel_flags", "rebar") for iid in applied_ids)
+            prog_lines = [
+                f"Score: {before_done}/{before_total} -> {after_done}/{after_total}",
+                ui.progress_bar(after_done, after_total, bar_width=24),
+            ]
+            if reboot_needed:
+                prog_lines.append("Reboot required before benchmarking to activate kernel/BAR1 changes. After reboot, run: ./frieza bench")
+            else:
+                prog_lines.append("Measure actual before/after gains: run Bench & Share (menu [7] / [8] or prompt below).")
+            print(ui.banner_unlocked(f"{label} Complete ({changed} change{'s' if changed != 1 else ''} applied)", prog_lines, badge="PROGRESS"))
             print()
+            if not reboot_needed:
+                busy_3090 = [g["index"] for g in (probe.get("gpus") or []) if g.get("is_3090") and (g.get("compute_apps") or [])]
+                if busy_3090:
+                    print(ui.c("amber", f"Note: GPU(s) {busy_3090} have active compute processes; standalone bench/soak allocates VRAM."))
+                post = self._ask(
+                    "Next: [b] Re-bench + save 'after' + share bundle  [s] 30-min stability soak  [Enter] Done: ",
+                    default="",
+                )
+                if post:
+                    plow = post.lower()
+                    print()
+                    try:
+                        if plow == "b":
+                            res = run_bench(auto_detect_3090_indices())
+                            self._save_bench_cache(res)
+                            print(_render_bench_result(ui, res))
+                            after_snap = capture_snapshot(probe, bench_data=res, label="after")
+                            sdir = snapshot_dir()
+                            save_snapshot(after_snap, sdir / "after.json")
+                            before_p = sdir / "before.json"
+                            before_snap = load_snapshot(before_p) if before_p.is_file() else stock_reference_baseline(after_snap)
+                            self._write_share_bundle(before_snap, after_snap, "./frieza-results", "RTX 3090 Optimization Results")
+                        elif plow == "s":
+                            gpus = auto_detect_3090_indices()
+                            sres = run_soak(gpu_ids=gpus, duration_s=1800, standalone=True, gddr6x_bin=self.gddr6x_bin)
+                            self._last_soak = sres
+                            print(_render_soak_result(ui, sres))
+                    except (ValueError, RuntimeError, OSError) as ex:
+                        self._print_error(str(ex))
+                    print()
         if manual_commands:
             self._print_manual_commands(manual_commands)
             print()
@@ -934,8 +1235,12 @@ class WizardSession:
     def run_wizard(self) -> int:
         ui = self.ui
         probe = self._probe()
+        self._maybe_prompt_baseline(probe)
         while True:
             items, active = build_wizard_items(probe)
+            all_opts = probe.get("optimizations") or []
+            pending_reboot = [o for o in all_opts if o.get("status") == "PENDING_REBOOT"]
+            unsupported = [o for o in all_opts if o.get("status") == "UNSUPPORTED_DRIVER"]
             done, total = _count_scored(probe)
             mode_tone = "green" if self.sudo_mode == "none" else "amber"
             numbered = list(enumerate(items, start=1))
@@ -968,6 +1273,14 @@ class WizardSession:
                 header_lines.append("")
                 names = ", ".join(o["title"] for o in active)
                 header_lines.append(f"{ui.pill(f'{ui.g.check} ACTIVE', 'green')}  {ui.c('muted', names)}")
+            if pending_reboot:
+                header_lines.append("")
+                pnames = ", ".join(o["title"] for o in pending_reboot)
+                header_lines.append(f"{ui.pill(f'{ui.g.refresh} PENDING REBOOT', 'cyan')}  {ui.c('muted', pnames)}")
+            if unsupported:
+                header_lines.append("")
+                unames = "; ".join(f"{o['title']} ({o['summary']})" for o in unsupported)
+                header_lines.append(f"{ui.pill('DRV >= 595.45', 'muted')}  {ui.c('muted', unames)}")
             if (probe.get("host_audit") or {}).get("memlock_relogin_needed"):
                 header_lines.append("")
                 header_lines.append(
@@ -980,13 +1293,13 @@ class WizardSession:
             header_lines.append(
                 ui.c(
                     "muted",
-                    "Expected ranges reflect typical RTX 3090 results; measure actual gains after applying via menu [7] Bench and [8] Share.",
+                    "Typical RTX 3090 ranges shown; type ?<N> for full details/undo, or measure actual gains with Bench & Share.",
                 )
             )
 
-            no_sudo_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "optional")]
-            core_sudo_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "core_sudo", "upstream_manual")]
-            all_batch = numbered
+            no_sudo_batch = [(i, it) for i, it in numbered if it.group == "no_sudo"]
+            core_sudo_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "core_sudo")]
+            all_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "core_sudo", "host_advisory", "optional")]
 
             action_lines: list[str] = []
             valid_keys: list[str] = []
@@ -1000,13 +1313,15 @@ class WizardSession:
                 valid_keys.append("c")
             if all_batch:
                 r_all = _format_item_ranges([i for i, _ in all_batch])
-                action_lines.append(f"{ui.bold('a')}    Apply all: core + sudo + host advisories + optional (items: {r_all})")
+                action_lines.append(f"{ui.bold('a')}    Apply all actionable items incl. advisories & optional (items: {r_all})")
                 valid_keys.append("a")
+            if items:
                 item_label = "1" if len(items) == 1 else f"1-{len(items)}"
                 lbl_pad = " " * max(1, 5 - len(item_label))
-                action_lines.append(f"{ui.bold(item_label)}{lbl_pad}Run a single item by number")
+                action_lines.append(f"{ui.bold(item_label)}{lbl_pad}Run a single item by number (or ?N for full What/Notes/Undo)")
                 valid_keys.append(item_label)
-            action_lines.append(f"{ui.bold('s')}    Change sudo policy (prompt = ask / none = print-only / scoped = 12h snippet)")
+                valid_keys.append("?N")
+            action_lines.append(f"{ui.bold('s')}    Change sudo policy (prompt = ask / none = print-only)")
             action_lines.append(f"{ui.bold('d')}    Refresh scan   {ui.c('muted', '|')}   {ui.bold('b')}  Back to main menu")
             valid_keys.extend(["s", "d", "b"])
 
@@ -1017,20 +1332,29 @@ class WizardSession:
             print(ui.card("WIZARD ACTIONS", action_lines, accent="border"))
 
             prompt = f"\nSelect action [{', '.join(valid_keys)}]: "
-            raw = self._ask(prompt, default="b")
+            raw = self._ask(prompt, default="")
             if raw is None:
                 return 0
             low = raw.lower()
             print()
+            if low == "":
+                continue
             if low in ("b", "back", "q", "quit"):
                 return 0
-            if low in ("d", "r", "refresh"):
+            if low in ("d", "refresh"):
                 probe = self._probe()
                 continue
             if low == "s":
                 self._switch_sudo_mode()
                 print()
                 continue
+            if low.startswith("?") and low[1:].isdigit():
+                num = int(low[1:])
+                if 1 <= num <= len(items):
+                    sel = items[num - 1]
+                    print(ui.card(f"DETAILS FOR ITEM {num}: {sel.title.upper()}", _detailed_explain(sel), accent="cyan"))
+                    print()
+                    continue
             if low == "n" and no_sudo_batch:
                 probe = self._run_batch([it for _, it in no_sudo_batch], probe, "No-Sudo Pass")
                 continue
@@ -1140,9 +1464,9 @@ class WizardSession:
         from frieza.cli import _render_bench_result, _render_soak_result
 
         lines = [
-            "1  Bench (~30s): BF16/FP16 TFLOPS, GDDR6X BW, P2P (no sudo)",
-            "2  Tune: automated per-card V/F and GDDR6X OC binning (sudo + PyTorch)",
-            "3  Soak: 30-min thermal stability certifier (default 1800s)",
+            "1  Bench (~30s, PyTorch, no sudo): BF16/FP16 TFLOPS, GDDR6X BW, P2P (saves latest_bench.json)",
+            "2  Tune (sudo + PyTorch + idle GPUs): per-card V/F & GDDR6X OC binning",
+            "3  Soak (30-min default): thermal stability certifier (live API or standalone PyTorch)",
             "b  Back",
         ]
         print(self.ui.card("BENCHMARK, TUNE & SOAK", lines, accent="cyan"))
@@ -1157,49 +1481,34 @@ class WizardSession:
                 if g_raw is None:
                     return
                 res = run_bench(parse_gpu_list(g_raw))
+                saved = self._save_bench_cache(res)
                 print(_render_bench_result(self.ui, res))
+                print(self.ui.c("muted", f"  Saved bench JSON for snapshots: {saved}"))
             elif low == "2":
-                g_raw = self._ask("GPUs (comma-separated, blank for detected 3090s): ", default="")
-                if g_raw is None:
-                    return
-                dur_raw = self._ask("Seconds per step [8]: ", default="8")
-                if dur_raw is None:
-                    return
-                dur = float(dur_raw)
-                gpus = parse_gpu_list(g_raw) or auto_detect_3090_indices()
-                prev = run_tune(gpus, detect_p0_active(), duration_per_step=dur, dry_run=True)
-                cli_args = ["tune", "--duration-per-step", str(dur)]
-                if g_raw:
-                    cli_args.extend(["--gpus", g_raw])
                 manual_commands: list[str] = []
-                self._handle_sudo_step(
-                    "TUNE",
-                    [f"GPUs     : {list(gpus)}", f"Step sec : {dur}", f"Status   : {prev.get('status', 'dry-run')}"],
-                    cli_args,
-                    manual_commands,
-                )
+                self._run_tune_flow(manual_commands)
                 if manual_commands:
                     print()
                     self._print_manual_commands(manual_commands)
             elif low == "3":
-                mode_raw = self._ask("Soak mode: [s] Standalone GPU load  [e] Endpoint SSE [s]: ", default="s")
+                mode_raw = self._ask("Soak mode: [s] Standalone GPU load (PyTorch)  [e] Live OpenAI API server (vLLM/SGLang) [s]: ", default="s")
                 if mode_raw is None:
                     return
                 standalone = mode_raw.lower() != "e"
                 ep_specs: list[str] = []
                 if not standalone:
-                    ep_in = self._ask("Endpoint (name=http://host:port/v1=model_id): ", default="")
+                    ep_in = self._ask("Endpoint (name=http://host:port=model_id; /v1 suffix optional): ", default="")
                     if not ep_in:
                         return
                     ep_specs.append(ep_in)
                 g_raw = self._ask("GPUs (comma-separated, blank for detected 3090s): ", default="")
                 if g_raw is None:
                     return
-                dur_raw = self._ask("Duration in seconds [1800]: ", default="1800")
+                dur_raw = self._ask("Duration in seconds [1800] (< 1800s creates no boot-persistence receipt): ", default="1800")
                 if dur_raw is None:
                     return
                 duration_s = int(dur_raw)
-                fg_raw = self._ask("Enable progressive NVML fan curve (--fan-guard, requires sudo)? [y/N]: ", default="n")
+                fg_raw = self._ask("Enable --fan-guard progressive NVML fan curve (auto-restores on exit; skips 0-fan GPUs; requires sudo)? [y/N]: ", default="n")
                 if fg_raw is None:
                     return
                 fan_guard = _is_yes(fg_raw)
@@ -1207,8 +1516,8 @@ class WizardSession:
                 eps = [parse_endpoint(s) for s in ep_specs]
                 preview_lines = [
                     f"GPUs      : {list(gpus)}",
-                    f"Duration  : {duration_s}s",
-                    f"Mode      : {'standalone' if standalone else 'endpoint SSE'}",
+                    f"Duration  : {duration_s}s" + (" (no boot receipt < 1800s)" if duration_s < 1800 else " (boot-persistence eligible)"),
+                    f"Mode      : {'standalone' if standalone else 'live OpenAI API'}",
                     f"Fan guard : {fan_guard}",
                 ]
                 if eps:
@@ -1222,7 +1531,7 @@ class WizardSession:
                     for es in ep_specs:
                         cli_args.extend(["--endpoint", es])
                     manual_commands = []
-                    self._handle_sudo_step("SOAK (--FAN-GUARD)", preview_lines, cli_args, manual_commands)
+                    self._handle_sudo_step("SOAK (--FAN-GUARD)", preview_lines, cli_args, manual_commands, preserve_python=standalone)
                     if manual_commands:
                         print()
                         self._print_manual_commands(manual_commands)
@@ -1238,6 +1547,7 @@ class WizardSession:
                             gddr6x_bin=self.gddr6x_bin,
                             fan_guard=fan_guard,
                         )
+                        self._last_soak = res
                         print(_render_soak_result(self.ui, res))
         except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError) as ex:
             self._print_error(str(ex))
@@ -1247,19 +1557,22 @@ class WizardSession:
         existing: list[Path] = []
         if sdir.exists():
             existing = sorted(sdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        latest_bench = self._load_latest_bench()
         lines = [
-            "1  Capture 'before' snapshot (privacy-sanitized)",
-            "2  Capture 'after' snapshot (privacy-sanitized)",
-            "3  Generate shareable SVG/PNG before/after card",
+            "1  Save 'before' data snapshot (.json, attaches latest bench/soak if present)",
+            "2  Save 'after' data snapshot (.json, attaches latest bench/soak if present)",
+            "3  Generate shareable results bundle (.svg + .png + .txt + _diff.json)",
             "b  Back",
             "",
-            self.ui.c("muted", "If no 'before' snapshot exists, Frieza compares against clean stock RTX 3090 defaults."),
+            self.ui.c("muted", "Snapshots (.json) are privacy-sanitized comparison inputs; option 3 creates the image & post text."),
         ]
+        if latest_bench:
+            lines.append(self.ui.c("green", "Latest bench results will be attached automatically to new snapshots."))
         if existing:
             lines.append("")
             lines.append(self.ui.c("muted", f"Recent snapshots in {sdir}:"))
             lines.extend(f"  {self.ui.c('muted', p.name)}" for p in existing[:5])
-        print(self.ui.card("SNAPSHOTS & SHAREABLE CARD", lines, accent="cyan"))
+        print(self.ui.card("SNAPSHOTS & SHAREABLE BUNDLE", lines, accent="cyan"))
         ans = self._ask("\nSelect [1-3, b] [b]: ", default="b")
         if ans is None:
             return
@@ -1268,50 +1581,56 @@ class WizardSession:
         try:
             if low in ("1", "2"):
                 lbl = "before" if low == "1" else "after"
-                snap = capture_snapshot(self._probe(), label=lbl)
+                tok_raw = self._ask("Optional measured LLM decode tok/s (blank to skip): ", default="")
+                if tok_raw is None:
+                    return
+                tok_s = float(tok_raw) if tok_raw else None
+                tok_lbl = ""
+                if tok_s is not None:
+                    tok_lbl = self._ask("Label for tok/s (e.g. model name): ", default="") or ""
+                snap = capture_snapshot(
+                    self._probe(),
+                    bench_data=latest_bench,
+                    label=lbl,
+                    soak_data=self._last_soak,
+                    tok_s=tok_s,
+                    tok_s_label=tok_lbl,
+                )
                 out_p = sdir / f"{lbl}.json"
                 saved = save_snapshot(snap, out_p)
                 print(
                     self.ui.banner_unlocked(
                         f"'{lbl}' Snapshot Saved",
-                        [f"File: {saved}", "Contains zero hostnames, IPs, usernames, or local paths."],
+                        [
+                            f"File: {saved}",
+                            f"Includes bench: {'yes' if latest_bench else 'no'}  |  Includes soak: {'yes' if self._last_soak else 'no'}  |  Includes repo_url: yes",
+                            "Contains zero hostnames, IPs, usernames, or local paths.",
+                        ],
                         badge="SAVED",
                     )
                 )
             elif low == "3":
-                def_before = next((str(p) for p in existing if "before" in p.name.lower()), "")
-                def_after = next((str(p) for p in existing if "after" in p.name.lower()), "")
-                b_prompt = f"Before snapshot [{def_before or 'stock reference'}]: "
-                a_prompt = f"After snapshot [{def_after or 'live capture'}]: "
-                b_raw = self._ask(b_prompt, default=def_before)
+                def_before = next((str(p) for p in existing if "before" in p.name.lower()), "stock")
+                def_after = next((str(p) for p in existing if "after" in p.name.lower()), "live")
+                b_raw = self._ask(f"Before snapshot (path or 'stock') [{def_before}]: ", default=def_before)
                 if b_raw is None:
                     return
-                a_raw = self._ask(a_prompt, default=def_after)
+                a_raw = self._ask(f"After snapshot (path or 'live') [{def_after}]: ", default=def_after)
                 if a_raw is None:
+                    return
+                title_raw = self._ask("Card headline [RTX 3090 Optimization Results]: ", default="RTX 3090 Optimization Results")
+                if title_raw is None:
                     return
                 out_raw = self._ask("Output base path [./frieza-results]: ", default="./frieza-results")
                 if out_raw is None:
                     return
-                after = load_snapshot(a_raw) if a_raw else capture_snapshot(self._probe(), label="after")
-                before = load_snapshot(b_raw) if b_raw else stock_reference_baseline(after)
-                diff = compute_diff(before, after)
-                text_summary = format_share_text(diff)
-                out_base = Path(out_raw).expanduser()
-                if out_base.suffix.lower() in (".svg", ".png"):
-                    out_base = out_base.with_suffix("")
-                out_base.parent.mkdir(parents=True, exist_ok=True)
-                svg_path = out_base.with_suffix(".svg")
-                png_path = out_base.with_suffix(".png")
-                svg_path.write_text(render_svg_card(diff), encoding="utf-8")
-                png_ok, png_msg = export_png(svg_path, png_path)
-                card_lines = [
-                    f"SVG card : {svg_path}",
-                    f"PNG card : {png_path if png_ok else png_msg}",
-                    f"GitHub   : {REPO_URL}",
-                    "",
-                    *text_summary.splitlines(),
-                ]
-                print(self.ui.banner_unlocked("Shareable Results Card Ready", card_lines, badge="SHARE"))
+                after = (
+                    capture_snapshot(self._probe(), bench_data=latest_bench, label="after", soak_data=self._last_soak)
+                    if a_raw.lower() in ("live", "")
+                    else load_snapshot(a_raw)
+                )
+                before = stock_reference_baseline(after) if b_raw.lower() in ("stock", "") else load_snapshot(b_raw)
+                self._write_share_bundle(before, after, out_raw, title_raw)
         except (ValueError, PermissionError, RuntimeError, FileNotFoundError, OSError) as ex:
             self._print_error(str(ex))
 
@@ -1326,14 +1645,14 @@ class WizardSession:
             print()
             options = [
                 f"{ui.bold('1')}  Guided optimizer wizard (scan, preview & apply step-by-step)",
-                f"{ui.bold('2')}  Scan system & eligibility matrix (frieza doctor)",
-                f"{ui.bold('3')}  Show prioritized action plan (frieza plan)",
-                f"{ui.bold('4')}  GPU V/F profile & live VRAM temps (status / apply / list)",
-                f"{ui.bold('5')}  Multi-GPU communicators for vLLM & SGLang (info / install / revert)",
+                f"{ui.bold('2')}  Hardware scan & optimization status (frieza doctor)",
+                f"{ui.bold('3')}  Read-only action plan by privilege tier (frieza plan)",
+                f"{ui.bold('4')}  GPU undervolt/power profile & live VRAM temps (status / apply / list)",
+                f"{ui.bold('5')}  Multi-GPU communicators for vLLM & SGLang (2+ GPUs; auto-detect)",
                 f"{ui.bold('6')}  Engine env vars & Docker flags (vLLM / SGLang / llama.cpp / ExLlamaV3)",
-                f"{ui.bold('7')}  Benchmark, V/F tune & 30-min thermal soak (bench / tune / soak)",
-                f"{ui.bold('8')}  Snapshot & shareable before/after card (SVG + PNG)",
-                f"{ui.bold('9')}  Read-only VBIOS & BIOS checklist (frieza vbios-guide)",
+                f"{ui.bold('7')}  Bench, V/F tune & 30-min soak (PyTorch required for bench/tune/standalone)",
+                f"{ui.bold('8')}  Snapshot & shareable bundle (.svg / .png / .txt / _diff.json)",
+                f"{ui.bold('9')}  Read-only VBIOS & BIOS checklist (for ReBAR / 256 MiB BAR1)",
                 f"{ui.bold('s')}  Change sudo policy [current: {self.sudo_mode} - {_sudo_mode_desc(self.sudo_mode)}]",
                 f"{ui.bold('q')}  Quit",
             ]

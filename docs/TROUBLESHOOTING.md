@@ -44,11 +44,15 @@ If `frieza doctor` or `frieza comm install --engine vllm` detects `humming-kerne
 
 ```bash
 chmod 755 /path/to/humming-0.1.21.post1/humming/_native/x86_64/nvrtc_compile
-# Add to docker run:
--v /path/to/humming-0.1.21.post1/humming:/usr/local/lib/python3.14/dist-packages/humming:ro
+# Add to docker run (replace python3.x with your container's Python version):
+-v /path/to/humming-0.1.21.post1/humming:/usr/local/lib/python3.x/dist-packages/humming:ro
 ```
 
-Adjust the Python site-packages path to match your container's Python version, and allow an extra 1-2 minutes on first boot for kernel cache compilation.
+Check your container's exact site-packages directory (for example `python3.12` or `python3.14`), and allow an extra 1-2 minutes on first boot for kernel cache compilation.
+
+## Sudo policy (`prompt` vs `none`)
+
+Frieza intentionally does not generate persistent `NOPASSWD` `/etc/sudoers.d/` snippets. Use `--sudo-mode prompt` (default: preview then confirm each `sudo` command) or `--sudo-mode none` (read-only print mode). Legacy `--sudo-mode scoped` is mapped to `prompt`.
 
 ## FlashInfer JIT compilation timeouts on first launch
 

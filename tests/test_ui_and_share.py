@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from frieza import __version__
 from frieza.share import (
     REPO_URL,
     capture_snapshot,
@@ -91,6 +92,18 @@ class TestUIAndShare(unittest.TestCase):
         self.assertIn(REPO_URL, txt)
         self.assertNotIn("\u2014", txt)
         self.assertNotIn("\u2013", txt)
+        # Verify version, repo_url, generator metadata, (reference) tag, and active opt summary.
+        self.assertEqual(after["frieza_version"], __version__)
+        self.assertEqual(after["repo_url"], REPO_URL)
+        self.assertEqual(after["generator"], {"tool": "frieza", "version": __version__, "repo_url": REPO_URL})
+        self.assertEqual(before["frieza_version"], __version__)
+        self.assertEqual(before["repo_url"], REPO_URL)
+        self.assertEqual(before["generator"], {"tool": "frieza", "version": __version__, "repo_url": REPO_URL})
+        self.assertIn("(reference)", svg)
+        self.assertIn(f"Frieza v{__version__}", svg)
+        self.assertIn("Baseline: stock RTX 3090 reference defaults", txt)
+        self.assertIn("Active optimizations (4):", txt)
+        self.assertIn(f"Frieza v{__version__}", txt)
 
     def test_ui_80col_long_header_and_ansi_wrap(self):
         from frieza.ui import wrap_ansi

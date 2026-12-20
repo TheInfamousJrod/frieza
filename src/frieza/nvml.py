@@ -72,6 +72,7 @@ class NVMLClient:
             "nvmlDeviceGetPciInfo_v3",
             "nvmlDeviceGetClockOffsets",
             "nvmlDeviceSetClockOffsets",
+            "nvmlDeviceGetPowerManagementDefaultLimit",
             "nvmlDeviceGetGpcClkVfOffset",
             "nvmlDeviceSetGpcClkVfOffset",
             "nvmlDeviceGetMemClkVfOffset",
@@ -125,6 +126,14 @@ class NVMLClient:
         if rc != NVML_SUCCESS:
             return None, None
         return int(round(lo.value / 1000.0)), int(round(hi.value / 1000.0))
+
+    def read_default_power_limit_w(self, gpu_idx: int) -> int | None:
+        h = self.ensure_handle(gpu_idx)
+        if not h or not hasattr(self.lib, "nvmlDeviceGetPowerManagementDefaultLimit"):
+            return None
+        pl = c.c_uint32()
+        rc = self.lib.nvmlDeviceGetPowerManagementDefaultLimit(h, c.byref(pl))
+        return int(round(pl.value / 1000.0)) if rc == NVML_SUCCESS else None
 
     def set_power_limit_w(self, gpu_idx: int, watts: int) -> None:
         h = self.ensure_handle(gpu_idx)

@@ -1,6 +1,7 @@
 """Optional PyTorch/CUDA stress worker (compute, sparse-MoE VRAM, combined), tune, and bench."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import math
 import multiprocessing as mp
@@ -9,9 +10,9 @@ import time
 import traceback
 from typing import Any
 
-from frieza.nvml import NVMLClient
+from frieza.nvml import NVML_PSTATE_0, NVML_PSTATE_2, NVMLClient
 from frieza.profiles import build_profiles, check_preapply_safety
-from frieza.thermals import is_root, normalize_bdf, query_gpus, read_xid_count, resolve_user_home
+from frieza.thermals import chown_to_invoking_user, is_root, normalize_bdf, query_gpus, read_xid_count, resolve_user_home
 
 BINNING_PATH = Path.home() / ".config/frieza/binning.json"
 
@@ -487,8 +488,11 @@ def run_tune(
     """Automated per-GPU V/F and memory sweep saving binning.json (restores baseline after sweep)."""
     import subprocess
 
+    if duration_per_step <= 0:
+        raise ValueError("duration_per_step must be > 0.")
     mem_steps = [1200, 1500, 1700] if p0_active else [1700, 2000, 2200]
     gpc_steps = [90, 120, 150]
+    target_pstate = NVML_PSTATE_0 if p0_active else NVML_PSTATE_2
     if dry_run:
         return {
             "status": "dry-run",
@@ -497,6 +501,7 @@ def run_tune(
             "gpc_steps_mhz": gpc_steps,
             "mem_steps_mhz": mem_steps,
             "duration_per_step_s": duration_per_step,
+            "estimated_total_s": round(len(gpu_ids) * (len(gpc_steps) + 1 + len(mem_steps)) * duration_per_step, 1),
         }
 
     if not is_root():
@@ -518,13 +523,18 @@ def run_tune(
         raise RuntimeError(reason)
     # Verify NVML indices match visible CUDA devices strictly by PCI BDF before modifying clocks.
     map_nvml_to_torch_devices(torch, gpu_ids)
+    meta_by_idx = {r["index"]: r for r in status_rows}
 
     nvml = NVMLClient(gpu_ids)
-    report: dict[str, Any] = {"p0_active": p0_active, "gpus": {}}
+    report: dict[str, Any] = {
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "p0_active": p0_active,
+        "gpus": {},
+    }
     orig_offsets: dict[int, tuple[int, int]] = {}
     try:
         for g in gpu_ids:
-            go, mo, _ = nvml.read_offsets(g)
+            go, mo, _ = nvml.read_offsets(g, pstate=target_pstate)
             orig_offsets[g] = (go or 0, mo or 0)
             best_gpc = 0
             best_mem = 0
@@ -533,7 +543,7 @@ def run_tune(
                 # Lock cap at 1950 before sweeping GPC offsets
                 subprocess.run(["nvidia-smi", "-i", str(g), "-lgc", "210,1950"], check=True, stdout=subprocess.DEVNULL)
                 for goff in gpc_steps:
-                    nvml.set_offsets(g, goff, 0)
+                    nvml.set_offsets(g, goff, 0, pstate=target_pstate)
                     st = run_stress((g,), mode="compute", duration=duration_per_step)
                     ok = st["ok"]
                     history.append({"stage": "gpc", "offset_mhz": goff, "ok": ok, "data": st["gpus"].get(str(g))})
@@ -541,7 +551,7 @@ def run_tune(
                         best_gpc = goff
                     else:
                         break
-                nvml.set_offsets(g, best_gpc, 0)
+                nvml.set_offsets(g, best_gpc, 0, pstate=target_pstate)
                 base_st = run_stress((g,), mode="memory", duration=duration_per_step)
                 base_data = base_st["gpus"].get(str(g)) or {}
                 base_bw = float(base_data.get("median_gb_s") or 0.0)
@@ -550,7 +560,7 @@ def run_tune(
                 history.append({"stage": "mem_base", "offset_mhz": 0, "ok": base_st["ok"], "data": base_data})
                 for moff in mem_steps:
                     rep0 = nvml.read_pcie_replay_counter(g)
-                    nvml.set_offsets(g, best_gpc, moff)
+                    nvml.set_offsets(g, best_gpc, moff, pstate=target_pstate)
                     st = run_stress((g,), mode="memory", duration=duration_per_step)
                     rep1 = nvml.read_pcie_replay_counter(g)
                     rep_d = (rep1 - rep0) if (rep0 is not None and rep1 is not None) else None
@@ -580,18 +590,27 @@ def run_tune(
                     else:
                         break
             finally:
-                # Always restore original offsets and unlock temporary cap until user commits via soak-gated profile.
+                # Restore original offsets; keep 1950 MHz cap if prior GPC offset > 0 to avoid unsafe unlocked V/F.
                 og, om = orig_offsets[g]
                 try:
-                    nvml.set_offsets(g, og, om)
+                    nvml.set_offsets(g, og, om, pstate=target_pstate)
                 except Exception:
                     pass
-                subprocess.run(["nvidia-smi", "-i", str(g), "-rgc"], check=False, stdout=subprocess.DEVNULL)
-            report["gpus"][str(g)] = {"best_gpc_mhz": best_gpc, "best_mem_mhz": best_mem, "history": history}
+                if og == 0:
+                    subprocess.run(["nvidia-smi", "-i", str(g), "-rgc"], check=False, stdout=subprocess.DEVNULL)
+            rmeta = meta_by_idx.get(g) or {}
+            report["gpus"][str(g)] = {
+                "name": rmeta.get("name", ""),
+                "pci_bus_id": rmeta.get("pci_bus_id", ""),
+                "best_gpc_mhz": best_gpc,
+                "best_mem_mhz": best_mem,
+                "history": history,
+            }
     finally:
         nvml.close()
 
     binning_path = resolve_user_home() / ".config/frieza/binning.json"
     binning_path.parent.mkdir(parents=True, exist_ok=True)
     binning_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    chown_to_invoking_user(binning_path)
     return report
