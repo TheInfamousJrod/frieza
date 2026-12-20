@@ -115,9 +115,13 @@ class TestSoakAndUnlocks(unittest.TestCase):
         from frieza.unlocks import apply_p0_unlock
 
         self.assertEqual(apply_persistence_mode(dry_run=True, persist=True)["status"], "dry-run")
-        shm_prev = apply_host_shm_memlock(dry_run=True)
+        shm_prev = apply_host_shm_memlock(dry_run=True, persist=True)
         self.assertIn("huge=within_size", shm_prev["preview"])
+        self.assertIn("frieza-shm-hugepages.service", shm_prev["persist_unit"])
+        self.assertIn("ExecStart=", shm_prev["preview"])
         self.assertTrue(any("new SSH/login sessions" in n for n in shm_prev["notes"]))
+        shm_rev = apply_host_shm_memlock(dry_run=True, revert=True)
+        self.assertIn("frieza-shm-hugepages.service", shm_rev["preview"])
         p0_sys = apply_p0_unlock(system=True, dry_run=True)
         self.assertFalse(any("apply p0-unlock --system --yes" in n for n in p0_sys["notes"]))
         self.assertTrue(any("bind-mount" in n for n in p0_sys["notes"]))

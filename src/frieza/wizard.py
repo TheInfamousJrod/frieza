@@ -258,7 +258,7 @@ def _detailed_explain(item: WizardItem) -> list[str]:
         "vf_profile": "Resets on reboot unless installed via --install-systemd after a passing 30-min soak.",
         "kernel_flags": "pcie_aspm=off increases idle power slightly; iommu=pt reduces host DMA isolation for VMs.",
         "pcie_acs": "Do NOT disable ACS if you use GPU VFIO passthrough to VMs. Live setpci change resets on reboot.",
-        "shm_hugepages": "limits.d applies to new SSH/login sessions. Add huge=within_size to /etc/fstab /dev/shm line to persist remount.",
+        "shm_hugepages": "limits.d applies to new SSH/login sessions. Pass --persist to install frieza-shm-hugepages.service so huge=within_size survives reboots without editing /etc/fstab.",
         "tensor_unlock": "External out-of-tree DKMS module; requires MOK enrollment if Secure Boot is enabled.",
         "p2p_driver": "External patched open-gpu-kernel-modules build; requires 24+ GiB BAR1 and MOK enrollment if Secure Boot is enabled.",
         "comm_patch": "Applies to bare-metal Python packages (not running Docker images). First run JIT-compiles CUDA kernels.",
@@ -378,7 +378,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 tier="sudo_runtime",
                 group="host_advisory",
                 summary=shm_sum,
-                command_hint="./frieza apply shm-hugepages --yes",
+                command_hint="./frieza apply shm-hugepages --persist --yes",
                 what=what,
                 impact=impact,
             )
@@ -1063,14 +1063,19 @@ class WizardSession:
                 )
 
             if iid == "shm_hugepages":
-                prev = apply_host_shm_memlock(dry_run=True)
+                p_ans = self._ask("Persist /dev/shm hugepages across reboots via systemd (--persist)? [Y/n]: ", default="y")
+                if p_ans is None:
+                    return False
+                persist = _is_yes(p_ans)
+                prev = apply_host_shm_memlock(dry_run=True, persist=persist)
+                cli_args = ["apply", "shm-hugepages", *(["--persist"] if persist else []), "--yes"]
                 return self._handle_sudo_step(
                     "SHM-HUGEPAGES",
                     self._preview_lines_from_apply(prev),
-                    ["apply", "shm-hugepages", "--yes"],
+                    cli_args,
                     manual_commands,
                     direct_fn=lambda: print(
-                        _render_apply_result(self.ui, "shm-hugepages", apply_host_shm_memlock(dry_run=False), dry=False)
+                        _render_apply_result(self.ui, "shm-hugepages", apply_host_shm_memlock(dry_run=False, persist=persist), dry=False)
                     ),
                 )
 

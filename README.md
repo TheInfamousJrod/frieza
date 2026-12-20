@@ -243,8 +243,8 @@ If you already unlocked your rig before capturing a baseline, omit `--before` to
 
 ## Persistence & Undo
 
-- **Runtime-only (reset on reboot):** GPU power limits, graphics clock caps, GPC/memory offsets, live `pcie-acs` disables (original register values are backed up to `/var/lib/frieza/acs_orig.json` for `--revert`), non-persistent CPU governor changes, non-persistent persistence mode, and live `/dev/shm` remounts.
-- **Persistent on disk:** User/system CUDA P0 profiles (`~/.nv/nvidia-application-profiles-rc` or `/etc/nvidia/nvidia-application-profiles-rc`), `--persist` systemd drop-ins (`cpu-governor`, `persistence-mode`, `profile systemd`), `/etc/security/limits.d/99-frieza-memlock.conf`, bootloader flags (`kernel-flags`, `pcie-relaxed-ordering`, `rebar`), and engine communicator patches (`.frieza_comm_orig` backups).
+- **Runtime-only (reset on reboot):** GPU power limits, graphics clock caps, GPC/memory offsets, live `pcie-acs` disables (original register values are backed up to `/var/lib/frieza/acs_orig.json` for `--revert`), non-persistent CPU governor changes, non-persistent persistence mode, and non-persistent `/dev/shm` remounts.
+- **Persistent on disk:** User/system CUDA P0 profiles (`~/.nv/nvidia-application-profiles-rc` or `/etc/nvidia/nvidia-application-profiles-rc`), `--persist` systemd units/drop-ins (`cpu-governor`, `persistence-mode`, `shm-hugepages`, `profile systemd`; `shm-hugepages --persist` creates `frieza-shm-hugepages.service` with no `/etc/fstab` edit required), `/etc/security/limits.d/99-frieza-memlock.conf`, bootloader flags (`kernel-flags`, `pcie-relaxed-ordering`, `rebar`), and engine communicator patches (`.frieza_comm_orig` backups).
 - **Undo commands:** Run `frieza apply <target> --revert --yes` (add `sudo` for system targets), `frieza comm revert --engine <vllm|sglang> --target-dir <path>`, `sudo frieza profile remove-systemd`, or `sudo frieza profile stock --gpus <ids> --factory-pl` to reset power limits back to NVML factory defaults. Use `--keep-pl` when tuning offsets without changing existing power caps.
 
 ---

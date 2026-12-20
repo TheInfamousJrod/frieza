@@ -48,6 +48,7 @@ RELAXED_ORDERING_MODPROBE_PATH = Path("/etc/modprobe.d/99-frieza-relaxed-orderin
 RELAXED_ORDERING_CONTENT = "options nvidia NVreg_EnablePCIERelaxedOrderingMode=1\n"
 PERSISTENCED_DROPIN_PATH = Path("/etc/systemd/system/nvidia-persistenced.service.d/99-frieza-persistence.conf")
 MEMLOCK_LIMITS_PATH = Path("/etc/security/limits.d/99-frieza-memlock.conf")
+SHM_HUGEPAGES_SERVICE_PATH = Path("/etc/systemd/system/frieza-shm-hugepages.service")
 CPU_PERF_SERVICE_PATH = Path("/etc/systemd/system/frieza-cpu-performance.service")
 
 
@@ -458,34 +459,55 @@ def apply_persistence_mode(dry_run: bool = True, persist: bool = False, revert: 
     return {"status": "unlocked", "target": str(PERSISTENCED_DROPIN_PATH) if persist else "nvidia-smi -pm 1", "persisted": persist, "notes": notes}
 
 
-def apply_host_shm_memlock(dry_run: bool = True, revert: bool = False) -> dict[str, Any]:
+def apply_host_shm_memlock(dry_run: bool = True, persist: bool = False, revert: bool = False) -> dict[str, Any]:
     limits_txt = "* soft memlock unlimited\n* hard memlock unlimited\nroot soft memlock unlimited\nroot hard memlock unlimited\n"
+    unit_text = (
+        "[Unit]\n"
+        "Description=Frieza /dev/shm 2 MiB transparent hugepages\n"
+        "After=local-fs.target\n"
+        "Before=docker.service\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=/bin/sh -c 'mount -o remount,huge=within_size /dev/shm'\n"
+        "RemainAfterExit=yes\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
     if revert:
         if dry_run:
             return {
                 "status": "dry-run",
                 "action": "revert",
                 "target": str(MEMLOCK_LIMITS_PATH),
-                "preview": "Remove 99-frieza-memlock.conf and remount /dev/shm with huge=never.",
+                "persist_unit": str(SHM_HUGEPAGES_SERVICE_PATH),
+                "preview": "Remove 99-frieza-memlock.conf, disable/remove frieza-shm-hugepages.service if present, and remount /dev/shm with huge=never.",
             }
         if not is_root():
             raise PermissionError("Reverting /dev/shm and memlock limits requires root.")
         if MEMLOCK_LIMITS_PATH.exists():
             MEMLOCK_LIMITS_PATH.unlink()
+        if SHM_HUGEPAGES_SERVICE_PATH.exists():
+            subprocess.run(["systemctl", "disable", SHM_HUGEPAGES_SERVICE_PATH.name], check=False)
+            SHM_HUGEPAGES_SERVICE_PATH.unlink()
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
         subprocess.run(["mount", "-o", "remount,huge=never", "/dev/shm"], check=False)
         return {"status": "reverted", "target": str(MEMLOCK_LIMITS_PATH)}
 
     notes = [
         "Remounting /dev/shm with huge=within_size reduces TLB misses for pinned host IPC buffers (MADV_COLLAPSE/THP).",
-        "Persist across reboots by adding `huge=within_size` to the /dev/shm line in /etc/fstab.",
+        "Pass --persist to install frieza-shm-hugepages.service so huge=within_size survives reboots without editing /etc/fstab.",
         "memlock=unlimited prevents pinned UVA/SHM table allocation failures on large multi-GPU setups.",
         "Note: /etc/security/limits.d/ memlock changes take effect in new SSH/login sessions (your current shell keeps its old ulimit -l until you reconnect).",
     ]
     if dry_run:
+        preview = f"mount -o remount,huge=within_size /dev/shm\n\n{limits_txt}"
+        if persist:
+            preview += f"\n# {SHM_HUGEPAGES_SERVICE_PATH}\n{unit_text}"
         return {
             "status": "dry-run",
             "target": str(MEMLOCK_LIMITS_PATH),
-            "preview": f"mount -o remount,huge=within_size /dev/shm\n\n{limits_txt}",
+            "persist_unit": str(SHM_HUGEPAGES_SERVICE_PATH) if persist else "",
+            "preview": preview,
             "notes": notes,
         }
     if not is_root():
@@ -493,7 +515,17 @@ def apply_host_shm_memlock(dry_run: bool = True, revert: bool = False) -> dict[s
     MEMLOCK_LIMITS_PATH.parent.mkdir(parents=True, exist_ok=True)
     MEMLOCK_LIMITS_PATH.write_text(limits_txt, encoding="utf-8")
     subprocess.run(["mount", "-o", "remount,huge=within_size", "/dev/shm"], check=True)
-    return {"status": "unlocked", "target": str(MEMLOCK_LIMITS_PATH), "notes": notes}
+    if persist:
+        SHM_HUGEPAGES_SERVICE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SHM_HUGEPAGES_SERVICE_PATH.write_text(unit_text, encoding="utf-8")
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "enable", SHM_HUGEPAGES_SERVICE_PATH.name], check=True)
+    return {
+        "status": "unlocked",
+        "target": str(SHM_HUGEPAGES_SERVICE_PATH) if persist else str(MEMLOCK_LIMITS_PATH),
+        "persisted": persist,
+        "notes": notes,
+    }
 
 
 def _is_virtualized() -> bool:

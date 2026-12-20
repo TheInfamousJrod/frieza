@@ -63,7 +63,7 @@ Redirecting `FLASHINFER_WORKSPACE_BASE` to an empty directory forces a full cold
 ## Persistence mode, `/dev/shm` hugepages, and BAR1 `< 24 GiB` P2P warning
 
 - Some distributions launch `nvidia-persistenced` with `--no-persistence-mode`, which can drop persistence mode on idle cards. Preview or apply a drop-in override with `./frieza apply persistence-mode --persist` (add `--yes` to write).
-- If `frieza doctor` flags `/dev/shm` as `huge=never` or low `RLIMIT_MEMLOCK`, preview `./frieza apply shm-hugepages` (`huge=within_size` + `memlock unlimited`).
+- If `frieza doctor` flags `/dev/shm` as `huge=never` or low `RLIMIT_MEMLOCK`, preview `./frieza apply shm-hugepages --persist` (`huge=within_size` + `memlock unlimited`; `--persist` installs `frieza-shm-hugepages.service` so the remount survives reboots without editing `/etc/fstab`).
 - If `frieza doctor` or `frieza plan` shows `WARNING_SMALL_BAR1_HANG_RISK`, one or more RTX 3090 cards have P2P active with BAR1 `< 24 GiB`. Enable Above 4G Decoding, Re-Size BAR, and an exact Subsystem-ID-matching OEM ReBAR VBIOS before running sustained P2P workloads.
 
 ## Checking for Frieza updates

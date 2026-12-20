@@ -974,7 +974,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         elif args.target == "persistence-mode":
             res = apply_persistence_mode(dry_run=dry, persist=args.persist, revert=args.revert)
         elif args.target == "shm-hugepages":
-            res = apply_host_shm_memlock(dry_run=dry, revert=args.revert)
+            res = apply_host_shm_memlock(dry_run=dry, persist=args.persist, revert=args.revert)
         elif args.target == "pcie-acs":
             res = apply_pcie_acs_disable(dry_run=dry, revert=args.revert)
         elif args.target == "pcie-relaxed-ordering":

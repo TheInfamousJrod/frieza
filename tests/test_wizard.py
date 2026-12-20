@@ -344,11 +344,11 @@ class TestWizard(unittest.TestCase):
         # 3) 'a' steps through all 8 items including host advisories and optional_sudo
         calls.clear()
         buf_a = io.StringIO()
-        # p0(n), cpu_gov(n,s), vf(p, balanced, '', p, s, s), pm(n,s), shm(s), acs(s), p0_sys(s), comm(s), b
+        # p0(n), cpu_gov(n,s), vf(p, balanced, '', p, s, s), pm(n,s), shm(n,s), acs(s), p0_sys(s), comm(s), b
         sess_a = WizardSession(
             self._ui(),
             sudo_mode="prompt",
-            input_fn=_make_inputs(["a", "n", "n", "s", "p", "balanced", "", "p", "s", "s", "n", "s", "s", "s", "s", "s", "b"]),
+            input_fn=_make_inputs(["a", "n", "n", "s", "p", "balanced", "", "p", "s", "s", "n", "s", "n", "s", "s", "s", "s", "b"]),
             runner_fn=lambda cmd: (runner_calls.append(cmd), SimpleNamespace(returncode=0))[1],
             probe_fn=lambda gddr6x_bin="": probe,
             is_root_fn=lambda: False,

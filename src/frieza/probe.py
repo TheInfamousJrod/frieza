@@ -560,7 +560,7 @@ def audit_host_env(
             shm_huge = next((o.split("=", 1)[1] for o in opts if o.startswith("huge=")), "never")
             break
     if shm_huge == "never":
-        warnings.append("/dev/shm lacks huge=within_size (run `frieza apply shm-hugepages` to reduce IPC TLB misses).")
+        warnings.append("/dev/shm lacks huge=within_size (run `frieza apply shm-hugepages --persist --yes` to reduce IPC TLB misses).")
 
     # RLIMIT_MEMLOCK
     memlock_val: int | str = "unknown"
