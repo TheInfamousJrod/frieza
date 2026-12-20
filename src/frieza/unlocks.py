@@ -23,7 +23,6 @@ from frieza.thermals import is_root, resolve_user_home
 P0_PROFILE_JSON = (
     json.dumps(
         {
-            "reference": "https://docs.nvidia.com/XFree86/Linux-x86_64/",
             "profiles": [
                 {
                     "name": "FriezaCudaP0",
@@ -68,8 +67,8 @@ def _merge_p0_json(existing_text: str) -> str:
     rules.extend(base["rules"])
     data["profiles"] = profiles
     data["rules"] = rules
-    if "reference" not in data:
-        data["reference"] = base["reference"]
+    # Remove any unknown top-level "reference" key; libcuda rejects the file if present.
+    data.pop("reference", None)
     return json.dumps(data, indent=2) + "\n"
 
 

@@ -38,6 +38,7 @@ class TestSoakAndUnlocks(unittest.TestCase):
         )
         merged = _merge_p0_json(existing)
         data = json.loads(merged)
+        self.assertNotIn("reference", data)
         names = {p["name"] for p in data["profiles"]}
         self.assertEqual(names, {"UserCustom", "FriezaCudaP0"})
 

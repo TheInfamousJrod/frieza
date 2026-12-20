@@ -128,6 +128,16 @@ class TestProfilesAndSafety(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertFalse(file_enables_p0(p_no_pat))
+            p_bad_ref = Path(td) / "bad_ref.rc"
+            p_bad_ref.write_text(
+                json.dumps({
+                    "reference": "https://docs.nvidia.com/XFree86/Linux-x86_64/",
+                    "profiles": [{"name": "X", "settings": [{"key": "0x166c5e", "value": 0}]}],
+                    "rules": [{"pattern": {"feature": "true", "matches": ""}, "profile": "X"}],
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(file_enables_p0(p_bad_ref))
             p_comment = Path(td) / "comment.rc"
             p_comment.write_text("# 0x166c5e\n", encoding="utf-8")
             self.assertFalse(file_enables_p0(p_comment))

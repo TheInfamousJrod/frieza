@@ -158,6 +158,9 @@ def file_enables_p0(path: Path) -> bool:
         return False
     if not isinstance(data, dict):
         return False
+    # NVIDIA's libcuda JSON parser silently rejects files with unknown top-level keys (e.g. "reference").
+    if "reference" in data:
+        return False
     p0_names: set[str] = set()
     for prof in data.get("profiles") or []:
         if isinstance(prof, dict) and _settings_enable_p0(prof.get("settings")):
