@@ -65,6 +65,8 @@ class WizardItem:
     group: str
     summary: str
     command_hint: str
+    what: str
+    impact: str
 
 
 _GROUP_HEADERS: tuple[tuple[str, str], ...] = (
@@ -127,6 +129,86 @@ def resolve_frieza_invocation(argv0: str | None = None) -> tuple[list[str], str]
     return [sys.executable, "-m", "frieza.cli"], "frieza"
 
 
+def _describe_item(opt_id: str, status: str, summary: str, acs_count: int = 0) -> tuple[str, str]:
+    s_clean = summary.rstrip(".")
+    if opt_id == "p0_unlock":
+        return (
+            "Writes a user-level ~/.nv rule (0x166c5e=0) so CUDA stops downclocking memory from P0 (9,751 MHz) to P2 (9,501 MHz).",
+            "~+2-3% GDDR6X bandwidth (+20-25 GB/s per card) and ~+1-3% memory-bound decode tok/s (lowers safe OC offset cap by 500 MHz).",
+        )
+    if opt_id == "p0_unlock_system":
+        return (
+            "Writes the same P0 memory lock to /etc/nvidia/nvidia-application-profiles-rc so Docker containers can bind-mount it (:ro).",
+            "Brings the ~+2-3% GDDR6X bandwidth and ~+1-3% decode gain into containerized vLLM and SGLang workloads.",
+        )
+    if opt_id == "cpu_governor":
+        return (
+            f"Sets Linux CPU frequency governor and EPP to performance mode ({s_clean}).",
+            "Cuts host kernel-launch jitter and lowers small-batch token latency (TTFT/ITL), especially during speculative decoding.",
+        )
+    if opt_id == "vf_profile":
+        return (
+            "Applies a clock-capped V/F undervolt, P0-safe GDDR6X memory offset, and power cap across your RTX 3090s.",
+            "Raises memory bandwidth (+5-15% depending on silicon binning) while cutting power draw (20-100 W/card) and VRAM junction temps.",
+        )
+    if opt_id == "kernel_flags":
+        return (
+            f"Updates bootloader kernel flags with iommu=pt and pcie_aspm=off (+ pci=realloc=on on 4+ GPUs). ({s_clean})",
+            "Removes IOMMU translation overhead and PCIe link-sleep stalls, boosting host-GPU DMA throughput and multi-GPU BAR1 stability.",
+        )
+    if opt_id == "rebar" and status == "ELIGIBLE_REBOOT_REQUIRED":
+        return (
+            "Writes NVreg_EnableResizableBar=1 to /etc/modprobe.d/ so Linux exposes the full 32 GiB BAR1 aperture after reboot.",
+            "Required for hang-free BAR1 PCIe P2P across RTX 3090s and eliminates 256 MiB aperture bottlenecks on peer transfers.",
+        )
+    if opt_id == "rebar":
+        return (
+            "Checks GPU Subsystem IDs and VBIOS versions for OEM Resizable BAR1 support (requires BIOS Above 4G + Re-Size BAR).",
+            "Expands BAR1 from 256 MiB to 32 GiB per card to unlock safe multi-GPU BAR1 PCIe P2P (read-only checklist, never flashes VBIOS).",
+        )
+    if opt_id == "persistence_mode":
+        return (
+            f"Enables NVIDIA persistence mode (-pm 1 + optional systemd drop-in) so the driver stays loaded when idle ({s_clean}).",
+            "Prevents clock offsets, power limits, and fan settings from resetting between runs and removes cold-start driver init delay.",
+        )
+    if opt_id == "shm_hugepages":
+        return (
+            f"Remounts /dev/shm with 2 MiB transparent hugepages (huge=within_size) and sets RLIMIT_MEMLOCK to unlimited ({s_clean}).",
+            "Cuts TLB misses on pinned shared-memory/UVA IPC buffers and prevents memory-lock failures on multi-GPU tensor parallelism.",
+        )
+    if opt_id == "pcie_acs":
+        return (
+            f"Disables PCIe Access Control Services (ACS) redirect bits on {acs_count} detected bridge port(s) so peer traffic stays direct.",
+            "Avoids CPU root-complex hairpinning during GPU-to-GPU transfers, improving multi-GPU PCIe P2P bandwidth and latency.",
+        )
+    if opt_id == "tensor_unlock":
+        return (
+            "Prints the upstream Zagitta/gpu-unlock DKMS build guide to lift consumer Ampere's FP32-accumulated BF16/FP16 Tensor Core cap.",
+            "Up to ~2x BF16/FP16-acc32 compute (71 -> ~142 TFLOPS per 3090), sharply accelerating prompt prefill (TTFT) and compute-heavy batching.",
+        )
+    if opt_id == "p2p_driver" and status == "WARNING_SMALL_BAR1_HANG_RISK":
+        return (
+            f"Shows read-only VBIOS/BIOS steps to resolve small BAR1 (< 24 GiB) while P2P is active ({s_clean}).",
+            "Prevents BAR1 exhaustion hangs and GPU lockups under multi-GPU P2P inference workloads.",
+        )
+    if opt_id == "p2p_driver":
+        return (
+            f"Prints the upstream patched open-gpu-kernel-modules build guide for BAR1 PCIe P2P + NVLink4 coexistence ({s_clean}).",
+            "Unlocks ~26 GB/s uni / ~40-46 GB/s bi-directional GPU-to-GPU BAR1-P2P, cutting 4x/6x tensor-parallel AllReduce overhead.",
+        )
+    if opt_id == "bios_checklist":
+        return (
+            "Displays a read-only checklist for Native UEFI, Above 4G Decoding, Re-Size BAR, ACS Disabled, and OEM ReBAR VBIOS.",
+            "Establishes the firmware baseline required for 32 GiB BAR1 and reliable multi-GPU PCIe P2P.",
+        )
+    if opt_id == "comm_patch":
+        return (
+            f"Installs reversible custom AllReduce/AllGather communicators into your vLLM or SGLang package ({s_clean}).",
+            "~1.1x-3.3x lower small/medium AllReduce micro-latency vs stock NCCL (speeds up multi-GPU decode tok/s on NVLink4 and bridgeless PCIe).",
+        )
+    return (summary, "Improves RTX 3090 inference performance or stability.")
+
+
 def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[dict[str, Any]]]:
     """Build ordered actionable wizard items and active items from a probe dict."""
     opts = probe.get("optimizations") or []
@@ -141,6 +223,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
         o = by_id.get(opt_id)
         if not o:
             return
+        what, impact = _describe_item(opt_id, o["status"], o["summary"])
         items.append(
             WizardItem(
                 item_id=opt_id,
@@ -150,6 +233,8 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 group=group,
                 summary=o["summary"],
                 command_hint=o["command"],
+                what=what,
+                impact=impact,
             )
         )
 
@@ -161,6 +246,8 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
     _add_opt("vf_profile", "sudo_runtime", "core_sudo")
     if not p0_info.get("system_active"):
         sys_status = "ELIGIBLE_RUNTIME_SUDO" if not p0_info.get("active") else "OPTIONAL_ENGINE"
+        sys_sum = "Writes /etc/nvidia/nvidia-application-profiles-rc so Docker containers can bind-mount P0."
+        what, impact = _describe_item("p0_unlock_system", sys_status, sys_sum)
         items.append(
             WizardItem(
                 item_id="p0_unlock_system",
@@ -168,8 +255,10 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 status=sys_status,
                 tier="sudo_runtime",
                 group="core_sudo",
-                summary="Writes /etc/nvidia/nvidia-application-profiles-rc so Docker containers can bind-mount P0.",
+                summary=sys_sum,
                 command_hint="frieza apply p0-unlock --system --yes",
+                what=what,
+                impact=impact,
             )
         )
     _add_opt("kernel_flags", "sudo_reboot", "core_sudo")
@@ -187,6 +276,7 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
             pm_sum = f"Disabled on GPU(s) {pm_disabled}; enable to keep clocks and power limits stable."
         else:
             pm_sum = "nvidia-persistenced runs with --no-persistence-mode; install systemd drop-in override."
+        what, impact = _describe_item("persistence_mode", "HOST_FIX_SUDO", pm_sum)
         items.append(
             WizardItem(
                 item_id="persistence_mode",
@@ -196,6 +286,8 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 group="host_advisory",
                 summary=pm_sum,
                 command_hint="frieza apply persistence-mode --yes",
+                what=what,
+                impact=impact,
             )
         )
 
@@ -208,6 +300,8 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
             parts.append("/dev/shm lacks huge=within_size")
         if low_memlock:
             parts.append(f"RLIMIT_MEMLOCK is {memlock_val} KiB (recommend unlimited)")
+        shm_sum = "; ".join(parts) + " for pinned IPC/UVA buffers."
+        what, impact = _describe_item("shm_hugepages", "HOST_FIX_SUDO", shm_sum)
         items.append(
             WizardItem(
                 item_id="shm_hugepages",
@@ -215,13 +309,17 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 status="HOST_FIX_SUDO",
                 tier="sudo_runtime",
                 group="host_advisory",
-                summary="; ".join(parts) + " for pinned IPC/UVA buffers.",
+                summary=shm_sum,
                 command_hint="frieza apply shm-hugepages --yes",
+                what=what,
+                impact=impact,
             )
         )
 
     acs_ports = ha.get("acs_enabled_ports") or []
     if acs_ports:
+        acs_sum = f"{len(acs_ports)} PCIe bridge port(s) report ACS enabled; disabling can improve P2P routing."
+        what, impact = _describe_item("pcie_acs", "HOST_FIX_REBOOT", acs_sum, acs_count=len(acs_ports))
         items.append(
             WizardItem(
                 item_id="pcie_acs",
@@ -229,8 +327,10 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
                 status="HOST_FIX_REBOOT",
                 tier="sudo_reboot",
                 group="host_advisory",
-                summary=f"{len(acs_ports)} PCIe bridge port(s) report ACS enabled; disabling can improve P2P routing.",
+                summary=acs_sum,
                 command_hint="frieza apply pcie-acs --yes",
+                what=what,
+                impact=impact,
             )
         )
 
@@ -682,7 +782,17 @@ class WizardSession:
         changed = 0
         manual_commands: list[str] = []
         for idx, it in enumerate(selected, start=1):
-            print(ui.card(f"{label.upper()} {idx}/{len(selected)}: {it.title.upper()}", [f"{ui.status_pill(it.status)}  {it.summary}"], accent="border"))
+            print(
+                ui.card(
+                    f"{label.upper()} {idx}/{len(selected)}: {it.title.upper()}",
+                    [
+                        f"{ui.status_pill(it.status)}  {ui.bold(it.title)}",
+                        f"What   : {it.what}",
+                        f"{ui.c('green', 'Impact :')} {it.impact}",
+                    ],
+                    accent="border",
+                )
+            )
             print()
             if self._run_item(it, probe, manual_commands):
                 changed += 1
@@ -696,6 +806,7 @@ class WizardSession:
                     [
                         f"Score: {before_done}/{before_total} -> {after_done}/{after_total}",
                         ui.progress_bar(after_done, after_total, bar_width=24),
+                        "Measure actual before/after gains: run menu [7] Bench and [8] Snapshot/Share.",
                     ],
                     badge="PROGRESS",
                 )
@@ -737,11 +848,19 @@ class WizardSession:
                         pad = " " * max(1, pill_col - visible_len(pill))
                         num = ui.bold(f"{idx:>2}")
                         header_lines.append(f"{num}  {pill}{pad}{ui.bold(it.title)}")
-                        header_lines.append(f"{sum_indent}{ui.c('muted', it.summary)}")
+                        header_lines.append(f"{sum_indent}{ui.c('muted', 'What   : ' + it.what)}")
+                        header_lines.append(f"{sum_indent}{ui.c('green', 'Impact :')} {it.impact}")
             if active:
                 header_lines.append("")
                 names = ", ".join(o["title"] for o in active)
                 header_lines.append(f"{ui.pill(f'{ui.g.check} ACTIVE', 'green')}  {ui.c('muted', names)}")
+            header_lines.append("")
+            header_lines.append(
+                ui.c(
+                    "muted",
+                    "Expected ranges reflect typical RTX 3090 results; measure actual gains after applying via menu [7] Bench and [8] Share.",
+                )
+            )
 
             no_sudo_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "optional")]
             core_sudo_batch = [(i, it) for i, it in numbered if it.group in ("no_sudo", "core_sudo", "upstream_manual")]
@@ -802,8 +921,21 @@ class WizardSession:
             if low.isdigit():
                 num = int(low)
                 if 1 <= num <= len(items):
+                    sel = items[num - 1]
+                    print(
+                        ui.card(
+                            f"ITEM {num}: {sel.title.upper()}",
+                            [
+                                f"{ui.status_pill(sel.status)}  {ui.bold(sel.title)}",
+                                f"What   : {sel.what}",
+                                f"{ui.c('green', 'Impact :')} {sel.impact}",
+                            ],
+                            accent="border",
+                        )
+                    )
+                    print()
                     manual_commands = []
-                    applied = self._run_item(items[num - 1], probe, manual_commands)
+                    applied = self._run_item(sel, probe, manual_commands)
                     if manual_commands:
                         print()
                         self._print_manual_commands(manual_commands)

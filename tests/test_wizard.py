@@ -252,6 +252,16 @@ class TestWizard(unittest.TestCase):
         self.assertLess(kf_ids.index("kernel_flags"), kf_ids.index("persistence_mode"))
         self.assertEqual(items_kf[kf_ids.index("kernel_flags")].group, "core_sudo")
 
+        # Every item including upstream/manual must have non-empty what & impact
+        probe_full = _make_probe(p0_active=False, p0_system_active=False, with_warnings=True, with_upstream_manual=True)
+        for o in probe_full["optimizations"]:
+            if o["id"] == "kernel_flags":
+                o["status"] = "ELIGIBLE_REBOOT_REQUIRED"
+        full_items, _ = build_wizard_items(probe_full)
+        for it in full_items:
+            self.assertTrue(it.what.strip(), f"empty what on {it.item_id}")
+            self.assertTrue(it.impact.strip(), f"empty impact on {it.item_id}")
+
     def test_tiered_batch_actions_n_c_a_and_range_formatting(self):
         self.assertEqual(_format_item_ranges([1]), "1")
         self.assertEqual(_format_item_ranges([1, 2, 3, 4]), "1-4")
@@ -291,6 +301,10 @@ class TestWizard(unittest.TestCase):
         self.assertIn("HOST ADVISORIES", out_n)
         self.assertIn("WIZARD ACTIONS", out_n)
         self.assertIn("Sudo policy:", out_n)
+        self.assertIn("What   :", out_n)
+        self.assertIn("Impact :", out_n)
+        self.assertIn("menu [7] Bench", out_n)
+        self.assertIn("[8] Share", out_n)
         self.assertIn("Apply no-sudo items only (items: 1, 8)", out_n)
         self.assertIn("Apply core optimizations: no-sudo + sudo (items: 1-4)", out_n)
         self.assertIn("Apply all: core + sudo + host advisories + optional (items: 1-8)", out_n)
@@ -574,6 +588,9 @@ class TestWizard(unittest.TestCase):
         self.assertIn("actionable", payload)
         self.assertIn("active", payload)
         self.assertTrue(any(i["item_id"] == "cpu_governor" for i in payload["actionable"]))
+        for entry in payload["actionable"]:
+            self.assertTrue(entry.get("what"), f"missing what in json for {entry['item_id']}")
+            self.assertTrue(entry.get("impact"), f"missing impact in json for {entry['item_id']}")
 
     def test_nonzero_sudo_rc_and_eof_exit_gracefully(self):
         probe = _make_probe(p0_active=True, p0_system_active=True, with_warnings=False)
