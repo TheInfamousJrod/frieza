@@ -1,6 +1,6 @@
 # Maintainer: Jared <69087334+TheInfamousJrod@users.noreply.github.com>
 pkgname=frieza
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Linux RTX 3090 (SM86) LLM optimization suite"
 arch=('any')

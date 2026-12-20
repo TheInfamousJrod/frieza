@@ -38,12 +38,20 @@ class KernelParamPlan:
     target_params: tuple[str, ...] = ()
 
 
+def _safe_exists(path: Path) -> bool:
+    """Return path.exists() while treating PermissionError/OSError on root-only mounts (e.g. 0700 /boot/efi) as False."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id: str = "") -> BootloaderInfo:
     r = Path(root)
     is_live = str(root) == "/"
-    has_snapper = (r / "etc/snapper/configs").exists() or (r / "usr/bin/snapper").exists()
+    has_snapper = _safe_exists(r / "etc/snapper/configs") or _safe_exists(r / "usr/bin/snapper")
 
-    if distro_family == "nixos" or (r / "etc/nixos/configuration.nix").exists():
+    if distro_family == "nixos" or _safe_exists(r / "etc/nixos/configuration.nix"):
         return BootloaderInfo(
             kind="nixos",
             config_path="/etc/nixos/configuration.nix",
@@ -51,7 +59,7 @@ def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id
             has_btrfs_snapshots=has_snapper,
             declarative=True,
         )
-    if distro_family == "immutable-fedora" or (r / "ostree").exists():
+    if distro_family == "immutable-fedora" or _safe_exists(r / "ostree"):
         return BootloaderInfo(
             kind="rpm-ostree",
             config_path="(rpm-ostree kargs)",
@@ -60,26 +68,26 @@ def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id
             declarative=True,
         )
     if (
-        (r / "boot/limine.conf").exists()
-        or (r / "boot/limine/limine.conf").exists()
-        or (r / "etc/default/limine").exists()
-        or (r / "usr/bin/limine-mkinitcpio").exists()
-        or (r / "usr/bin/limine-update").exists()
+        _safe_exists(r / "boot/limine.conf")
+        or _safe_exists(r / "boot/limine/limine.conf")
+        or _safe_exists(r / "etc/default/limine")
+        or _safe_exists(r / "usr/bin/limine-mkinitcpio")
+        or _safe_exists(r / "usr/bin/limine-update")
     ):
-        if (r / "usr/bin/limine-mkinitcpio").exists() or (is_live and shutil.which("limine-mkinitcpio")):
+        if _safe_exists(r / "usr/bin/limine-mkinitcpio") or (is_live and shutil.which("limine-mkinitcpio")):
             upd: tuple[str, ...] = ("sudo", "limine-mkinitcpio")
-        elif (r / "usr/bin/limine-update").exists() or (is_live and shutil.which("limine-update")):
+        elif _safe_exists(r / "usr/bin/limine-update") or (is_live and shutil.which("limine-update")):
             upd = ("sudo", "limine-update")
         else:
             upd = ()
-        cfg = "/etc/kernel/cmdline" if (r / "etc/kernel/cmdline").exists() else "/etc/default/limine"
+        cfg = "/etc/kernel/cmdline" if _safe_exists(r / "etc/kernel/cmdline") else "/etc/default/limine"
         return BootloaderInfo(
             kind="limine",
             config_path=cfg,
             update_command=upd,
             has_btrfs_snapshots=has_snapper,
         )
-    if (r / "usr/bin/kernelstub").exists() or distro_id == "pop":
+    if _safe_exists(r / "usr/bin/kernelstub") or distro_id == "pop":
         return BootloaderInfo(
             kind="kernelstub",
             config_path="/etc/kernelstub/configuration",
@@ -91,30 +99,30 @@ def detect_bootloader(root: str | Path = "/", distro_family: str = "", distro_id
         ("efi/loader/loader.conf", "/efi/loader/entries"),
         ("boot/efi/loader/loader.conf", "/boot/efi/loader/entries"),
     ):
-        if (r / loader_rel).exists():
-            cfg = "/etc/kernel/cmdline" if (r / "etc/kernel/cmdline").exists() else entries_rel
+        if _safe_exists(r / loader_rel):
+            cfg = "/etc/kernel/cmdline" if _safe_exists(r / "etc/kernel/cmdline") else entries_rel
             return BootloaderInfo(
                 kind="systemd-boot",
                 config_path=cfg,
                 update_command=(),
                 has_btrfs_snapshots=has_snapper,
             )
-    if distro_family == "fedora" and ((r / "usr/sbin/grubby").exists() or (is_live and shutil.which("grubby"))):
+    if distro_family == "fedora" and (_safe_exists(r / "usr/sbin/grubby") or (is_live and shutil.which("grubby"))):
         return BootloaderInfo(
             kind="grubby",
             config_path="/boot/loader/entries",
             update_command=("sudo", "grubby"),
             has_btrfs_snapshots=has_snapper,
         )
-    if (r / "etc/default/grub").exists() or (r / "etc/default/grub.d").exists():
-        has_update_grub = (r / "usr/sbin/update-grub").exists() or (is_live and bool(shutil.which("update-grub")))
+    if _safe_exists(r / "etc/default/grub") or _safe_exists(r / "etc/default/grub.d"):
+        has_update_grub = _safe_exists(r / "usr/sbin/update-grub") or (is_live and bool(shutil.which("update-grub")))
         if has_update_grub:
             upd = ("sudo", "update-grub")
-        elif (r / "usr/bin/grub-mkconfig").exists():
+        elif _safe_exists(r / "usr/bin/grub-mkconfig"):
             upd = ("sudo", "grub-mkconfig", "-o", "/boot/grub/grub.cfg")
         else:
             upd = ("sudo", "grub2-mkconfig", "-o", "/boot/grub2/grub.cfg")
-        use_grub_d = (distro_family == "ubuntu-debian" or has_update_grub) and (r / "etc/default/grub.d").exists()
+        use_grub_d = (distro_family == "ubuntu-debian" or has_update_grub) and _safe_exists(r / "etc/default/grub.d")
         cfg = "/etc/default/grub.d/99-frieza.cfg" if use_grub_d else "/etc/default/grub"
         return BootloaderInfo(
             kind="grub2",

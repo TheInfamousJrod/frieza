@@ -720,7 +720,11 @@ def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
     cfg_txt = ""
     if bl.config_path:
         cp = Path(bl.config_path)
-        if cp.is_dir():
+        try:
+            is_dir = cp.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
             parts = []
             try:
                 for conf in sorted(cp.glob("*.conf")):
@@ -732,6 +736,10 @@ def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
             cfg_txt = _read_text(bl.config_path)
     pending_kflags = bool(cfg_txt) and ("iommu=pt" in cfg_txt) and ("pcie_aspm=off" in cfg_txt)
     pending_realloc = bool(cfg_txt) and ("pci=realloc=on" in cfg_txt)
+    try:
+        is_uefi = Path("/sys/firmware/efi").exists()
+    except OSError:
+        is_uefi = False
     return {
         "kind": bl.kind,
         "config_path": bl.config_path,
@@ -744,7 +752,7 @@ def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
         "has_pci_realloc": "pci=realloc=on" in cmdline.split(),
         "pending_kflags": pending_kflags,
         "pending_realloc": pending_realloc,
-        "uefi": Path("/sys/firmware/efi").exists(),
+        "uefi": is_uefi,
     }
 
 

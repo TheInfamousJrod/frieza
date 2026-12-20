@@ -13,7 +13,7 @@
       packages = forAllSystems (pkgs: rec {
         frieza = pkgs.python3Packages.buildPythonApplication {
           pname = "frieza";
-          version = "0.1.0";
+          version = "0.1.1";
           pyproject = true;
           src = ./.;
           build-system = [ pkgs.python3Packages.setuptools ];

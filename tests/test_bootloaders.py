@@ -201,6 +201,27 @@ class TestBootloaders(unittest.TestCase):
             self.assertEqual(res_sd["status"], "applied")
             self.assertIn("iommu=pt pcie_aspm=off", conf.read_text(encoding="utf-8"))
 
+    def test_detect_bootloader_ignores_permission_error_on_root_only_esp(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "etc/default/grub.d").mkdir(parents=True)
+            (r / "usr/sbin").mkdir(parents=True)
+            (r / "usr/sbin/update-grub").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            orig_exists = Path.exists
+
+            def fake_exists(self_path: Path) -> bool:
+                if "boot/efi/loader/loader.conf" in self_path.as_posix():
+                    raise PermissionError(13, "Permission denied", str(self_path))
+                return orig_exists(self_path)
+
+            with patch.object(Path, "exists", fake_exists):
+                bl = detect_bootloader(r, distro_family="ubuntu-debian", distro_id="ubuntu")
+            self.assertEqual(bl.kind, "grub2")
+            self.assertEqual(bl.config_path, "/etc/default/grub.d/99-frieza.cfg")
+
 
 if __name__ == "__main__":
     unittest.main()
