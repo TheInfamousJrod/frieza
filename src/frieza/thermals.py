@@ -310,6 +310,8 @@ def parse_nvidia_smi_rows(
                 "sw_therm_thr": p[14] == "Active" if len(p) >= 15 else False,
                 "hw_pwr_brake": p[15] == "Active" if len(p) >= 16 else False,
                 "persistence_mode": p[16] if len(p) >= 17 and not p[16].startswith("[") else None,
+                "vram_used_mib": safe_int(p[17]) if len(p) >= 18 else None,
+                "clocks_event_active": p[18] if len(p) >= 19 and not p[18].startswith("[") else None,
                 "junc_c": None,
                 "junc_source": None,
                 "hotspot_c": None,
@@ -330,7 +332,8 @@ def query_gpus(
         "--query-gpu=index,uuid,pci.bus_id,name,temperature.gpu,fan.speed,power.draw,"
         "power.limit,clocks.gr,clocks.mem,utilization.gpu,clocks_event_reasons.sw_power_cap,"
         "pstate,clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.sw_thermal_slowdown,"
-        "clocks_event_reasons.hw_power_brake_slowdown,persistence_mode",
+        "clocks_event_reasons.hw_power_brake_slowdown,persistence_mode,"
+        "memory.used,clocks_event_reasons.active",
         "--format=csv,noheader,nounits",
     ]
     if gpu_filter:

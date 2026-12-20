@@ -36,7 +36,23 @@ If an upstream SGLang or vLLM update changed an anchor line, `frieza comm instal
 
 - Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and keep NVLink-paired cards adjacent in `CUDA_VISIBLE_DEVICES` (ranks `(0,1)` and `(2,3)` must be the NVLink4 pairs for `TP4_HIERAR`; `(0,1), (2,3), (4,5)` for `TP6_PAIR_HIER`).
 - Ensure `nvcc` and `ninja` are installed so `torch.utils.cpp_extension.load_inline` can build the extension on first launch.
-- Avoid `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on `TP >= 2`, and omit `CUDA_DEVICE_MAX_CONNECTIONS=1` when Copy-Engine DMA overlap is active. Use `./frieza env --engine <vllm|sglang> --tp <N>` and `./frieza docker-args --tp <N>` to emit clean flags.
+- Avoid `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on SGLang `TP >= 2` (or PyTorch-allocator custom IPC), and omit `CUDA_DEVICE_MAX_CONNECTIONS=1` when Copy-Engine DMA overlap is active. On vLLM long-context runs with Frieza's raw `cudaMalloc` communicators, `expandable_segments:True` is safe and helps prevent KV-cache fragmentation. Use `./frieza env --engine <vllm|sglang> --tp <N>` and `./frieza docker-args --tp <N>` to emit clean flags.
+
+## Upgrading `humming-kernels` in existing vLLM Docker images
+
+If `frieza doctor` or `frieza comm install --engine vllm` detects `humming-kernels` below `0.1.21.post1`, upgrading eliminates per-launch C++ lookup and attribute overhead (`+1-4%` SM86 decode step rate and `-35%` prefill TTFT in multi-GPU vLLM A/B tests). You can overlay a newer prebuilt `humming` directory without rebuilding the Docker image:
+
+```bash
+chmod 755 /path/to/humming-0.1.21.post1/humming/_native/x86_64/nvrtc_compile
+# Add to docker run:
+-v /path/to/humming-0.1.21.post1/humming:/usr/local/lib/python3.14/dist-packages/humming:ro
+```
+
+Adjust the Python site-packages path to match your container's Python version, and allow an extra 1-2 minutes on first boot for kernel cache compilation.
+
+## FlashInfer JIT compilation timeouts on first launch
+
+Redirecting `FLASHINFER_WORKSPACE_BASE` to an empty directory forces a full cold JIT rebuild (`ptxas`), which can exceed startup watchdogs on `vLLM` or `SGLang`. Keep a persistent `FLASHINFER_WORKSPACE_BASE` cache directory across runs, and pre-build stubborn objects directly with `ninja` inside the generated workspace if a launch times out.
 
 ## Persistence mode, `/dev/shm` hugepages, and BAR1 `< 24 GiB` P2P warning
 

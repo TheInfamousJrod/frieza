@@ -11,7 +11,7 @@ from frieza import __version__
 from frieza.comm.patch_sglang import patch_sglang
 from frieza.comm.patch_vllm import patch_vllm
 from frieza.nvml import NVMLClient
-from frieza.probe import run_probe
+from frieza.probe import detect_humming_version, run_probe
 from dataclasses import replace
 from frieza.profiles import (
     SYSTEMD_SERVICE_PATH,
@@ -335,6 +335,24 @@ def _render_comm_info(ui: UI) -> str:
     return ui.card("MULTI-GPU COMMUNICATOR", lines, accent="cyan")
 
 
+def _order_nvlink_adjacent(selected: list[int], nvlink_pairs: list[Any]) -> list[int]:
+    """Place complete NVLink pairs adjacent before any remaining unpaired GPUs."""
+    sel_set = set(selected)
+    ordered: list[int] = []
+    used: set[int] = set()
+    for pair in nvlink_pairs:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        a, b = int(pair[0]), int(pair[1])
+        if a in sel_set and b in sel_set and a not in used and b not in used:
+            ordered.extend([a, b])
+            used.update((a, b))
+    for g in selected:
+        if g not in used:
+            ordered.append(g)
+    return ordered
+
+
 def build_env_profile(
     engine: str,
     probe: dict[str, Any],
@@ -343,9 +361,13 @@ def build_env_profile(
 ) -> dict[str, Any]:
     """Generate zero-sudo recommended environment variables for an inference engine."""
     g3090 = [g for g in probe.get("gpus", []) if g.get("is_3090")]
-    selected = list(gpus) if gpus else [g["index"] for g in g3090]
-    world = tp if (tp is not None and tp > 0) else max(1, len(selected))
     topo = probe.get("topology") or {}
+    if gpus:
+        selected = list(gpus)
+    else:
+        raw_sel = [g["index"] for g in g3090]
+        selected = _order_nvlink_adjacent(raw_sel, topo.get("nvlink_pairs") or [])
+    world = tp if (tp is not None and tp > 0) else max(1, len(selected))
     p2p_ok = int(topo.get("p2p_ok_3090_pairs") or 0)
     p2p_tot = int(topo.get("p2p_total_3090_pairs") or 0)
     has_full_p2p = p2p_tot > 0 and p2p_ok == p2p_tot
@@ -358,8 +380,17 @@ def build_env_profile(
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected[:world])
     if world >= 2:
         env["NCCL_IB_DISABLE"] = "1"
-        unset.append("PYTORCH_CUDA_ALLOC_CONF")
-        notes.append("Avoid expandable_segments:True on TP >= 2 so CUDA IPC/P2P graphs stay intact.")
+        if engine == "sglang":
+            unset.append("PYTORCH_CUDA_ALLOC_CONF")
+            notes.append("Avoid expandable_segments:True on SGLang TP >= 2 so PyTorch-allocator CUDA IPC/graphs stay intact.")
+        elif engine == "vllm":
+            notes.append(
+                "expandable_segments:True is safe on vLLM long-context with Frieza's raw cudaMalloc communicators "
+                "(unset only for SGLang or PyTorch-allocator custom IPC)."
+            )
+        else:
+            unset.append("PYTORCH_CUDA_ALLOC_CONF")
+            notes.append("Avoid expandable_segments:True when an engine relies on PyTorch-allocator CUDA IPC.")
         if has_full_p2p:
             env["NCCL_P2P_LEVEL"] = "SYS"
         if engine == "vllm":
@@ -367,10 +398,18 @@ def build_env_profile(
                 env["VLLM_TP2_NVLINK"] = "1"
             elif world == 4 and nvl_pairs >= 2:
                 env["VLLM_TP4_HIERAR"] = "1"
+                env["VLLM_FORCE_CUSTOM_ALL_REDUCE"] = "0"
             elif world in (6, 8) and nvl_pairs >= (world // 2) and has_full_p2p:
                 env[f"VLLM_TP{world}_HIERAR"] = "1"
+                env["VLLM_FORCE_CUSTOM_ALL_REDUCE"] = "0"
             else:
                 env["VLLM_PCIE_COMM"] = "1"
+            h_info = (probe.get("host_audit") or {}).get("humming") or {}
+            if h_info.get("needs_upgrade"):
+                notes.append(
+                    f"Upgrade humming-kernels {h_info.get('version')} -> >= {h_info.get('min_recommended', '0.1.21.post1')} "
+                    "to remove per-launch overhead (+1-4% SM86 decode, -35% prefill TTFT)."
+                )
         elif engine == "sglang":
             if world == 2 and nvl_pairs >= 1:
                 env["SGLANG_TP2_NVLINK"] = "1"
@@ -409,9 +448,11 @@ def build_docker_args(
         args.append("-e NCCL_IB_DISABLE=1")
     if Path("/etc/nvidia/nvidia-application-profiles-rc").exists() or (probe.get("p0_profile") or {}).get("system_active"):
         args.append("-v /etc/nvidia/nvidia-application-profiles-rc:/etc/nvidia/nvidia-application-profiles-rc:ro")
+    dev_csv = env_info["env"].get("CUDA_VISIBLE_DEVICES", "0,5,7,8")
     notes = [
-        "Omit -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True when TP >= 2.",
-        "Restrict GPU exposure with --gpus '\"device=0,5,7,8\"' matching PCI_BUS_ID order.",
+        "SGLang TP >= 2: omit PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. vLLM long-context may keep it with Frieza's raw cudaMalloc communicators.",
+        f"Restrict GPU exposure with --gpus '\"device={dev_csv}\"' matching PCI_BUS_ID order (NVLink pairs adjacent).",
+        "Older vLLM Docker images: bind-mount humming-kernels >= 0.1.21.post1 read-only (:ro) to cut launch overhead.",
     ]
     return {"tp": env_info["tp"], "flags": args, "notes": notes}
 
@@ -956,12 +997,27 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             return _emit_error(ui, "--target-dir is required for install/revert.", args.json, code=1)
         fn = patch_vllm if args.engine == "vllm" else patch_sglang
         res = fn(Path(args.target_dir), revert=(args.action == "revert"), dry_run=args.dry_run)
+        h_adv = ""
+        if args.engine == "vllm" and args.action == "install":
+            h_info = detect_humming_version(Path(args.target_dir))
+            if h_info.get("needs_upgrade"):
+                h_adv = (
+                    f"humming-kernels {h_info.get('version')} detected (< {h_info.get('min_recommended')}); "
+                    "consider upgrading to >= 0.1.21.post1 (+1-4% SM86 decode, -35% prefill TTFT)."
+                )
+                res["humming_advisory"] = h_adv
         if args.json:
             print(json.dumps(res, indent=2))
         elif res["status"] == "patched":
-            print(ui.banner_unlocked(f"{args.engine.upper()} Communicator Installed", [f"Target: {res['target']}", f"Backup: {res['backup']}", "Largest gains on NVLink4 pairs; bridgeless PCIe mode also included."]))
+            lines = [f"Target: {res['target']}", f"Backup: {res['backup']}", "Largest gains on NVLink4 pairs; bridgeless PCIe mode also included."]
+            if h_adv:
+                lines.append(h_adv)
+            print(ui.banner_unlocked(f"{args.engine.upper()} Communicator Installed", lines))
         elif res["status"].startswith("would_"):
-            print(ui.card(f"COMMUNICATOR DRY-RUN ({res['status']})", [f"Target: {res['target']}", f"Backup: {res['backup']}"], accent="cyan"))
+            lines = [f"Target: {res['target']}", f"Backup: {res['backup']}"]
+            if h_adv:
+                lines.append(h_adv)
+            print(ui.card(f"COMMUNICATOR DRY-RUN ({res['status']})", lines, accent="cyan"))
         else:
             print(ui.card("COMMUNICATOR REVERTED", [f"Restored {res['target']}"], accent="cyan"))
         return 0

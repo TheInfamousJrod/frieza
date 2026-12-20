@@ -159,8 +159,43 @@ class TestProbeAndDoctor(unittest.TestCase):
         self.assertIn("huge=within_size", joined)
         self.assertIn("RLIMIT_MEMLOCK", joined)
         self.assertIn("expandable_segments:True", joined)
+        self.assertIn("SGLang", joined)
         self.assertIn("CUDA_DEVICE_MAX_CONNECTIONS=1", joined)
         self.assertIn("x8", joined)
+
+    def test_detect_humming_version_and_audit_warning(self):
+        import tempfile
+        from frieza.probe import _parse_humming_tuple, detect_humming_version
+
+        self.assertEqual(_parse_humming_tuple("0.1.20"), (0, 1, 20, 0))
+        self.assertEqual(_parse_humming_tuple("0.1.21"), (0, 1, 21, 0))
+        self.assertEqual(_parse_humming_tuple("0.1.21.post1"), (0, 1, 21, 1))
+        self.assertEqual(_parse_humming_tuple("0.1.22"), (0, 1, 22, 0))
+        self.assertLess(_parse_humming_tuple("0.1.20"), (0, 1, 21, 1))
+        self.assertLess(_parse_humming_tuple("0.1.21"), (0, 1, 21, 1))
+        self.assertGreaterEqual(_parse_humming_tuple("0.1.21.post1"), (0, 1, 21, 1))
+        self.assertGreater(_parse_humming_tuple("0.1.22"), (0, 1, 21, 1))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vllm_dir = root / "vllm"
+            vllm_dir.mkdir()
+            hv = root / "humming" / "_version.py"
+            hv.parent.mkdir()
+            hv.write_text('__version__ = "0.1.20"\n', encoding="utf-8")
+            info = detect_humming_version(vllm_dir)
+            self.assertTrue(info["installed"])
+            self.assertEqual(info["version"], "0.1.20")
+            self.assertTrue(info["needs_upgrade"])
+
+            res = audit_host_env([], env={}, mounts_text="", persistenced_args="", numa_balancing_text="0", memlock_kib="unlimited", humming_info=info)
+            self.assertTrue(any("0.1.21.post1" in w for w in res["warnings"]))
+
+            hv.write_text('__version__ = "0.1.21.post1"\n', encoding="utf-8")
+            info2 = detect_humming_version(vllm_dir)
+            self.assertFalse(info2["needs_upgrade"])
+            res2 = audit_host_env([], env={}, mounts_text="", persistenced_args="", numa_balancing_text="0", memlock_kib="unlimited", humming_info=info2)
+            self.assertFalse(any("humming-kernels" in w for w in res2["warnings"]))
 
 
 if __name__ == "__main__":

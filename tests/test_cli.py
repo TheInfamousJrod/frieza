@@ -99,9 +99,15 @@ class TestCLI(unittest.TestCase):
 
     def test_env_and_docker_args_strip_expandable_segments(self):
         fake_probe = {
-            "gpus": [{"index": i, "is_3090": True} for i in (0, 5, 7, 8)],
-            "topology": {"nvlink_pairs_count": 2, "p2p_ok_3090_pairs": 12, "p2p_total_3090_pairs": 12},
+            "gpus": [{"index": i, "is_3090": True} for i in (0, 1, 5, 6, 7, 8)],
+            "topology": {
+                "nvlink_pairs": [[0, 5], [1, 6], [7, 8]],
+                "nvlink_pairs_count": 3,
+                "p2p_ok_3090_pairs": 30,
+                "p2p_total_3090_pairs": 30,
+            },
             "p0_profile": {"active": True, "system_active": True},
+            "host_audit": {"humming": {"installed": True, "version": "0.1.20", "needs_upgrade": True, "min_recommended": "0.1.21.post1"}},
         }
         with patch("frieza.cli.run_probe", return_value=fake_probe):
             for eng, exp_key in (
@@ -114,8 +120,14 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 data = json.loads(out)
                 self.assertEqual(data["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+                self.assertEqual(data["env"]["CUDA_VISIBLE_DEVICES"], "0,5,1,6")
                 self.assertEqual(data["env"]["NCCL_P2P_LEVEL"], "SYS")
-                self.assertIn("PYTORCH_CUDA_ALLOC_CONF", data["unset"])
+                if eng == "vllm":
+                    self.assertNotIn("PYTORCH_CUDA_ALLOC_CONF", data["unset"])
+                    self.assertEqual(data["env"]["VLLM_FORCE_CUSTOM_ALL_REDUCE"], "0")
+                    self.assertTrue(any("0.1.21.post1" in n for n in data["notes"]))
+                else:
+                    self.assertIn("PYTORCH_CUDA_ALLOC_CONF", data["unset"])
                 if exp_key:
                     self.assertEqual(data["env"][exp_key], "1")
             rc_d, out_d, _ = self._run(["--json", "docker-args", "--tp", "4"])
@@ -124,6 +136,34 @@ class TestCLI(unittest.TestCase):
             self.assertTrue(any("NCCL_P2P_LEVEL=SYS" in f for f in dd["flags"]))
             self.assertTrue(any("nvidia-application-profiles-rc" in f for f in dd["flags"]))
             self.assertFalse(any("expandable_segments" in f for f in dd["flags"]))
+            self.assertTrue(any("device=0,5,1,6" in n for n in dd["notes"]))
+            self.assertTrue(any("0.1.21.post1" in n for n in dd["notes"]))
+
+    def test_vllm_comm_install_emits_humming_advisory(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vllm_dir = root / "vllm"
+            cc = vllm_dir / "distributed/device_communicators/cuda_communicator.py"
+            cc.parent.mkdir(parents=True)
+            cc.write_text(
+                "class CudaCommunicator:\n"
+                "    def __init__(self):\n"
+                "        enabled_ar_backends = []\n"
+                '        logger.info_once(\n            "Using %s all-reduce backends",\n            enabled_ar_backends,\n        )\n'
+                "    def all_reduce(self, input_):\n        return input_\n"
+                "    def all_gather(self, input_, dim=-1):\n"
+                "        if dim == 0 and should_nccl_symm_mem_ag_rs():\n            return input_\n"
+                "        return input_\n",
+                encoding="utf-8",
+            )
+            hum_v = root / "humming" / "_version.py"
+            hum_v.parent.mkdir(parents=True)
+            hum_v.write_text('__version__ = "0.1.20"\n', encoding="utf-8")
+            rc, out, _ = self._run(["--json", "--dry-run", "comm", "install", "--engine", "vllm", "--target-dir", str(vllm_dir)])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out)
+            self.assertEqual(payload["status"], "would_patch")
+            self.assertIn("0.1.21.post1", payload.get("humming_advisory", ""))
 
     def test_new_apply_targets_sudo_and_dry_run_and_plan_warning(self):
         for tgt in ("persistence-mode", "shm-hugepages", "pcie-acs", "pcie-relaxed-ordering"):

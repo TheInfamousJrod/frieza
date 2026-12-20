@@ -298,6 +298,57 @@ def _read_aer_sum(path: Path) -> dict[str, int] | None:
     return out
 
 
+def _parse_humming_tuple(ver: str) -> tuple[int, int, int, int] | None:
+    """Parse humming-kernels version including PEP 440 .postN (e.g. '0.1.21.post1')."""
+    s = ver.strip()
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:\.post(\d+))?", s)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0))
+
+
+def detect_humming_version(target_vllm_dir: Path | None = None) -> dict[str, Any]:
+    """Detect installed humming-kernels version in active env or next to target_vllm_dir."""
+    min_rec = "0.1.21.post1"
+    min_tup = (0, 1, 21, 1)
+    ver: str | None = None
+
+    if target_vllm_dir is not None:
+        site_dir = target_vllm_dir.parent
+        vp = site_dir / "humming" / "_version.py"
+        if vp.is_file():
+            txt = _read_text(vp)
+            m = re.search(r'__version__\s*=\s*[\'"]([^\'"]+)[\'"]', txt)
+            if m:
+                ver = m.group(1).strip()
+        if ver is None:
+            for meta in sorted(site_dir.glob("humming_kernels-*.dist-info/METADATA")):
+                txt = _read_text(meta)
+                m = re.search(r"^Version:\s*(.+)$", txt, re.MULTILINE)
+                if m:
+                    ver = m.group(1).strip()
+                    break
+    else:
+        import importlib.metadata
+
+        for pkg in ("humming-kernels", "humming"):
+            try:
+                ver = importlib.metadata.version(pkg)
+                if ver:
+                    break
+            except Exception:
+                continue
+
+    parsed = _parse_humming_tuple(ver) if ver else None
+    needs_upgrade = parsed is not None and parsed < min_tup
+    return {
+        "installed": ver is not None,
+        "version": ver,
+        "needs_upgrade": needs_upgrade,
+        "min_recommended": min_rec,
+    }
+
+
 def audit_host_env(
     gpus: list[dict[str, Any]],
     env: dict[str, str] | None = None,
@@ -305,6 +356,7 @@ def audit_host_env(
     persistenced_args: str | None = None,
     numa_balancing_text: str | None = None,
     memlock_kib: int | str | None = None,
+    humming_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read-only audit of persistence mode, /dev/shm, memlock, IOMMU, NUMA, PCIe link, and env vars."""
     e = env if env is not None else dict(os.environ)
@@ -412,9 +464,19 @@ def audit_host_env(
     # Env var checks
     alloc_conf = e.get("PYTORCH_CUDA_ALLOC_CONF", "")
     if len(gpus) >= 2 and "expandable_segments:true" in alloc_conf.lower():
-        warnings.append("PYTORCH_CUDA_ALLOC_CONF contains expandable_segments:True with >=2 GPUs (may hurt CUDA IPC/P2P graphs).")
+        warnings.append(
+            "PYTORCH_CUDA_ALLOC_CONF contains expandable_segments:True with >=2 GPUs: "
+            "avoid on SGLang or PyTorch-allocator CUDA IPC (safe on vLLM long-context with Frieza's raw cudaMalloc communicators)."
+        )
     if e.get("CUDA_DEVICE_MAX_CONNECTIONS", "") == "1":
         warnings.append("CUDA_DEVICE_MAX_CONNECTIONS=1 serializes Copy-Engine DMA streams; omit or set >= 4 for CE overlap.")
+
+    h_info = humming_info if humming_info is not None else detect_humming_version()
+    if h_info.get("needs_upgrade"):
+        warnings.append(
+            f"humming-kernels {h_info.get('version')} detected (< {h_info.get('min_recommended')}); "
+            "upgrading to >= 0.1.21.post1 eliminates per-launch overhead (+1-4% SM86 decode, -35% prefill TTFT on vLLM)."
+        )
 
     return {
         "persistence_mode_disabled_gpus": pm_disabled,
@@ -428,6 +490,7 @@ def audit_host_env(
         "numa_balancing": numa_bal or "unknown",
         "pcie_degraded": pcie_degraded,
         "acs_enabled_ports": acs_enabled_ports,
+        "humming": h_info,
         "warnings": warnings,
     }
 

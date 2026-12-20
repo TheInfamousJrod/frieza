@@ -219,7 +219,18 @@ class TestProfilesAndSafety(unittest.TestCase):
         self.assertFalse(rows[0]["needs_reset"])
         self.assertTrue(rows[1]["needs_reset"])
         self.assertEqual(rows[0]["pci_bus_id"], "0000:01:00.0")
+        self.assertIsNone(rows[0]["vram_used_mib"])
+        self.assertIsNone(rows[0]["clocks_event_active"])
         self.assertEqual(bdf_map, {"0000:01:00.0": 0})
+
+        ext_sample = (
+            "0, GPU-aaa, 00000000:01:00.0, NVIDIA GeForce RTX 3090, 48, 60, 120.5, 310, 1950, 10601, "
+            "45, Not Active, P0, Not Active, Not Active, Not Active, Enabled, 21308, 0x0000000000000004\n"
+        )
+        rows_ext, _ = parse_nvidia_smi_rows(ext_sample)
+        self.assertEqual(rows_ext[0]["persistence_mode"], "Enabled")
+        self.assertEqual(rows_ext[0]["vram_used_mib"], 21308)
+        self.assertEqual(rows_ext[0]["clocks_event_active"], "0x0000000000000004")
 
 
 if __name__ == "__main__":

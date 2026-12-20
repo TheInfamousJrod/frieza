@@ -286,6 +286,8 @@ def run_soak(
                     "hw_therm_thr",
                     "sw_therm_thr",
                     "hw_pwr_brake",
+                    "vram_used_mib",
+                    "clocks_event_active",
                 ]
             )
             next_print = min(60, duration_s)
@@ -327,6 +329,8 @@ def run_soak(
                             int(r["hw_therm_thr"]),
                             int(r["sw_therm_thr"]),
                             int(r.get("hw_pwr_brake", False)),
+                            "" if r.get("vram_used_mib") is None else r["vram_used_mib"],
+                            r.get("clocks_event_active") or "",
                         ]
                     )
                     samples.setdefault(idx, []).append((elapsed, r))
@@ -429,6 +433,24 @@ def run_soak(
             any_fail = True
 
         j_end = [r["junc_c"] for e, r in arr if e >= actual_s - 300 and r["junc_c"] is not None]
+        vram_used_vals = [r["vram_used_mib"] for _, r in arr if r.get("vram_used_mib") is not None]
+        ignored_ev = {"", "None", "[N/A]", "0x0000000000000000", "0x0000000000000001"}
+        throttle_events = sorted(
+            {
+                str(r.get("clocks_event_active") or "").strip()
+                for _, r in arr
+                if str(r.get("clocks_event_active") or "").strip() not in ignored_ev
+            }
+        )
+        busy_active = [r for _, r in arr if (r.get("util_pct") or 0) >= 5 or r.get("pstate") in ("P0", "P1", "P2")]
+
+        def _med_opt(vals: list[float]) -> float | None:
+            if not vals:
+                return None
+            sv = sorted(vals)
+            n = len(sv)
+            return round(sv[n // 2] if n % 2 else (sv[n // 2 - 1] + sv[n // 2]) / 2.0, 1)
+
         gpu_summary[str(idx)] = {
             "last_5m_core_c": round(end_avg, 1) if cores else None,
             "peak_core_c": peak_core,
@@ -438,6 +460,11 @@ def run_soak(
             "avg_power_w": round(sum(pwrs) / len(pwrs), 1) if pwrs else 0.0,
             "peak_power_w": round(max(pwrs), 1) if pwrs else 0.0,
             "busy_sm_mhz": round(busy_sm, 0),
+            "busy_med_sm_mhz": _med_opt([float(r["gr_mhz"]) for r in busy_active if r.get("gr_mhz") is not None]),
+            "busy_med_mem_mhz": _med_opt([float(r["mem_mhz"]) for r in busy_active if r.get("mem_mhz") is not None]),
+            "busy_med_power_w": _med_opt([float(r["power_w"]) for r in busy_active if r.get("power_w") is not None]),
+            "peak_vram_used_mib": max(vram_used_vals) if vram_used_vals else None,
+            "throttle_events": throttle_events,
             "sw_pwr_cap_pct": round(pwr_thr_pct, 1),
             "hw_pwr_brake_samples": pwr_brake_n,
             "thermal_throttle_samples": therm_thr,
