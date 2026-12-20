@@ -22,7 +22,7 @@ echo "deb [signed-by=/usr/share/keyrings/frieza.gpg] https://theinfamousjrod.git
 sudo apt update && sudo apt install frieza
 ```
 
-- The signing GPG fingerprint is published on `https://theinfamousjrod.github.io/frieza/` on initial release.
+- **GPG key fingerprint:** `A8373E56576D0EE301DD41522BC7166DCB168D15`
 - Future releases update automatically whenever you run `sudo apt update && sudo apt upgrade`.
 - **Uninstall:** `sudo apt remove frieza && sudo rm -f /etc/apt/sources.list.d/frieza.list /usr/share/keyrings/frieza.gpg`
 
