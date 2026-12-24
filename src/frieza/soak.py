@@ -9,9 +9,12 @@ from __future__ import annotations
 import csv
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import random
+import re
+import subprocess
 import threading
 import time
 from typing import Any
@@ -82,6 +85,32 @@ def _wait_health(ep: dict[str, Any], api_key: str, timeout_s: int = 120) -> bool
     return False
 
 
+def _validate_standalone_cycle(
+    torch_mod,
+    a,
+    b,
+    gemm_out,
+    gemm_ref,
+    gather_out,
+    bank,
+    ref_idx,
+    gather_ref,
+    cycle: int,
+) -> str | None:
+    """Validate finiteness and bit-exact repeatability for a standalone soak stress cycle."""
+    if not bool(torch_mod.equal(b, a)):
+        return f"full-buffer copy mismatch at cycle {cycle}"
+    if not bool(torch_mod.isfinite(gemm_out).all()):
+        return f"non-finite GEMM output at cycle {cycle}"
+    if not bool(torch_mod.equal(gemm_out, gemm_ref)):
+        return f"GEMM silent data corruption at cycle {cycle}"
+    if not bool(torch_mod.isfinite(gather_out).all()):
+        return f"non-finite sparse-gather output at cycle {cycle}"
+    if not bool(torch_mod.equal(bank[ref_idx.view(-1)], gather_ref)):
+        return f"sparse-gather bank corruption at cycle {cycle}"
+    return None
+
+
 def _standalone_stress_loop(gpu_idx: int, stop_evt: threading.Event, err_box: list[str]) -> None:
     try:
         import torch  # type: ignore
@@ -95,18 +124,104 @@ def _standalone_stress_loop(gpu_idx: int, stop_evt: threading.Event, err_box: li
         m2 = torch.randn((4096, 4096), device=dev, dtype=torch.bfloat16) * 0.02
         bank = torch.randn((256, 1024, 64), device=dev, dtype=torch.bfloat16) * 0.05
         idx = torch.randint(0, 256, (32, 8), device=dev)
+        ref_idx = idx.clone()
+        gemm_ref = (m1 @ m2).clone()
+        gather_ref = bank[ref_idx.view(-1)].clone()
+        if not bool(torch.isfinite(gemm_ref).all()) or not bool(torch.isfinite(gather_ref).all()):
+            err_box.append(f"GPU {gpu_idx} stress error: non-finite initial golden reference")
+            stop_evt.set()
+            return
+        golden_gemm_chk = float(gemm_ref.double().sum().item())
+        golden_gather_chk = float(gather_ref.double().sum().item())
+        if not (math.isfinite(golden_gemm_chk) and math.isfinite(golden_gather_chk)):
+            err_box.append(f"GPU {gpu_idx} stress error: non-finite initial golden checksum")
+            stop_evt.set()
+            return
+        cycle = 0
+        gemm_out = None
+        gather_out = None
         while not stop_evt.is_set():
+            cycle += 1
             for _ in range(6):
                 b.copy_(a)
             for _ in range(4):
-                _ = m1 @ m2
+                gemm_out = m1 @ m2
             for _ in range(6):
                 idx = (idx * 37 + 13) % 256
-                _ = bank[idx.view(-1)]
+                gather_out = bank[idx.view(-1)]
+            sdc_err = _validate_standalone_cycle(
+                torch, a, b, gemm_out, gemm_ref, gather_out, bank, ref_idx, gather_ref, cycle
+            )
+            if sdc_err is not None:
+                err_box.append(f"GPU {gpu_idx} SDC detected: {sdc_err}")
+                stop_evt.set()
+                return
+            if cycle % 16 == 0:
+                cur_g_chk = float(gemm_out.double().sum().item())
+                cur_k_chk = float(bank[ref_idx.view(-1)].double().sum().item())
+                if not (
+                    math.isfinite(cur_g_chk)
+                    and math.isfinite(cur_k_chk)
+                    and math.isclose(cur_g_chk, golden_gemm_chk, rel_tol=1e-5, abs_tol=1e-3)
+                    and math.isclose(cur_k_chk, golden_gather_chk, rel_tol=1e-5, abs_tol=1e-3)
+                ):
+                    err_box.append(f"GPU {gpu_idx} SDC detected: golden checksum mismatch at cycle {cycle}")
+                    stop_evt.set()
+                    return
             torch.cuda.synchronize(dev)
     except Exception as ex:
         err_box.append(f"GPU {gpu_idx} stress error: {type(ex).__name__}: {ex}")
         stop_evt.set()
+
+
+def _read_locked_cap_mhz(gpu_idx: int) -> int | None:
+    """Read an active graphics clock cap (-lgc) from nvidia-smi when exposed; None if unavailable."""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "-q", "-d", "CLOCK", "-i", str(gpu_idx)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r.returncode != 0:
+            return None
+        in_locked = False
+        for ln in r.stdout.splitlines():
+            s = ln.strip()
+            if s.startswith("Clock Policy") or s.startswith("Applications Clocks") or s.startswith("Max Customer Boost"):
+                in_locked = "Applications Clocks" in s
+                continue
+            if "Locked" in s and "Clocks" in s:
+                in_locked = True
+                continue
+            if in_locked and s.startswith("Graphics"):
+                m = re.search(r"(\d+)\s*MHz", s)
+                if m:
+                    return int(m.group(1))
+    except Exception:
+        pass
+    return None
+
+
+def _compute_group_clock_skew(gpu_summary: dict[str, Any]) -> dict[str, Any] | None:
+    """Summarize slowest GPU and intra-group busy median SM-clock skew."""
+    items: list[tuple[str, float]] = []
+    for gid, stats in gpu_summary.items():
+        val = stats.get("busy_med_sm_mhz")
+        if val is not None:
+            items.append((str(gid), float(val)))
+    if len(items) < 2:
+        return None
+    slow_id, slow_mhz = min(items, key=lambda kv: kv[1])
+    fast_id, fast_mhz = max(items, key=lambda kv: kv[1])
+    return {
+        "slowest_gpu": slow_id,
+        "slowest_sm_mhz": round(slow_mhz, 1),
+        "fastest_gpu": fast_id,
+        "fastest_sm_mhz": round(fast_mhz, 1),
+        "skew_mhz": round(fast_mhz - slow_mhz, 1),
+    }
 
 
 def run_soak(
@@ -122,6 +237,7 @@ def run_soak(
     fan_guard: bool = False,
     stream: bool = True,
     allow_unverified_xids: bool = False,
+    applied_caps: dict[int, int] | None = None,
     print_fn=print,
 ) -> dict[str, Any]:
     if duration_s <= 0:
@@ -537,9 +653,16 @@ def run_soak(
             with NVMLClient(tuple(target_list)) as nvml_off:
                 for idx in target_list:
                     og, om, opl = nvml_off.read_offsets(idx, pstate=read_pstate)
-                    applied_offsets[str(idx)] = {"gpc_mhz": og, "mem_mhz": om, "pl_w": opl}
+                    cap_val = int(applied_caps[idx]) if (applied_caps and idx in applied_caps) else _read_locked_cap_mhz(idx)
+                    applied_offsets[str(idx)] = {
+                        "gpc_mhz": og,
+                        "mem_mhz": om,
+                        "pl_w": opl,
+                        "cap_mhz": cap_val,
+                    }
         except Exception:
             pass
+    group_clock_skew = _compute_group_clock_skew(gpu_summary)
     summary = {
         "timestamp_utc": ts,
         "duration_s": round(actual_s, 1),
@@ -557,6 +680,7 @@ def run_soak(
             "avg": round(sum(total_power) / max(1, len(total_power)), 1),
             "peak": round(max(total_power, default=0.0), 1),
         },
+        "group_clock_skew": group_clock_skew,
         "endpoints": ep_summary,
         "counters_delta": counters_delta,
         "gpus": gpu_summary,

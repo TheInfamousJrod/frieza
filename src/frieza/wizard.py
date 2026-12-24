@@ -179,7 +179,7 @@ def _describe_item(opt_id: str, status: str, summary: str, acs_count: int = 0, g
             else "Removes IOMMU translation overhead and PCIe link-sleep stalls for DMA/multi-GPU BAR1 stability (note VFIO/VM caveat and idle watts)."
         )
         return (
-            f"Updates bootloader kernel flags with iommu=pt and pcie_aspm=off (+ pci=realloc=on on 4+ GPUs). ({s_clean})",
+            f"Updates bootloader kernel flags with iommu=pt and pcie_aspm.policy=performance (+ pci=realloc=on on 4+ GPUs). ({s_clean})",
             imp,
         )
     if opt_id == "rebar" and status == "ELIGIBLE_REBOOT_REQUIRED":
@@ -256,7 +256,7 @@ def _detailed_explain(item: WizardItem) -> list[str]:
     caveat_map = {
         "p0_unlock": "Takes effect on newly launched CUDA processes (restart running vLLM/SGLang engines). Requires driver >= 595.45.4.",
         "vf_profile": "Resets on reboot unless installed via --install-systemd after a passing 30-min soak.",
-        "kernel_flags": "pcie_aspm=off increases idle power slightly; iommu=pt reduces host DMA isolation for VMs.",
+        "kernel_flags": "pcie_aspm.policy=performance increases idle power slightly while preserving ACPI _OSC OS control; iommu=pt reduces host DMA isolation for VMs.",
         "pcie_acs": "Do NOT disable ACS if you use GPU VFIO passthrough to VMs. Live setpci change resets on reboot.",
         "shm_hugepages": "limits.d applies to new SSH/login sessions. Pass --persist to install frieza-shm-hugepages.service so huge=within_size survives reboots without editing /etc/fstab.",
         "tensor_unlock": "External out-of-tree DKMS module; requires MOK enrollment if Secure Boot is enabled.",

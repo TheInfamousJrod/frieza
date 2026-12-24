@@ -71,7 +71,7 @@ class ProfileDef:
 
 
 def build_profiles(p0_active: bool) -> dict[str, ProfileDef]:
-    mem_default = DEFAULT_P0_MEM_OFFSET if p0_active else DEFAULT_P2_MEM_OFFSET
+    mem_default = SAFE_P0_MEM_OFFSET if p0_active else SAFE_P2_MEM_OFFSET
     mode = "P0" if p0_active else "P2"
     return {
         "stock": ProfileDef(
@@ -754,7 +754,14 @@ def has_valid_soak_receipt(
     target_gpus: tuple[int, ...] | None = None,
     p0_active: bool | None = None,
     expected_offsets: dict[int, tuple[int, int]] | None = None,
+    expected_pls: dict[int, int] | None = None,
+    expected_caps: dict[int, int] | None = None,
 ) -> tuple[bool, str]:
+    """Validate a 30-min soak receipt against requested GPUs, P0 state, offsets, power limits, and clock caps.
+
+    Backwards compatibility: older receipts lacking `cap_mhz` are treated as certified up to 1950 MHz
+    and rejected for higher or unlocked (0) caps until re-soaked.
+    """
     candidates = [path] if path is not None else soak_receipt_paths()
     found_path = next((p for p in candidates if p.exists()), None)
     if found_path is None:
@@ -785,6 +792,48 @@ def has_valid_soak_receipt(
                         False,
                         f"Soak receipt GPU {g} soaked at +{got_gpc}/+{got_mem} MHz, below requested +{exp_gpc}/+{exp_mem} MHz. "
                         "Re-run a 30-min soak at the target profile before persisting.",
+                    )
+        if expected_pls:
+            if not isinstance(applied, dict):
+                return False, "Soak receipt lacks applied_offsets power-limit records for requested persistence."
+            for g, exp_pl in expected_pls.items():
+                entry = applied.get(str(g))
+                if not isinstance(entry, dict) or entry.get("pl_w") is None:
+                    return False, f"Soak receipt lacks recorded power limit (pl_w) for GPU {g}."
+                got_pl = int(entry["pl_w"])
+                if got_pl < int(exp_pl):
+                    return (
+                        False,
+                        f"Soak receipt GPU {g} soaked at {got_pl}W, below requested {exp_pl}W. "
+                        "Re-run a 30-min soak at the target power limit before persisting.",
+                    )
+        if expected_caps:
+            if not isinstance(applied, dict):
+                return False, "Soak receipt lacks applied_offsets clock-cap records for requested persistence."
+            for g, exp_cap in expected_caps.items():
+                entry = applied.get(str(g))
+                if not isinstance(entry, dict):
+                    return False, f"Soak receipt lacks applied record for GPU {g}."
+                exp_c = int(exp_cap)
+                raw_cap = entry.get("cap_mhz")
+                if raw_cap is None:
+                    if exp_c == 0 or exp_c > 1950:
+                        return (
+                            False,
+                            f"Soak receipt GPU {g} lacks recorded cap_mhz; uncertified for "
+                            f"{'unlocked' if exp_c == 0 else f'{exp_c} MHz'} cap. Re-run a 30-min soak.",
+                        )
+                    continue
+                got_c = int(raw_cap)
+                got_eff = float("inf") if got_c == 0 else float(got_c)
+                exp_eff = float("inf") if exp_c == 0 else float(exp_c)
+                if got_eff < exp_eff:
+                    got_lbl = "unlocked" if got_c == 0 else f"{got_c} MHz"
+                    exp_lbl = "unlocked" if exp_c == 0 else f"{exp_c} MHz"
+                    return (
+                        False,
+                        f"Soak receipt GPU {g} soaked at cap {got_lbl}, below requested cap {exp_lbl}. "
+                        "Re-run a 30-min soak at the target clock cap before persisting.",
                     )
         return True, f"Verified soak receipt from {data.get('timestamp_utc', 'unknown')} ({data.get('duration_s')}s, 0 Xids)."
     except Exception as ex:

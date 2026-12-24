@@ -17,6 +17,8 @@ from frieza.comm.patch_vllm import patch_vllm
 from frieza.nvml import NVMLClient
 from frieza.probe import detect_humming_version, run_probe
 from frieza.profiles import (
+    MAX_MEM_OFFSET_P0,
+    MAX_MEM_OFFSET_P2,
     SYSTEMD_SERVICE_PATH,
     apply_group,
     auto_detect_3090_indices,
@@ -625,12 +627,14 @@ def build_env_profile(
                 env["VLLM_TP2_NVLINK"] = "1"
             elif world == 4 and nvl_pairs >= 2:
                 env["VLLM_TP4_HIERAR"] = "1"
-                env["VLLM_FORCE_CUSTOM_ALL_REDUCE"] = "0"
+                notes.append("Pass --disable-custom-all-reduce to vLLM when disabling stock CustomAR (upstream vLLM has no VLLM_FORCE_CUSTOM_ALL_REDUCE env var).")
             elif world in (6, 8) and nvl_pairs >= (world // 2) and has_full_p2p:
                 env[f"VLLM_TP{world}_HIERAR"] = "1"
-                env["VLLM_FORCE_CUSTOM_ALL_REDUCE"] = "0"
-            else:
+                notes.append("Pass --disable-custom-all-reduce to vLLM when disabling stock CustomAR (upstream vLLM has no VLLM_FORCE_CUSTOM_ALL_REDUCE env var).")
+            elif not has_full_p2p:
                 env["VLLM_PCIE_COMM"] = "1"
+            else:
+                notes.append("Full P2P active without matching NVLink pairs: leaving VLLM_PCIE_COMM unset so native CustomAR/NCCL P2P stays active.")
             notes.append("Note: VLLM_TP*/VLLM_PCIE_COMM flags take effect only after running `frieza comm install --engine vllm`.")
             h_info = (probe.get("host_audit") or {}).get("humming") or {}
             if h_info.get("needs_upgrade"):
@@ -640,13 +644,15 @@ def build_env_profile(
                 )
         elif engine == "sglang":
             if world == 2 and nvl_pairs >= 1:
-                env["SGLANG_TP2_NVLINK"] = "1"
+                notes.append("For 2x NVLink SGLang, leave SGLANG_TP2_NVLINK unset (stock CustomAR is faster); set SGLANG_TP2_NVLINK=1 only as an opt-in experiment.")
             elif world == 4 and nvl_pairs >= 2:
                 env["SGLANG_TP4_HIERAR"] = "1"
             elif world in (6, 8) and nvl_pairs >= (world // 2) and has_full_p2p:
                 env[f"SGLANG_TP{world}_HIERAR"] = "1"
-            else:
+            elif not has_full_p2p:
                 env["SGLANG_PCIE_COMM"] = "1"
+            else:
+                notes.append("Full P2P active without matching NVLink pairs: leaving SGLANG_PCIE_COMM unset so native CustomAR/NCCL P2P stays active.")
             notes.append("Note: SGLANG_TP*/SGLANG_PCIE_COMM flags take effect only after running `frieza comm install --engine sglang`.")
         elif engine == "llama.cpp":
             notes.append("For NVLink4/BAR1-P2P rigs, try --split-mode layer or row and benchmark against host.")
@@ -774,7 +780,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--gpus", default="", help="Comma-separated GPU indices (auto-detects RTX 3090s).")
     p_prof.add_argument("--main-gpus", default="", help="Primary GPU indices (used when splitting into two power tiers).")
     p_prof.add_argument("--worker-gpus", default="", help="Optional secondary lower-power GPU indices.")
-    p_prof.add_argument("--mem", type=int, default=None, help="Override GDDR6X memory offset (MHz) for all target GPUs.")
+    p_prof.add_argument("--mem", type=int, default=None, help="Override GDDR6X memory offset (MHz) for all target GPUs (default: safe unbinned +1000 P0 / +1500 P2).")
     p_prof.add_argument("--main-mem", type=int, default=None, help="Override primary GPU GDDR6X memory offset (MHz).")
     p_prof.add_argument("--worker-mem", type=int, default=None, help="Override secondary GPU GDDR6X memory offset (MHz).")
     p_prof.add_argument("--pl", type=int, default=None, help="Override primary GPU power limit (W), validated against hardware constraints.")
@@ -1096,18 +1102,32 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
 
         all_g = tuple(sorted(set(main_gpus + worker_gpus)))
         expected_offsets: dict[int, tuple[int, int]] = {}
+        expected_pls: dict[int, int] = {}
+        expected_caps: dict[int, int] = {}
         if prof.is_oc:
             for g in main_gpus:
                 gs = (per_gpu_main or {}).get(g, m_spec)
                 expected_offsets[g] = (gs.gpc_mhz, gs.mem_mhz)
+                if not args.keep_pl and not args.factory_pl:
+                    expected_pls[g] = gs.pl_w
+                expected_caps[g] = gs.cap_mhz
             if w_spec and worker_gpus:
                 for g in worker_gpus:
                     gs = (per_gpu_worker or {}).get(g, w_spec)
                     expected_offsets[g] = (gs.gpc_mhz, gs.mem_mhz)
+                    if not args.keep_pl and not args.factory_pl:
+                        expected_pls[g] = gs.pl_w
+                    expected_caps[g] = gs.cap_mhz
         systemd_res: dict[str, Any] | None = None
         eff_factory_pl = bool(args.factory_pl or (not prof.is_oc and not args.keep_pl and args.pl is None))
         if args.install_systemd:
-            s_ok, s_msg = has_valid_soak_receipt(target_gpus=all_g, p0_active=p0, expected_offsets=expected_offsets or None)
+            s_ok, s_msg = has_valid_soak_receipt(
+                target_gpus=all_g,
+                p0_active=p0,
+                expected_offsets=expected_offsets or None,
+                expected_pls=expected_pls or None,
+                expected_caps=expected_caps or None,
+            )
             if not s_ok and not args.force_without_soak:
                 return _emit_error(ui, s_msg, args.json, code=2)
             bin_path = str(validate_systemd_binary(sys.argv[0]))
@@ -1135,6 +1155,18 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 print(json.dumps(systemd_res, indent=2) if args.json else ui.card("SYSTEMD UNIT PREVIEW", unit.splitlines(), accent="cyan"))
                 return 0
 
+        main_default_mem = prof.is_oc and not args.from_binning and args.mem is None and args.main_mem is None
+        worker_default_mem = (
+            prof.is_oc and bool(worker_gpus) and not args.from_binning and args.mem is None and args.worker_mem is None
+        )
+        default_mem_note = ""
+        if main_default_mem or worker_default_mem:
+            safe_off = m_spec.mem_mhz if main_default_mem else (w_spec.mem_mhz if w_spec else m_spec.mem_mhz)
+            max_off = MAX_MEM_OFFSET_P0 if p0 else MAX_MEM_OFFSET_P2
+            default_mem_note = (
+                f"Using safe unbinned memory offset +{safe_off} MHz "
+                f"(run `frieza tune` + `--from-binning` or pass `--mem <offset>` up to +{max_off} MHz to step higher)."
+            )
         if args.dry_run:
             notes = apply_group(
                 None, main_gpus, m_spec, dry_run=True, per_gpu_specs=per_gpu_main,
@@ -1145,6 +1177,8 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                     None, worker_gpus, w_spec, dry_run=True, per_gpu_specs=per_gpu_worker,
                     p0_active=p0, keep_pl=args.keep_pl, factory_pl=eff_factory_pl,
                 )
+            if default_mem_note:
+                notes.append(default_mem_note)
             print(
                 json.dumps({"dry_run": True, "profile": prof.name, "notes": notes, "warnings": warns}, indent=2)
                 if args.json
@@ -1161,6 +1195,8 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                     nvml, worker_gpus, w_spec, dry_run=False, also_pstate2=not prof.is_oc,
                     per_gpu_specs=per_gpu_worker, p0_active=p0, keep_pl=args.keep_pl, factory_pl=eff_factory_pl,
                 )
+        if default_mem_note:
+            notes.append(default_mem_note)
         if systemd_res is not None:
             notes.append(f"Systemd unit {systemd_res.get('status')}: {systemd_res.get('target')}")
         payload_p: dict[str, Any] = {"profile": prof.name, "notes": notes, "warnings": warns}

@@ -27,6 +27,53 @@ CUDA_SRC = r"""
 constexpr int MAXB = 128;
 constexpr int MAXK = 4;
 
+#define FRIEZA_CUDA_CHECK(expr)                                                 \
+  do {                                                                          \
+    cudaError_t _frz_err = (expr);                                              \
+    TORCH_CHECK(_frz_err == cudaSuccess, #expr " failed: ",                     \
+                cudaGetErrorString(_frz_err));                                  \
+  } while (0)
+
+#define FRIEZA_CUDA_CHECK_LAST(label)                                           \
+  do {                                                                          \
+    cudaError_t _frz_err = cudaGetLastError();                                  \
+    TORCH_CHECK(_frz_err == cudaSuccess, label " launch failed: ",              \
+                cudaGetErrorString(_frz_err));                                  \
+  } while (0)
+
+#ifdef FRIEZA_TEST_JITTER
+__device__ __forceinline__ unsigned frieza_jitter_hash(
+    int rank, int blk, unsigned seq, int site) {
+  unsigned h = (unsigned)rank * 0x9e3779b9u
+             ^ (unsigned)blk * 0x85ebca6bu
+             ^ (unsigned)(threadIdx.x >> 5) * 0xc2b2ae35u
+             ^ seq * 0x27d4eb2fu
+             ^ (unsigned)site * 0x165667b1u;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  h *= 0x846ca68bu;
+  h ^= h >> 16;
+  return h;
+}
+
+__device__ __forceinline__ void frieza_jitter_spin(
+    int rank, int blk, unsigned seq, int site) {
+  unsigned h = frieza_jitter_hash(rank, blk, seq, site);
+  unsigned ns = (h & 31u) == 0u ? (1024u + (h & 4095u)) : (h & 1023u);
+  if (ns == 0u) return;
+#if __CUDA_ARCH__ >= 700
+  __nanosleep(ns);
+#else
+  long long target = clock64() + (long long)ns;
+  while (clock64() < target) {}
+#endif
+}
+#define FRIEZA_JITTER_SPIN(rank, blk, seq, site) frieza_jitter_spin((rank), (blk), (seq), (site))
+#else
+#define FRIEZA_JITTER_SPIN(rank, blk, seq, site) ((void)0)
+#endif
+
 __device__ __forceinline__ void st_rel_sys_u32(unsigned* p, unsigned v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 }
@@ -143,13 +190,17 @@ __global__ void pair_hier_bar1_kernel(
   const uint4* d = reinterpret_cast<const uint4*>(inp);
   uint4* o = reinterpret_cast<uint4*>(outp);
 
+  FRIEZA_JITTER_SPIN(rank, b, my, 1);
   for (int64_t i = p_lo + threadIdx.x; i < p_hi; i += blockDim.x) pr_in[i] = d[i];
+  FRIEZA_JITTER_SPIN(rank, b, my, 2);
   __syncthreads();
   if (threadIdx.x == 0) {
+    FRIEZA_JITTER_SPIN(rank, b, my, 2);
     st_rel_sys_u32(pr_f0, my);
     while (ld_acq_sys_u32(my_f0) - my > 0x7fffffffu) {}
   }
   __syncthreads();
+  FRIEZA_JITTER_SPIN(rank, b, my, 3);
 
   uint4 reg_s01[8];
   int rcnt = 0;
@@ -169,6 +220,7 @@ __global__ void pair_hier_bar1_kernel(
     if (rcnt < 8) reg_s01[rcnt] = s01;
     ++rcnt;
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 2);
   __syncthreads();
   if (threadIdx.x == 0) {
     #pragma unroll
@@ -187,6 +239,7 @@ __global__ void pair_hier_bar1_kernel(
     }
   }
   __syncthreads();
+  FRIEZA_JITTER_SPIN(rank, b, my, 3);
 
   int idx = 0;
   for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
@@ -217,13 +270,16 @@ __global__ void pair_hier_bar1_kernel(
     o[i] = res;
     pr_out[i] = res;
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 2);
   __syncthreads();
   if (threadIdx.x == 0) {
     st_rel_sys_u32(pr_f1, my);
     while (ld_acq_sys_u32(my_f1) - my > 0x7fffffffu) {}
   }
   __syncthreads();
+  FRIEZA_JITTER_SPIN(rank, b, my, 3);
   for (int64_t i = p_lo + threadIdx.x; i < p_hi; i += blockDim.x) o[i] = ld_vol_v4(my_out + i);
+  FRIEZA_JITTER_SPIN(rank, b, my, 4);
 }
 
 template <int K>
@@ -244,17 +300,33 @@ static void launch_pair_k(torch::Tensor inp, torch::Tensor out, PtrTable t, int6
     pair_hier_bar1_kernel<float, K><<<blocks, 256, 0, s>>>(
         inp.data_ptr<float>(), out.data_ptr<float>(), inp.numel(),
         t, (char*)pr_ipc, cap, rm_cap, (int)rank, sp);
+  FRIEZA_CUDA_CHECK_LAST("pair_hier_bar1_kernel");
 }
 
 void run_pair_hier(torch::Tensor inp, torch::Tensor out, std::vector<int64_t> peers, int64_t pr_ipc,
                    int64_t cap, int64_t rm_cap, int64_t rank, torch::Tensor seq, int64_t blocks) {
   int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
   int K = (int)peers.size();
+  auto dt = inp.scalar_type();
+  TORCH_CHECK(dt == torch::kBFloat16 || dt == torch::kFloat16 || dt == torch::kFloat32,
+              "TPPairHier unsupported dtype");
+  TORCH_CHECK(out.scalar_type() == dt && inp.is_cuda() && out.is_cuda() &&
+              inp.is_contiguous() && out.is_contiguous(),
+              "TPPairHier expects contiguous CUDA tensors with matching dtypes");
   TORCH_CHECK(K == 3 || K == 4, "TPPairHierComm expects 3 (TP6) or 4 (TP8) pairs, got ", K);
-  TORCH_CHECK(nbytes > 0 && nbytes <= cap && ((nbytes + 1) / 2) <= rm_cap && (nbytes % 16 == 0),
+  TORCH_CHECK(rank >= 0 && rank < 2 * K, "TPPairHier rank out of range: ", rank);
+  TORCH_CHECK(blocks >= 1 && blocks <= MAXB, "TPPairHier blocks out of range [1, ", MAXB, "]: ", blocks);
+  TORCH_CHECK(seq.is_cuda() && seq.scalar_type() == torch::kInt32 && seq.numel() >= blocks,
+              "TPPairHier seq tensor too small for blocks=", blocks);
+  TORCH_CHECK(nbytes >= 32 && nbytes <= cap && ((nbytes + 1) / 2) <= rm_cap && (nbytes % 16 == 0),
               "TPPairHier buffer overflow prevented: ", nbytes);
+  TORCH_CHECK(out.numel() * (int64_t)out.element_size() >= nbytes, "TPPairHier out buffer too small");
+  TORCH_CHECK(pr_ipc != 0, "TPPairHier peer IPC pointer is null (communicator closed?)");
   PtrTable t;
-  for (int i = 0; i < MAXK; ++i) t.p[i] = (i < K) ? (char*)peers[i] : nullptr;
+  for (int i = 0; i < MAXK; ++i) {
+    if (i < K) TORCH_CHECK(peers[i] != 0, "TPPairHier pair IPC pointer is null at pair ", i);
+    t.p[i] = (i < K) ? (char*)peers[i] : nullptr;
+  }
   if (K == 3) launch_pair_k<3>(inp, out, t, pr_ipc, cap, rm_cap, rank, seq, blocks);
   else launch_pair_k<4>(inp, out, t, pr_ipc, cap, rm_cap, rank, seq, blocks);
 }
@@ -262,15 +334,27 @@ void run_pair_hier(torch::Tensor inp, torch::Tensor out, std::vector<int64_t> pe
 int64_t alloc_ipc_raw(int64_t nbytes, int64_t dev) {
   c10::cuda::CUDAGuard g(dev);
   void* p = nullptr;
-  TORCH_CHECK(cudaMalloc(&p, (size_t)nbytes) == cudaSuccess, "cudaMalloc ipc failed");
-  TORCH_CHECK(cudaMemset(p, 0, (size_t)nbytes) == cudaSuccess, "cudaMemset ipc failed");
-  cudaDeviceSynchronize();
+  FRIEZA_CUDA_CHECK(cudaMalloc(&p, (size_t)nbytes));
+  cudaError_t ms_err = cudaMemset(p, 0, (size_t)nbytes);
+  if (ms_err != cudaSuccess) {
+    cudaFree(p);
+    TORCH_CHECK(false, "cudaMemset ipc failed: ", cudaGetErrorString(ms_err));
+  }
+  FRIEZA_CUDA_CHECK(cudaDeviceSynchronize());
   return reinterpret_cast<int64_t>(p);
+}
+
+int64_t free_ipc_raw(int64_t ptr, int64_t dev) {
+  if (ptr == 0) return (int64_t)cudaSuccess;
+  c10::cuda::CUDAGuard g(dev);
+  cudaError_t e = cudaFree(reinterpret_cast<void*>(ptr));
+  if (e != cudaSuccess) (void)cudaGetLastError();
+  return (int64_t)e;
 }
 
 std::vector<uint8_t> get_ipc_handle(int64_t ptr) {
   cudaIpcMemHandle_t h;
-  TORCH_CHECK(cudaIpcGetMemHandle(&h, reinterpret_cast<void*>(ptr)) == cudaSuccess);
+  FRIEZA_CUDA_CHECK(cudaIpcGetMemHandle(&h, reinterpret_cast<void*>(ptr)));
   std::vector<uint8_t> o(sizeof(h));
   memcpy(o.data(), &h, sizeof(h));
   return o;
@@ -278,20 +362,33 @@ std::vector<uint8_t> get_ipc_handle(int64_t ptr) {
 
 int64_t open_ipc_handle(std::vector<uint8_t> b, int64_t dev) {
   c10::cuda::CUDAGuard g(dev);
+  TORCH_CHECK(b.size() == sizeof(cudaIpcMemHandle_t), "invalid IPC handle size");
   cudaIpcMemHandle_t h;
   memcpy(&h, b.data(), sizeof(h));
   void* p = nullptr;
-  TORCH_CHECK(cudaIpcOpenMemHandle(&p, h, cudaIpcMemLazyEnablePeerAccess) == cudaSuccess);
+  FRIEZA_CUDA_CHECK(cudaIpcOpenMemHandle(&p, h, cudaIpcMemLazyEnablePeerAccess));
   return reinterpret_cast<int64_t>(p);
+}
+
+int64_t close_ipc_handle(int64_t ptr, int64_t dev) {
+  if (ptr == 0) return (int64_t)cudaSuccess;
+  c10::cuda::CUDAGuard g(dev);
+  cudaError_t e = cudaIpcCloseMemHandle(reinterpret_cast<void*>(ptr));
+  if (e != cudaSuccess) (void)cudaGetLastError();
+  return (int64_t)e;
 }
 
 void enable_p2p(int64_t d, int64_t p) {
   c10::cuda::CUDAGuard g(d);
   int can = 0;
-  cudaDeviceCanAccessPeer(&can, (int)d, (int)p);
+  FRIEZA_CUDA_CHECK(cudaDeviceCanAccessPeer(&can, (int)d, (int)p));
   if (can) {
-    auto e = cudaDeviceEnablePeerAccess((int)p, 0);
-    if (e != cudaSuccess) cudaGetLastError();
+    cudaError_t e = cudaDeviceEnablePeerAccess((int)p, 0);
+    if (e == cudaErrorPeerAccessAlreadyEnabled) {
+      (void)cudaGetLastError();
+    } else {
+      FRIEZA_CUDA_CHECK(e);
+    }
   }
 }
 """
@@ -302,20 +399,36 @@ CPP_SRC = r"""
 #include <torch/extension.h>
 void run_pair_hier(torch::Tensor, torch::Tensor, std::vector<int64_t>, int64_t, int64_t, int64_t, int64_t, torch::Tensor, int64_t);
 int64_t alloc_ipc_raw(int64_t, int64_t);
+int64_t free_ipc_raw(int64_t, int64_t);
 std::vector<uint8_t> get_ipc_handle(int64_t);
 int64_t open_ipc_handle(std::vector<uint8_t>, int64_t);
+int64_t close_ipc_handle(int64_t, int64_t);
 void enable_p2p(int64_t, int64_t);
 """
 
 _MOD = None
+_MOD_JITTER = None
+MAX_BLOCKS = 128
+
+
+def _clamp_blocks(raw: int, name: str, max_blocks: int = MAX_BLOCKS, rank: int = 0) -> int:
+    val = int(raw)
+    clamped = max(1, min(val, max_blocks))
+    if clamped != val and rank == 0:
+        print(f"[frieza] Clamping {name}={val} to [1, {max_blocks}] -> {clamped}", flush=True)
+    return clamped
 
 
 def _ext(clear_lock: bool = False, tag: str = ""):
-    global _MOD
-    if _MOD is None:
+    global _MOD, _MOD_JITTER
+    jitter = os.environ.get("FRIEZA_TEST_JITTER", "0") == "1"
+    cached = _MOD_JITTER if jitter else _MOD
+    if cached is None:
         maj, min_ = torch.cuda.get_device_capability()
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{maj}.{min_}"
         bdir = os.environ.get("PAIRHIER_BUILD_DIR", os.path.expanduser("~/.cache/frieza_tp_pair_hier_v1_build"))
+        if jitter:
+            bdir = f"{bdir}_jitter"
         if tag:
             bdir = f"{bdir}_{tag}"
         os.makedirs(bdir, exist_ok=True)
@@ -324,16 +437,30 @@ def _ext(clear_lock: bool = False, tag: str = ""):
                 os.remove(os.path.join(bdir, "lock"))
             except OSError:
                 pass
-        _MOD = load_inline(
-            name="tp_pair_hier_ext_v1",
+        ext_name = "tp_pair_hier_ext_v1_jitter" if jitter else "tp_pair_hier_ext_v1"
+        cflags = ["-O3", "-DFRIEZA_TEST_JITTER"] if jitter else ["-O3"]
+        cached = load_inline(
+            name=ext_name,
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
-            functions=["run_pair_hier", "alloc_ipc_raw", "get_ipc_handle", "open_ipc_handle", "enable_p2p"],
-            extra_cuda_cflags=["-O3"],
+            functions=[
+                "run_pair_hier",
+                "alloc_ipc_raw",
+                "free_ipc_raw",
+                "get_ipc_handle",
+                "open_ipc_handle",
+                "close_ipc_handle",
+                "enable_p2p",
+            ],
+            extra_cuda_cflags=cflags,
             build_directory=bdir,
             verbose=False,
         )
-    return _MOD
+        if jitter:
+            _MOD_JITTER = cached
+        else:
+            _MOD = cached
+    return cached
 
 
 def _nvml_is_nvlink_pair(dev_a: int, dev_b: int) -> bool | None:
@@ -386,15 +513,47 @@ class TPPairHierComm:
         self.enable_ar = os.environ.get("VLLM_TP_PAIR_AR", os.environ.get("SGLANG_TP_PAIR_AR", "1")) == "1"
 
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        self._dev_idx = dev_idx
+        self._ipc_base = 0
+        self._opened_ipc_ptrs: list[int] = []
         devs = [None] * world_size
         dist.all_gather_object(devs, dev_idx, group=group)
         stage_tag = "g" + "_".join(str(d) for d in sorted(devs))
+        local_sms = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+        sm_counts = [local_sms] * world_size
+        dist.all_gather_object(sm_counts, local_sms, group=group)
+        self.min_sm_count = max(1, min(int(c) for c in sm_counts if c))
+        self.safe_blocks_cap = max(1, min(MAX_BLOCKS, self.min_sm_count // 2))
+
+        def _cfg_blocks(vk: str, sk: str, default: int) -> int:
+            safe_default = max(1, min(default, self.safe_blocks_cap))
+            raw_v = os.environ.get(vk)
+            if raw_v is not None:
+                raw, key, explicit = int(raw_v), vk, True
+            else:
+                raw_s = os.environ.get(sk)
+                if raw_s is not None:
+                    raw, key, explicit = int(raw_s), sk, True
+                else:
+                    raw, key, explicit = safe_default, vk, False
+            val = _clamp_blocks(raw, key, MAX_BLOCKS, rank=rank)
+            if explicit and val > self.min_sm_count and rank == 0:
+                print(
+                    f"[frieza] Warning: {key}={val} exceeds min SM count ({self.min_sm_count}); "
+                    "multi-stream contention may stall.",
+                    flush=True,
+                )
+            return val
+
+        self.blocks_sm = _cfg_blocks("VLLM_TP_PAIR_BLOCKS_SM", "SGLANG_TP_PAIR_BLOCKS_SM", 8)
+        self.blocks_lg = _cfg_blocks("VLLM_TP_PAIR_BLOCKS_LG", "SGLANG_TP_PAIR_BLOCKS_LG", 32)
 
         def _check_ok(local_err: str | None) -> None:
             errs = [None] * world_size
             dist.all_gather_object(errs, local_err, group=group)
             bad = [f"rank {i}: {e}" for i, e in enumerate(errs) if e]
             if bad:
+                self.close()
                 raise RuntimeError(f"TPPairHierComm init failed: " + "; ".join(bad))
 
         ext = None
@@ -460,6 +619,7 @@ class TPPairHierComm:
                 o_err = f"open_ipc_handle: {type(ex).__name__}: {ex}"
             _check_ok(o_err)
             self._ipc_base = my_base
+            self._opened_ipc_ptrs = [opened[p] for p in needed_peers if opened.get(p)]
             self.peers_sm = [opened[kp * 2 + self.is_odd] for kp in range(self.num_pairs)]
             self.peers_lg = [opened[kp * 2 + self.is_odd] + sz_sm for kp in range(self.num_pairs)]
             self.pr_sm = opened[self.pair_peer]
@@ -478,9 +638,9 @@ class TPPairHierComm:
         nbytes = x.numel() * x.element_size()
         out = torch.empty_like(x)
         if nbytes <= self.sm_cap:
-            ext.run_pair_hier(x, out, self.peers_sm, self.pr_sm, self.sm_cap, self.sm_rm_cap, self.rank, self.seq_sm, 8)
+            ext.run_pair_hier(x, out, self.peers_sm, self.pr_sm, self.sm_cap, self.sm_rm_cap, self.rank, self.seq_sm, self.blocks_sm)
         else:
-            ext.run_pair_hier(x, out, self.peers_lg, self.pr_lg, self.max_bytes, self.lg_rm_cap, self.rank, self.seq_lg, 32)
+            ext.run_pair_hier(x, out, self.peers_lg, self.pr_lg, self.max_bytes, self.lg_rm_cap, self.rank, self.seq_lg, self.blocks_lg)
         return out
 
     def eligible_ag(self, x: torch.Tensor) -> bool:
@@ -489,3 +649,35 @@ class TPPairHierComm:
 
     def all_gather(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         raise NotImplementedError("TPPairHierComm accelerates AllReduce; AllGather uses NCCL_P2P_LEVEL=SYS.")
+
+    def close(self) -> None:
+        ext = _MOD_JITTER if os.environ.get("FRIEZA_TEST_JITTER", "0") == "1" else _MOD
+        if ext is None:
+            ext = _MOD or _MOD_JITTER
+        dev = getattr(self, "_dev_idx", 0)
+        opened = getattr(self, "_opened_ipc_ptrs", None) or []
+        self._opened_ipc_ptrs = []
+        base = getattr(self, "_ipc_base", 0)
+        self._ipc_base = 0
+        self.peers_sm = []
+        self.peers_lg = []
+        self.pr_sm = 0
+        self.pr_lg = 0
+        if ext is not None:
+            for ptr in opened:
+                if ptr:
+                    try:
+                        ext.close_ipc_handle(ptr, dev)
+                    except Exception:
+                        pass
+            if base:
+                try:
+                    ext.free_ipc_raw(base, dev)
+                except Exception:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

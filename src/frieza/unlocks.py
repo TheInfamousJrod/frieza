@@ -299,14 +299,16 @@ def plan_or_apply_kernel_flags(
     distro = detect_distro("/")
     bl = detect_bootloader("/", distro_family=distro.family, distro_id=distro.id)
     count_3090 = sum(1 for g in probe["gpus"] if g.get("is_3090"))
-    params = ["iommu=pt", "pcie_aspm=off"]
+    params = ["iommu=pt", "pcie_aspm.policy=performance"]
     if include_pci_realloc is True or (include_pci_realloc is None and count_3090 >= 4) or revert:
         params.append("pci=realloc=on")
 
     if revert:
-        res = revert_kernel_params(bl, tuple(params), dry_run=dry_run)
+        # Strip both current pcie_aspm.policy=performance and legacy pcie_aspm=off on revert.
+        revert_params = list(params) + ["pcie_aspm=off"]
+        res = revert_kernel_params(bl, tuple(revert_params), dry_run=dry_run)
         res["bootloader"] = bl.kind
-        res["params"] = params
+        res["params"] = revert_params
         return res
 
     existing = ""
@@ -642,6 +644,7 @@ def apply_pcie_relaxed_ordering(dry_run: bool = True, revert: bool = False) -> d
 
     notes = [
         "Optional PCIe throughput tweak enabling NVreg_EnablePCIERelaxedOrderingMode=1 for cross-RC DMA/P2P.",
+        "Warning: relaxed ordering may reorder peer writes alongside custom flag-polling BAR1-P2P communicators (TP4_HIERAR / TP6/TP8_PAIR_HIER); verify with verify_comm.py --jitter before production use.",
         f"Rebuild initramfs and reboot to activate: {init_cmd}",
     ]
     if dry_run:

@@ -138,7 +138,8 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(data["env"]["NCCL_P2P_LEVEL"], "SYS")
                 if eng == "vllm":
                     self.assertNotIn("PYTORCH_CUDA_ALLOC_CONF", data["unset"])
-                    self.assertEqual(data["env"]["VLLM_FORCE_CUSTOM_ALL_REDUCE"], "0")
+                    self.assertNotIn("VLLM_FORCE_CUSTOM_ALL_REDUCE", data["env"])
+                    self.assertTrue(any("--disable-custom-all-reduce" in n for n in data["notes"]))
                     self.assertTrue(any("0.1.21.post1" in n for n in data["notes"]))
                 else:
                     self.assertIn("PYTORCH_CUDA_ALLOC_CONF", data["unset"])

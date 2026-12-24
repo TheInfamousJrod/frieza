@@ -69,7 +69,43 @@ def map_nvml_to_torch_devices(torch, gpu_ids: tuple[int, ...]) -> list[tuple[int
     return pairs
 
 
-def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
+def compute_tensor_checksum(t) -> float:
+    """Compute a full-buffer double-precision sum checksum."""
+    return float(t.double().sum().item())
+
+
+def verify_buffer_copy(torch_mod, a, b) -> tuple[bool, float, str | None]:
+    """Validate 100% of copied buffer bytes via torch.equal and finite full checksum."""
+    if not bool(torch_mod.equal(b, a)):
+        return False, float("nan"), "Full-buffer copy mismatch detected (b != a)"
+    chk = compute_tensor_checksum(b)
+    if not math.isfinite(chk):
+        return False, chk, "Non-finite full-buffer copy checksum"
+    return True, chk, None
+
+
+def compare_golden_checksum(
+    actual: float,
+    golden: float,
+    label: str = "checksum",
+    rtol: float = 1e-4,
+    atol: float = 1e-2,
+) -> tuple[bool, str | None]:
+    """Compare an actual checksum against a stock/reference golden checksum."""
+    if not math.isfinite(actual) or not math.isfinite(golden):
+        return False, f"Non-finite {label}: actual={actual!r}, golden={golden!r}"
+    if not math.isclose(actual, golden, rel_tol=rtol, abs_tol=atol):
+        return False, f"Golden {label} mismatch: actual={actual:.6f} vs golden={golden:.6f}"
+    return True, None
+
+
+def _gpu_child(
+    dev: int,
+    mode: str,
+    duration: float,
+    q: mp.Queue,
+    golden: dict[str, float] | None = None,
+) -> None:
     res: dict[str, Any] = {"dev": dev, "ok": False, "fail_reason": None}
     try:
         import torch  # type: ignore
@@ -93,28 +129,55 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
             torch.cuda.synchronize(device)
             t0 = time.perf_counter()
             iters = 0
-            c_bf = att = None
+            c_bf = att = c_ref = att_ref = None
             while iters == 0 or time.perf_counter() < t0 + duration:
                 for _ in range(6):
                     c_bf = a_bf @ b_bf
                 for _ in range(2):
                     att = F.scaled_dot_product_attention(q_t, k_t, v_t, is_causal=True)
                 iters += 1
-                if iters % 8 == 0:
-                    torch.cuda.synchronize(device)
-                    if not (torch.isfinite(c_bf).all() and torch.isfinite(att).all()):
-                        res["fail_reason"] = f"NaN/Inf at iter {iters}"
-                        q.put(res)
-                        return
+                if not (torch.isfinite(c_bf).all() and torch.isfinite(att).all()):
+                    res["fail_reason"] = f"NaN/Inf at iter {iters}"
+                    q.put(res)
+                    return
+                if c_ref is None:
+                    c_ref = c_bf.clone()
+                    att_ref = att.clone()
+                elif not (torch.equal(c_bf, c_ref) and torch.equal(att, att_ref)):
+                    res["fail_reason"] = f"Silent data corruption (compute output drift) at iter {iters}"
+                    q.put(res)
+                    return
             torch.cuda.synchronize(device)
             dt = max(1e-6, time.perf_counter() - t0)
+            c_chk = compute_tensor_checksum(c_bf)
+            att_chk = compute_tensor_checksum(att)
+            if not (math.isfinite(c_chk) and math.isfinite(att_chk)):
+                res["fail_reason"] = "Non-finite compute checksum"
+                q.put(res)
+                return
+            golden_verified = False
+            if golden and "checksum" in golden:
+                ok_c, msg_c = compare_golden_checksum(c_chk, float(golden["checksum"]), label="compute checksum")
+                if not ok_c:
+                    res["fail_reason"] = msg_c
+                    q.put(res)
+                    return
+                if "att_checksum" in golden:
+                    ok_a, msg_a = compare_golden_checksum(att_chk, float(golden["att_checksum"]), label="attention checksum")
+                    if not ok_a:
+                        res["fail_reason"] = msg_a
+                        q.put(res)
+                        return
+                golden_verified = True
             res.update(
                 {
                     "ok": True,
                     "iters": iters,
                     "elapsed_s": round(dt, 2),
                     "tflops": round((iters * flops_iter) / (dt * 1e12), 2),
-                    "checksum": round(float(c_bf.float().sum().item()), 4),
+                    "checksum": round(c_chk, 4),
+                    "att_checksum": round(att_chk, 4),
+                    "golden_verified": golden_verified,
                 }
             )
 
@@ -129,8 +192,19 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
             g = torch.Generator(device=device).manual_seed(2026)
             bank = torch.randn((n_experts, expert_dim, 64), device=device, dtype=torch.bfloat16, generator=g) * 0.05
             idx_seq = torch.randint(0, n_experts, (32, 8), device=device, generator=g)
+            ref_idx = idx_seq.clone()
+            gather_ref = bank[ref_idx.view(-1)].clone()
+            if not torch.isfinite(gather_ref).all():
+                res["fail_reason"] = "Non-finite initial gather reference"
+                q.put(res)
+                return
             m1 = torch.randn((4096, 4096), device=device, dtype=torch.bfloat16, generator=g) * 0.02
             m2 = torch.randn((4096, 4096), device=device, dtype=torch.bfloat16, generator=g) * 0.02
+            gemm_ref = (m1 @ m2).clone() if mode == "combined" else None
+            if gemm_ref is not None and not torch.isfinite(gemm_ref).all():
+                res["fail_reason"] = "Non-finite initial combined GEMM reference"
+                q.put(res)
+                return
 
             for _ in range(3):
                 b.copy_(a)
@@ -145,6 +219,7 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
             t0 = time.perf_counter()
             gemm_out = None
             gather_out = None
+            last_chk = float("nan")
             while blocks == 0 or time.perf_counter() < t0 + duration:
                 tb = time.perf_counter()
                 for _ in range(10):
@@ -153,9 +228,25 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
                 dtb = max(1e-6, time.perf_counter() - tb)
                 bws.append((10.0 * 2.0 * numel * 4.0) / (dtb * 1e9))
 
+                ok_copy, chk_val, copy_err = verify_buffer_copy(torch, a, b)
+                if not ok_copy:
+                    res["fail_reason"] = f"{copy_err} at block {blocks + 1}"
+                    q.put(res)
+                    return
+                last_chk = chk_val
+
                 for _ in range(12):
                     idx_seq = (idx_seq * 37 + 13) % n_experts
                     gather_out = bank[idx_seq.view(-1)]
+                if not torch.isfinite(gather_out).all():
+                    res["fail_reason"] = f"Non-finite value in sparse-gather stress at block {blocks + 1}"
+                    q.put(res)
+                    return
+                if not torch.equal(bank[ref_idx.view(-1)], gather_ref):
+                    res["fail_reason"] = f"Silent data corruption in sparse-gather bank at block {blocks + 1}"
+                    q.put(res)
+                    return
+
                 if mode == "combined":
                     tc = time.perf_counter()
                     for _ in range(4):
@@ -163,19 +254,42 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
                     torch.cuda.synchronize(device)
                     dtc = max(1e-6, time.perf_counter() - tc)
                     tflops_arr.append((4.0 * 2.0 * 4096**3) / (dtc * 1e12))
+                    if not torch.isfinite(gemm_out).all():
+                        res["fail_reason"] = f"Non-finite value in combined GEMM at block {blocks + 1}"
+                        q.put(res)
+                        return
+                    if gemm_ref is not None and not torch.equal(gemm_out, gemm_ref):
+                        res["fail_reason"] = f"Silent data corruption in combined GEMM at block {blocks + 1}"
+                        q.put(res)
+                        return
                 else:
                     torch.cuda.synchronize(device)
                 blocks += 1
 
-            chk = float(b[:1048576].sum().item())
-            if not math.isfinite(chk) or not torch.isfinite(gather_out).all():
-                res["fail_reason"] = "Non-finite value detected in memory/sparse-gather stress"
+            gather_chk = compute_tensor_checksum(gather_ref)
+            if not math.isfinite(gather_chk):
+                res["fail_reason"] = "Non-finite sparse-gather checksum"
                 q.put(res)
                 return
-            if mode == "combined" and gemm_out is not None and not torch.isfinite(gemm_out).all():
-                res["fail_reason"] = "Non-finite value detected in combined GEMM"
+            gemm_chk = compute_tensor_checksum(gemm_ref) if gemm_ref is not None else None
+            if gemm_chk is not None and not math.isfinite(gemm_chk):
+                res["fail_reason"] = "Non-finite combined GEMM checksum"
                 q.put(res)
                 return
+
+            golden_verified = False
+            if golden:
+                checks = [("checksum", last_chk), ("gather_checksum", gather_chk)]
+                if gemm_chk is not None:
+                    checks.append(("gemm_checksum", gemm_chk))
+                for key, actual_val in checks:
+                    if key in golden:
+                        ok_g, msg_g = compare_golden_checksum(actual_val, float(golden[key]), label=key)
+                        if not ok_g:
+                            res["fail_reason"] = msg_g
+                            q.put(res)
+                            return
+                        golden_verified = True
 
             bws_s = sorted(bws)
             med_bw = bws_s[len(bws_s) // 2]
@@ -188,9 +302,14 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
                     "blocks": blocks,
                     "median_gb_s": round(med_bw, 1),
                     "iqr_spread_pct": round(spread, 2),
-                    "checksum": round(chk, 3),
+                    "checksum": round(last_chk, 3),
+                    "gather_checksum": round(gather_chk, 4),
+                    "full_buffer_verified": True,
+                    "golden_verified": golden_verified,
                 }
             )
+            if gemm_chk is not None:
+                res["gemm_checksum"] = round(gemm_chk, 4)
             if tflops_arr:
                 tf_s = sorted(tflops_arr)
                 res["median_tflops"] = round(tf_s[len(tf_s) // 2], 2)
@@ -203,7 +322,12 @@ def _gpu_child(dev: int, mode: str, duration: float, q: mp.Queue) -> None:
     q.put(res)
 
 
-def run_stress(gpu_ids: tuple[int, ...], mode: str = "combined", duration: float = 15.0) -> dict[str, Any]:
+def run_stress(
+    gpu_ids: tuple[int, ...],
+    mode: str = "combined",
+    duration: float = 15.0,
+    golden_by_gpu: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
     """Run isolated per-GPU stress workers mapped strictly by PCI BDF."""
     torch = _require_torch()
     if not torch.cuda.is_available():
@@ -219,7 +343,8 @@ def run_stress(gpu_ids: tuple[int, ...], mode: str = "combined", duration: float
 
     try:
         for nvml_idx, torch_idx in pairs:
-            p = ctx.Process(target=_gpu_child, args=(torch_idx, mode, duration, q))
+            g_ref = golden_by_gpu.get(str(nvml_idx)) if golden_by_gpu else None
+            p = ctx.Process(target=_gpu_child, args=(torch_idx, mode, duration, q, g_ref))
             p.start()
             procs.append((nvml_idx, torch_idx, p))
 
@@ -295,7 +420,7 @@ def _diff_hw_counters(
     return delta
 
 
-def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
+def run_bench(gpu_ids: tuple[int, ...] = (), allow_busy: bool = False) -> dict[str, Any]:
     """Measure BF16/FP16-acc32 GEMM TFLOPS, GDDR6X BW, H2D/D2H/BiDir DMA, and P2P BW matrix."""
     torch = _require_torch()
     if not torch.cuda.is_available():
@@ -303,6 +428,19 @@ def run_bench(gpu_ids: tuple[int, ...] = ()) -> dict[str, Any]:
 
     pairs = map_nvml_to_torch_devices(torch, gpu_ids)
     nvml_ids = tuple(n for n, _ in pairs)
+    if not allow_busy:
+        status_rows, _ = query_gpus(gpu_filter=set(nvml_ids), include_apps=True)
+        busy_msgs = []
+        for r in status_rows:
+            apps = r.get("compute_apps") or []
+            if apps:
+                pids = ", ".join(f"{a.get('name', 'proc')}({a.get('pid', '?')})" for a in apps[:3])
+                busy_msgs.append(f"GPU {r['index']}: {pids}")
+        if busy_msgs:
+            raise RuntimeError(
+                "Target GPU(s) are busy; stop active workloads before running `frieza bench` "
+                f"(or pass allow_busy=True to override): {'; '.join(busy_msgs)}"
+            )
     xids_before = read_xid_count()
     cnt_before = _snapshot_hw_counters(nvml_ids)
     out: dict[str, Any] = {
@@ -487,17 +625,31 @@ def check_memory_retry_plateau(
     best_bw_so_far: float,
     replay_delta: int | None = None,
 ) -> tuple[bool, str]:
-    """Detect GDDR6X ECC retry plateau or PCIe replay regression during memory tuning."""
-    if replay_delta is not None and replay_delta > 0:
-        return False, f"PCIe replay counter increased by +{replay_delta}."
+    """Detect GDDR6X ECC retry plateau during memory tuning.
+
+    PCIe replay counter deltas are reported as a separate link warning because
+    pure VRAM copy stress does not exercise the PCIe bus.
+    """
+    warn = (
+        f" (PCIe link warning: replay counter increased by +{replay_delta}; VRAM copy test does not exercise PCIe)"
+        if replay_delta is not None and replay_delta > 0
+        else ""
+    )
     spread_limit = max(4.0, base_spread * 2.5)
     if cur_spread > spread_limit:
-        return False, f"Bandwidth IQR spread {cur_spread:.2f}% exceeds limit {spread_limit:.2f}% (ECC retry jitter)."
+        return False, f"Bandwidth IQR spread {cur_spread:.2f}% exceeds limit {spread_limit:.2f}% (ECC retry jitter).{warn}"
     if best_bw_so_far > 0 and cur_bw < best_bw_so_far * 0.99:
-        return False, f"Bandwidth regressed ({cur_bw:.1f} vs prior best {best_bw_so_far:.1f} GB/s; retry plateau)."
+        return False, f"Bandwidth regressed ({cur_bw:.1f} vs prior best {best_bw_so_far:.1f} GB/s; retry plateau).{warn}"
     if base_bw > 0 and cur_bw < base_bw * 0.98:
-        return False, f"Bandwidth dropped below baseline ({cur_bw:.1f} vs {base_bw:.1f} GB/s)."
-    return True, "OK"
+        return False, f"Bandwidth dropped below baseline ({cur_bw:.1f} vs {base_bw:.1f} GB/s).{warn}"
+    return True, f"OK{warn}"
+
+
+def _step_backoff(passed: list[int]) -> int:
+    """Return a conservative 1-step safety backoff from an ordered list of passing offsets."""
+    if len(passed) >= 2:
+        return passed[-2]
+    return 0
 
 
 def run_tune(
@@ -513,8 +665,8 @@ def run_tune(
 
     if duration_per_step <= 0:
         raise ValueError("duration_per_step must be > 0.")
-    mem_steps = [1200, 1500, 1700] if p0_active else [1700, 2000, 2200]
-    gpc_steps = [90, 120, 150]
+    mem_steps = [800, 1000, 1200, 1500, 1700] if p0_active else [1300, 1500, 1700, 2000, 2200]
+    gpc_steps = [60, 90, 120, 150]
     target_pstate = NVML_PSTATE_0 if p0_active else NVML_PSTATE_2
     if dry_run:
         return {
@@ -578,17 +730,37 @@ def run_tune(
             orig_offsets[g] = (go or 0, mo or 0)
             best_gpc = 0
             best_mem = 0
+            gpc_passed: list[int] = []
+            mem_passed: list[int] = []
             history: list[dict[str, Any]] = []
             try:
-                # Lock cap at 1950 before sweeping GPC offsets
+                # Lock cap at 1950 before capturing stock compute golden and sweeping GPC offsets.
                 subprocess.run(["nvidia-smi", "-i", str(g), "-lgc", "210,1950"], check=True, stdout=subprocess.DEVNULL)
+                nvml.set_offsets(g, 0, 0, pstate=target_pstate)
+                base_comp = run_stress((g,), mode="compute", duration=duration_per_step)
+                base_comp_data = base_comp["gpus"].get(str(g)) or {}
+                history.append({"stage": "gpc_base", "offset_mhz": 0, "ok": base_comp["ok"], "data": base_comp_data})
+                if not base_comp["ok"]:
+                    continue
+                comp_golden: dict[str, dict[str, float]] = {}
+                if "checksum" in base_comp_data:
+                    g_entry = {"checksum": float(base_comp_data["checksum"])}
+                    if "att_checksum" in base_comp_data:
+                        g_entry["att_checksum"] = float(base_comp_data["att_checksum"])
+                    comp_golden[str(g)] = g_entry
                 for goff in gpc_steps:
                     nvml.set_offsets(g, goff, 0, pstate=target_pstate)
-                    st = run_stress((g,), mode="compute", duration=duration_per_step)
+                    st = run_stress(
+                        (g,),
+                        mode="compute",
+                        duration=duration_per_step,
+                        golden_by_gpu=comp_golden or None,
+                    )
                     ok = st["ok"]
                     history.append({"stage": "gpc", "offset_mhz": goff, "ok": ok, "data": st["gpus"].get(str(g))})
                     if ok:
                         best_gpc = goff
+                        gpc_passed.append(goff)
                     else:
                         break
                 nvml.set_offsets(g, best_gpc, 0, pstate=target_pstate)
@@ -597,13 +769,24 @@ def run_tune(
                 base_bw = float(base_data.get("median_gb_s") or 0.0)
                 base_spread = float(base_data.get("iqr_spread_pct") or 0.0)
                 best_bw = base_bw
+                mem_golden: dict[str, dict[str, float]] = {}
+                if "checksum" in base_data:
+                    m_entry = {"checksum": float(base_data["checksum"])}
+                    if "gather_checksum" in base_data:
+                        m_entry["gather_checksum"] = float(base_data["gather_checksum"])
+                    mem_golden[str(g)] = m_entry
                 history.append({"stage": "mem_base", "offset_mhz": 0, "ok": base_st["ok"], "data": base_data})
                 if not base_st["ok"]:
                     continue
                 for moff in mem_steps:
                     rep0 = nvml.read_pcie_replay_counter(g)
                     nvml.set_offsets(g, best_gpc, moff, pstate=target_pstate)
-                    st = run_stress((g,), mode="memory", duration=duration_per_step)
+                    st = run_stress(
+                        (g,),
+                        mode="memory",
+                        duration=duration_per_step,
+                        golden_by_gpu=mem_golden or None,
+                    )
                     rep1 = nvml.read_pcie_replay_counter(g)
                     rep_d = (rep1 - rep0) if (rep0 is not None and rep1 is not None) else None
                     gdata = st["gpus"].get(str(g)) or {}
@@ -624,11 +807,16 @@ def run_tune(
                         "pcie_replay_delta": rep_d,
                         "data": gdata,
                     }
-                    if reason:
+                    if rep_d is not None and rep_d > 0:
+                        entry["pcie_link_warning"] = (
+                            f"PCIe replay counter increased by +{rep_d} during VRAM copy test (not treated as VRAM instability)."
+                        )
+                    if reason and not ok:
                         entry["reject_reason"] = reason
                     history.append(entry)
                     if ok:
                         best_mem = moff
+                        mem_passed.append(moff)
                     else:
                         break
             finally:
@@ -641,11 +829,17 @@ def run_tune(
                 if og == 0:
                     subprocess.run(["nvidia-smi", "-i", str(g), "-rgc"], check=False, stdout=subprocess.DEVNULL)
             rmeta = meta_by_idx.get(g) or {}
+            rec_gpc = _step_backoff(gpc_passed)
+            rec_mem = _step_backoff(mem_passed)
             report["gpus"][str(g)] = {
                 "name": rmeta.get("name", ""),
                 "pci_bus_id": rmeta.get("pci_bus_id", ""),
-                "best_gpc_mhz": best_gpc,
-                "best_mem_mhz": best_mem,
+                "max_passed_gpc_mhz": best_gpc,
+                "max_passed_mem_mhz": best_mem,
+                "recommended_gpc_mhz": rec_gpc,
+                "recommended_mem_mhz": rec_mem,
+                "best_gpc_mhz": rec_gpc,
+                "best_mem_mhz": rec_mem,
                 "history": history,
             }
     finally:

@@ -42,15 +42,35 @@ def patch_sglang(sglang_dir: Path, revert: bool = False, dry_run: bool = False) 
                 "refusing destructive revert that would break imports."
             )
         if dry_run:
-            return {"status": "would_revert", "target": str(ps_path), "backup": str(bak_path), "dry_run": True}
-        if bak_path.exists():
+            return {
+                "status": "would_revert",
+                "target": str(ps_path),
+                "backup": str(bak_path),
+                "was_patched": was_patched,
+                "dry_run": True,
+            }
+        removed_bak = False
+        if was_patched:
             shutil.copy2(bak_path, ps_path)
             bak_path.unlink()
+            removed_bak = True
+        elif bak_path.exists():
+            # Target no longer contains Frieza markers (e.g. upgraded via pip); clean stale backup only.
+            bak_path.unlink()
+            removed_bak = True
+        removed_mods = False
         for f in MODULES:
             p = comm_dir / f
             if p.exists():
                 p.unlink()
-        return {"status": "reverted", "target": str(ps_path)}
+                removed_mods = True
+        if was_patched:
+            status = "reverted"
+        elif removed_bak or removed_mods:
+            status = "cleaned_stale_backup"
+        else:
+            status = "not_patched"
+        return {"status": status, "target": str(ps_path), "removed_backup": removed_bak}
 
     if was_patched:
         if not bak_path.exists():

@@ -36,6 +36,53 @@ constexpr int MAXB = 64;
 constexpr int MAX_CHUNKS = 8;
 constexpr int MAXF = 64;  // max per-rank flag slots in CE paths (up to 7 steps * 8 chunks = 56)
 
+#define FRIEZA_CUDA_CHECK(expr)                                                 \
+  do {                                                                          \
+    cudaError_t _frz_err = (expr);                                              \
+    TORCH_CHECK(_frz_err == cudaSuccess, #expr " failed: ",                     \
+                cudaGetErrorString(_frz_err));                                  \
+  } while (0)
+
+#define FRIEZA_CUDA_CHECK_LAST(label)                                           \
+  do {                                                                          \
+    cudaError_t _frz_err = cudaGetLastError();                                  \
+    TORCH_CHECK(_frz_err == cudaSuccess, label " launch failed: ",              \
+                cudaGetErrorString(_frz_err));                                  \
+  } while (0)
+
+#ifdef FRIEZA_TEST_JITTER
+__device__ __forceinline__ unsigned frieza_jitter_hash(
+    int rank, int blk, unsigned seq, int site) {
+  unsigned h = (unsigned)rank * 0x9e3779b9u
+             ^ (unsigned)blk * 0x85ebca6bu
+             ^ (unsigned)(threadIdx.x >> 5) * 0xc2b2ae35u
+             ^ seq * 0x27d4eb2fu
+             ^ (unsigned)site * 0x165667b1u;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  h *= 0x846ca68bu;
+  h ^= h >> 16;
+  return h;
+}
+
+__device__ __forceinline__ void frieza_jitter_spin(
+    int rank, int blk, unsigned seq, int site) {
+  unsigned h = frieza_jitter_hash(rank, blk, seq, site);
+  unsigned ns = (h & 31u) == 0u ? (1024u + (h & 4095u)) : (h & 1023u);
+  if (ns == 0u) return;
+#if __CUDA_ARCH__ >= 700
+  __nanosleep(ns);
+#else
+  long long target = clock64() + (long long)ns;
+  while (clock64() < target) {}
+#endif
+}
+#define FRIEZA_JITTER_SPIN(rank, blk, seq, site) frieza_jitter_spin((rank), (blk), (seq), (site))
+#else
+#define FRIEZA_JITTER_SPIN(rank, blk, seq, site) ((void)0)
+#endif
+
 __device__ __forceinline__ void st_rel_sys_u32(unsigned* p, unsigned v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 }
@@ -165,11 +212,14 @@ __global__ void pcie_ar_sm_kernel(
   const uint4* d = reinterpret_cast<const uint4*>(inp);
   uint4* o = reinterpret_cast<uint4*>(outp);
 
+  FRIEZA_JITTER_SPIN(rank, b, my, 1);
   for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     my_slot[i] = d[i];
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 2);
   __syncthreads();
   if (threadIdx.x == 0) {
+    FRIEZA_JITTER_SPIN(rank, b, my, 2);
     st_rel_sys_u32(h_flags + (rank * MAXB + b) * 32, my);
     for (int p = 0; p < world_size; ++p) {
       if (p != rank) {
@@ -178,6 +228,7 @@ __global__ void pcie_ar_sm_kernel(
     }
   }
   __syncthreads();
+  FRIEZA_JITTER_SPIN(rank, b, my, 3);
 
   const uint4* slots[MAXW];
   #pragma unroll
@@ -197,6 +248,7 @@ __global__ void pcie_ar_sm_kernel(
     }
     o[i] = acc.pack();
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 4);
 }
 
 // =========================================================================
@@ -225,13 +277,16 @@ __global__ void pcie_ag_sm_kernel(
   uint4* o = reinterpret_cast<uint4*>(outp);
   uint4* o_self = o + (int64_t)rank * nvec;
 
+  FRIEZA_JITTER_SPIN(rank, b, my, 1);
   for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     uint4 v = d[i];
     my_slot[i] = v;
     o_self[i] = v;
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 2);
   __syncthreads();
   if (threadIdx.x == 0) {
+    FRIEZA_JITTER_SPIN(rank, b, my, 2);
     st_rel_sys_u32(h_flags + (rank * MAXB + b) * 32, my);
     for (int p = 0; p < world_size; ++p) {
       if (p != rank) {
@@ -240,6 +295,7 @@ __global__ void pcie_ag_sm_kernel(
     }
   }
   __syncthreads();
+  FRIEZA_JITTER_SPIN(rank, b, my, 3);
 
   for (int step = 1; step < world_size; ++step) {
     int p = (rank + step) % world_size;
@@ -249,17 +305,20 @@ __global__ void pcie_ag_sm_kernel(
       dst_p[i] = ld_vol_v4(src_p + i);
     }
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 4);
 }
 
 // =========================================================================
 // 3. Copy-Engine Sync & Reduction Helper Kernels
 // =========================================================================
 __global__ void pcie_ce_set_flag_kernel(unsigned* flag, unsigned val) {
+  FRIEZA_JITTER_SPIN((int)(((uintptr_t)flag >> 7) & 0x3fu), 0, val, 2);
   st_rel_sys_u32(flag, val);
 }
 
 __global__ void pcie_ce_wait_flag_kernel(const unsigned* flag, unsigned val) {
   while (ld_acq_sys_u32(flag) - val > 0x7fffffffu) {}
+  FRIEZA_JITTER_SPIN((int)(((uintptr_t)flag >> 7) & 0x3fu), 0, val, 3);
 }
 
 // Strict rank-ordered 2-way FP32 sum in VRAM (used by TP2 CE AllReduce)
@@ -321,14 +380,36 @@ void init_pce_state(int dev) {
   TORCH_CHECK(dev >= 0 && dev < 16, "PCIeCE device index out of range: ", dev);
   if (g_pce[dev].dev == dev && g_pce[dev].s_d2h != nullptr) return;
   c10::cuda::CUDAGuard guard(dev);
+  PCIeCEState& st = g_pce[dev];
   int lo_p = 0, hi_p = 0;
-  cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
-  cudaStreamCreateWithPriority(&g_pce[dev].s_d2h, cudaStreamNonBlocking, hi_p);
-  cudaStreamCreateWithPriority(&g_pce[dev].s_h2d, cudaStreamNonBlocking, lo_p);
-  cudaEventCreateWithFlags(&g_pce[dev].ev_s1, cudaEventDisableTiming);
-  cudaEventCreateWithFlags(&g_pce[dev].ev_d2h, cudaEventDisableTiming);
-  cudaEventCreateWithFlags(&g_pce[dev].ev_h2d, cudaEventDisableTiming);
-  g_pce[dev].dev = dev;
+  FRIEZA_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p));
+  auto cleanup = [&]() {
+    if (st.ev_h2d) { cudaEventDestroy(st.ev_h2d); st.ev_h2d = nullptr; }
+    if (st.ev_d2h) { cudaEventDestroy(st.ev_d2h); st.ev_d2h = nullptr; }
+    if (st.ev_s1)  { cudaEventDestroy(st.ev_s1);  st.ev_s1 = nullptr; }
+    if (st.s_h2d)  { cudaStreamDestroy(st.s_h2d); st.s_h2d = nullptr; }
+    if (st.s_d2h)  { cudaStreamDestroy(st.s_d2h); st.s_d2h = nullptr; }
+    st.dev = -1;
+  };
+  cudaError_t e;
+  if ((e = cudaStreamCreateWithPriority(&st.s_d2h, cudaStreamNonBlocking, hi_p)) != cudaSuccess ||
+      (e = cudaStreamCreateWithPriority(&st.s_h2d, cudaStreamNonBlocking, lo_p)) != cudaSuccess ||
+      (e = cudaEventCreateWithFlags(&st.ev_s1, cudaEventDisableTiming)) != cudaSuccess ||
+      (e = cudaEventCreateWithFlags(&st.ev_d2h, cudaEventDisableTiming)) != cudaSuccess ||
+      (e = cudaEventCreateWithFlags(&st.ev_h2d, cudaEventDisableTiming)) != cudaSuccess) {
+    cleanup();
+    TORCH_CHECK(false, "init_pce_state failed: ", cudaGetErrorString(e));
+  }
+  st.dev = dev;
+}
+
+static inline void check_pcie_dtype(const torch::Tensor& inp, const torch::Tensor& out) {
+  auto dt = inp.scalar_type();
+  TORCH_CHECK(dt == torch::kBFloat16 || dt == torch::kFloat16 || dt == torch::kFloat32,
+              "pcie_comm unsupported dtype");
+  TORCH_CHECK(out.scalar_type() == dt && inp.is_cuda() && out.is_cuda() &&
+              inp.is_contiguous() && out.is_contiguous(),
+              "pcie_comm expects contiguous CUDA tensors with matching dtypes");
 }
 
 // =========================================================================
@@ -338,7 +419,15 @@ void run_pcie_ar_sm(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
                     int64_t cap, int64_t rank, int64_t world_size,
                     torch::Tensor seq, int64_t blocks) {
   int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  check_pcie_dtype(inp, out);
+  TORCH_CHECK(world_size >= 2 && world_size <= MAXW, "pcie_ar_sm world_size out of range: ", world_size);
+  TORCH_CHECK(rank >= 0 && rank < world_size, "pcie_ar_sm rank out of range: ", rank);
+  TORCH_CHECK(blocks >= 1 && blocks <= MAXB, "pcie_ar_sm blocks out of range [1, ", MAXB, "]: ", blocks);
+  TORCH_CHECK(seq.is_cuda() && seq.scalar_type() == torch::kInt32 && seq.numel() >= blocks,
+              "pcie_ar_sm seq tensor too small for blocks=", blocks);
   TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "pcie_ar_sm overflow prevented: ", nbytes);
+  TORCH_CHECK(out.numel() * (int64_t)out.element_size() >= nbytes, "pcie_ar_sm out buffer too small");
+  TORCH_CHECK(host_ptr != 0, "pcie_ar_sm host pointer is null (communicator closed?)");
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -354,13 +443,22 @@ void run_pcie_ar_sm(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
     pcie_ar_sm_kernel<float><<<blocks, 256, 0, s>>>(
         inp.data_ptr<float>(), out.data_ptr<float>(),
         inp.numel(), (char*)host_ptr, cap, (int)rank, (int)world_size, sp);
+  FRIEZA_CUDA_CHECK_LAST("pcie_ar_sm_kernel");
 }
 
 void run_pcie_ag_sm(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
                     int64_t cap, int64_t rank, int64_t world_size,
                     torch::Tensor seq, int64_t blocks) {
   int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  check_pcie_dtype(inp, out);
+  TORCH_CHECK(world_size >= 2 && world_size <= MAXW, "pcie_ag_sm world_size out of range: ", world_size);
+  TORCH_CHECK(rank >= 0 && rank < world_size, "pcie_ag_sm rank out of range: ", rank);
+  TORCH_CHECK(blocks >= 1 && blocks <= MAXB, "pcie_ag_sm blocks out of range [1, ", MAXB, "]: ", blocks);
+  TORCH_CHECK(seq.is_cuda() && seq.scalar_type() == torch::kInt32 && seq.numel() >= blocks,
+              "pcie_ag_sm seq tensor too small for blocks=", blocks);
   TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "pcie_ag_sm overflow prevented: ", nbytes);
+  TORCH_CHECK(out.numel() * (int64_t)out.element_size() >= world_size * nbytes, "pcie_ag_sm out buffer too small");
+  TORCH_CHECK(host_ptr != 0, "pcie_ag_sm host pointer is null (communicator closed?)");
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -376,6 +474,7 @@ void run_pcie_ag_sm(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
     pcie_ag_sm_kernel<float><<<blocks, 256, 0, s>>>(
         inp.data_ptr<float>(), out.data_ptr<float>(),
         inp.numel(), (char*)host_ptr, cap, (int)rank, (int)world_size, sp);
+  FRIEZA_CUDA_CHECK_LAST("pcie_ag_sm_kernel");
 }
 
 void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
@@ -385,17 +484,52 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
                     int64_t my_seq, int64_t num_chunks) {
   int dev = inp.device().index();
   int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  const int rank = (int)rank_i;
+  const int W = (int)world_size_i;
+  check_pcie_dtype(inp, out);
+  TORCH_CHECK(W >= 2 && W <= MAXW, "pcie_ar_ce world_size out of range: ", W);
+  TORCH_CHECK(rank >= 0 && rank < W, "pcie_ar_ce rank out of range: ", rank);
   TORCH_CHECK(nbytes > 0 && nbytes <= cap_rs && (nbytes % 16 == 0), "pcie_ar_ce overflow prevented: ", nbytes);
+  TORCH_CHECK(out.numel() * (int64_t)out.element_size() >= nbytes, "pcie_ar_ce out buffer too small");
+  TORCH_CHECK(rem_buf.is_cuda() && rem_buf.is_contiguous(), "pcie_ar_ce rem_buf must be contiguous CUDA tensor");
+  TORCH_CHECK(host_rs_ptr != 0, "pcie_ar_ce host_rs pointer is null (communicator closed?)");
+
+  const int64_t rem_bytes = rem_buf.numel() * (int64_t)rem_buf.element_size();
+  if (W == 2) {
+    TORCH_CHECK(rem_bytes >= nbytes, "pcie_ar_ce rem_buf too small for TP2: ", rem_bytes, " < ", nbytes);
+  } else {
+    TORCH_CHECK(host_ag_ptr != 0, "pcie_ar_ce host_ag pointer is null (communicator closed?)");
+  }
+
+  // Compute shard layout upfront so cap_ag and rem_buf are verified before any CUDA work.
+  int64_t s_vec_off[MAXW], s_vec_len[MAXW];
+  int64_t s_off[MAXW], s_len[MAXW];
+  const int64_t nvec = nbytes >> 4;
+  if (W >= 3) {
+    int64_t base_v = nvec / W, rem_v = nvec % W;
+    int64_t cur_v = 0;
+    for (int k = 0; k < W; ++k) {
+      int64_t lv = base_v + (k < rem_v ? 1 : 0);
+      s_vec_off[k] = cur_v;
+      s_vec_len[k] = lv;
+      s_off[k] = cur_v * 16;
+      s_len[k] = lv * 16;
+      TORCH_CHECK(s_len[k] <= cap_ag,
+                  "pcie_ar_ce shard exceeds cap_ag: shard=", k, " len=", s_len[k], " > cap_ag=", cap_ag);
+      cur_v += lv;
+    }
+    int64_t need_rem = (int64_t)(W - 1) * s_len[rank];
+    TORCH_CHECK(rem_bytes >= need_rem,
+                "pcie_ar_ce rem_buf too small: ", rem_bytes, " < ", need_rem);
+  }
+
   init_pce_state(dev);
   PCIeCEState& st = g_pce[dev];
   c10::cuda::CUDAGuard guard(dev);
   auto ms = c10::cuda::getCurrentCUDAStream(dev).stream();
 
-  const int rank = (int)rank_i;
-  const int W = (int)world_size_i;
   const unsigned my = (unsigned)my_seq;
   const int par = (int)(my & 1u);
-  const int64_t nvec = nbytes >> 4;
   const char* src = (const char*)inp.data_ptr();
   char* dst = (char*)out.data_ptr();
   char* rem = (char*)rem_buf.data_ptr();
@@ -410,9 +544,9 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
     char* h_mine = h_rs + rs_base + ((int64_t)rank * 2 + par) * cap_rs;
     char* h_peer = h_rs + rs_base + ((int64_t)peer * 2 + par) * cap_rs;
 
-    cudaEventRecord(st.ev_s1, ms);
-    cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
-    cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
+    FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_s1, ms));
+    FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0));
+    FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0));
 
     int P = max(1, min((int)num_chunks, MAX_CHUNKS));
     int64_t cbytes = ((nbytes / P) + 15) & ~15LL;
@@ -420,16 +554,18 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
       int64_t off = c * cbytes;
       int64_t len = (c == P - 1) ? (nbytes - off) : min(cbytes, nbytes - off);
       if (len <= 0) break;
-      cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, st.s_d2h);
+      FRIEZA_CUDA_CHECK(cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, st.s_d2h));
       pcie_ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(rs_flags + (rank * MAXF + c) * 32, my);
+      FRIEZA_CUDA_CHECK_LAST("pcie_ce_set_flag_kernel");
       pcie_ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(rs_flags + (peer * MAXF + c) * 32, my);
-      cudaMemcpyAsync(rem + off, h_peer + off, len, cudaMemcpyHostToDevice, st.s_h2d);
+      FRIEZA_CUDA_CHECK_LAST("pcie_ce_wait_flag_kernel");
+      FRIEZA_CUDA_CHECK(cudaMemcpyAsync(rem + off, h_peer + off, len, cudaMemcpyHostToDevice, st.s_h2d));
     }
 
-    cudaEventRecord(st.ev_d2h, st.s_d2h);
-    cudaEventRecord(st.ev_h2d, st.s_h2d);
-    cudaStreamWaitEvent(ms, st.ev_h2d, 0);
-    cudaStreamWaitEvent(ms, st.ev_d2h, 0);
+    FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_d2h, st.s_d2h));
+    FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_h2d, st.s_h2d));
+    FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(ms, st.ev_h2d, 0));
+    FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(ms, st.ev_d2h, 0));
 
     const uint4* rem_v4 = reinterpret_cast<const uint4*>(rem);
     if (inp.scalar_type() == torch::kBFloat16)
@@ -441,23 +577,11 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
     else
       pcie_add2_kernel<float><<<64, 256, 0, ms>>>(
           (const float*)src, rem_v4, (float*)dst, nvec, rank);
+    FRIEZA_CUDA_CHECK_LAST("pcie_add2_kernel");
     return;
   }
 
   // --- General W >= 3 (TP4 / TP8): 2-Stage Chunk-Pipelined RS + AG Full-Duplex CE-DMA ---
-  int64_t s_vec_off[MAXW], s_vec_len[MAXW];
-  int64_t s_off[MAXW], s_len[MAXW];
-  int64_t base_v = nvec / W, rem_v = nvec % W;
-  int64_t cur_v = 0;
-  for (int k = 0; k < W; ++k) {
-    int64_t lv = base_v + (k < rem_v ? 1 : 0);
-    s_vec_off[k] = cur_v;
-    s_vec_len[k] = lv;
-    s_off[k] = cur_v * 16;
-    s_len[k] = lv * 16;
-    cur_v += lv;
-  }
-
   // Per-peer stride inside rem_buf (16-byte aligned)
   int64_t my_shard_vec = s_vec_len[rank];
   int64_t peer_stride_bytes = s_len[rank];
@@ -465,9 +589,9 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
   // Stage 1: Reduce-Scatter (each rank sends its (W-1) non-owned shards in rotated order,
   // and simultaneously receives the (W-1) peer copies of its own shard `rank`).
   int C = max(1, min((int)num_chunks, MAXF / max(1, W - 1)));
-  cudaEventRecord(st.ev_s1, ms);
-  cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
-  cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_s1, ms));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0));
 
   char* h_rs_mine = h_rs + rs_base + ((int64_t)rank * 2 + par) * cap_rs;
   for (int step = 1; step < W; ++step) {
@@ -490,25 +614,27 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
       int64_t doff = c * d_cb;
       int64_t dlen = (c == C - 1) ? (d_tot - doff) : min(d_cb, d_tot - doff);
       if (dlen > 0) {
-        cudaMemcpyAsync(h_rs_mine + d_base + doff, src + d_base + doff, dlen,
-                        cudaMemcpyDeviceToHost, st.s_d2h);
+        FRIEZA_CUDA_CHECK(cudaMemcpyAsync(h_rs_mine + d_base + doff, src + d_base + doff, dlen,
+                                          cudaMemcpyDeviceToHost, st.s_d2h));
       }
       pcie_ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(rs_flags + (rank * MAXF + fidx) * 32, my);
+      FRIEZA_CUDA_CHECK_LAST("pcie_ce_set_flag_kernel");
 
       pcie_ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(rs_flags + (src_peer * MAXF + fidx) * 32, my);
+      FRIEZA_CUDA_CHECK_LAST("pcie_ce_wait_flag_kernel");
       int64_t roff = c * r_cb;
       int64_t rlen = (c == C - 1) ? (r_tot - roff) : min(r_cb, r_tot - roff);
       if (rlen > 0) {
-        cudaMemcpyAsync(rem_slot + roff, h_rs_src + r_base + roff, rlen,
-                        cudaMemcpyHostToDevice, st.s_h2d);
+        FRIEZA_CUDA_CHECK(cudaMemcpyAsync(rem_slot + roff, h_rs_src + r_base + roff, rlen,
+                                          cudaMemcpyHostToDevice, st.s_h2d));
       }
     }
   }
 
-  cudaEventRecord(st.ev_d2h, st.s_d2h);
-  cudaEventRecord(st.ev_h2d, st.s_h2d);
-  cudaStreamWaitEvent(ms, st.ev_h2d, 0);
-  cudaStreamWaitEvent(ms, st.ev_d2h, 0);
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_d2h, st.s_d2h));
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_h2d, st.s_h2d));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(ms, st.ev_h2d, 0));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(ms, st.ev_d2h, 0));
 
   // Reduce owned shard in strict FP32 rank order 0..W-1 -> write directly to out[s_off[rank]]
   const uint4* my_shard_v4  = reinterpret_cast<const uint4*>(src + s_off[rank]);
@@ -524,6 +650,7 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
     else
       pcie_reduce_shard_kernel<float><<<64, 256, 0, ms>>>(
           my_shard_v4, rem_v4, out_shard_v4, my_shard_vec, my_shard_vec, rank, W);
+    FRIEZA_CUDA_CHECK_LAST("pcie_reduce_shard_kernel");
   }
 
   // Stage 2: AllGather reduced shards (D2H our reduced shard + H2D peers' reduced shards into out)
@@ -533,9 +660,9 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
   char* h_ag_mine = h_ag + ag_base + ((int64_t)rank * 2 + par) * cap_ag;
 
   int C2 = max(1, min((int)num_chunks, MAX_CHUNKS));
-  cudaEventRecord(st.ev_s1, ms);
-  cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
-  cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_s1, ms));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0));
 
   int64_t my_len = s_len[rank];
   int64_t my_cb  = ((my_len / C2) + 15) & ~15LL;
@@ -543,30 +670,32 @@ void run_pcie_ar_ce(torch::Tensor inp, torch::Tensor out, torch::Tensor rem_buf,
     int64_t off = c * my_cb;
     int64_t len = (c == C2 - 1) ? (my_len - off) : min(my_cb, my_len - off);
     if (len > 0) {
-      cudaMemcpyAsync(h_ag_mine + off, dst + s_off[rank] + off, len,
-                      cudaMemcpyDeviceToHost, st.s_d2h);
+      FRIEZA_CUDA_CHECK(cudaMemcpyAsync(h_ag_mine + off, dst + s_off[rank] + off, len,
+                                        cudaMemcpyDeviceToHost, st.s_d2h));
     }
     pcie_ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(ag_flags + (rank * MAXF + c) * 32, my);
+    FRIEZA_CUDA_CHECK_LAST("pcie_ce_set_flag_kernel");
 
     for (int step = 1; step < W; ++step) {
       int p = (rank + step) % W;
       pcie_ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(ag_flags + (p * MAXF + c) * 32, my);
+      FRIEZA_CUDA_CHECK_LAST("pcie_ce_wait_flag_kernel");
       int64_t plen = s_len[p];
       int64_t pcb  = ((plen / C2) + 15) & ~15LL;
       int64_t poff = c * pcb;
       int64_t clen = (c == C2 - 1) ? (plen - poff) : min(pcb, plen - poff);
       if (clen > 0) {
         char* h_ag_p = h_ag + ag_base + ((int64_t)p * 2 + par) * cap_ag;
-        cudaMemcpyAsync(dst + s_off[p] + poff, h_ag_p + poff, clen,
-                        cudaMemcpyHostToDevice, st.s_h2d);
+        FRIEZA_CUDA_CHECK(cudaMemcpyAsync(dst + s_off[p] + poff, h_ag_p + poff, clen,
+                                          cudaMemcpyHostToDevice, st.s_h2d));
       }
     }
   }
 
-  cudaEventRecord(st.ev_d2h, st.s_d2h);
-  cudaEventRecord(st.ev_h2d, st.s_h2d);
-  cudaStreamWaitEvent(ms, st.ev_h2d, 0);
-  cudaStreamWaitEvent(ms, st.ev_d2h, 0);
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_d2h, st.s_d2h));
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_h2d, st.s_h2d));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(ms, st.ev_h2d, 0));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(ms, st.ev_d2h, 0));
 }
 
 void run_pcie_ag_ce(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
@@ -574,30 +703,41 @@ void run_pcie_ag_ce(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
                     int64_t my_seq, int64_t num_chunks) {
   int dev = inp.device().index();
   int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  const int rank = (int)rank_i;
+  const int W = (int)world_size_i;
+  check_pcie_dtype(inp, out);
+  TORCH_CHECK(W >= 2 && W <= MAXW, "pcie_ag_ce world_size out of range: ", W);
+  TORCH_CHECK(rank >= 0 && rank < W, "pcie_ag_ce rank out of range: ", rank);
   TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "pcie_ag_ce overflow prevented: ", nbytes);
+  TORCH_CHECK(out.numel() * (int64_t)out.element_size() >= (int64_t)W * nbytes, "pcie_ag_ce out buffer too small");
+  TORCH_CHECK(host_ptr != 0, "pcie_ag_ce host pointer is null (communicator closed?)");
+  const char* src = (const char*)inp.data_ptr();
+  char* dst = (char*)out.data_ptr();
+  const uintptr_t src_lo = reinterpret_cast<uintptr_t>(src);
+  const uintptr_t src_hi = src_lo + (size_t)nbytes;
+  const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst);
+  const uintptr_t dst_hi = dst_lo + (size_t)W * (size_t)nbytes;
+  TORCH_CHECK(src_hi <= dst_lo || dst_hi <= src_lo,
+              "pcie_ag_ce input and output tensors must not overlap");
   init_pce_state(dev);
   PCIeCEState& st = g_pce[dev];
   c10::cuda::CUDAGuard guard(dev);
   auto ms = c10::cuda::getCurrentCUDAStream(dev).stream();
 
-  const int rank = (int)rank_i;
-  const int W = (int)world_size_i;
   const unsigned my = (unsigned)my_seq;
   const int par = (int)(my & 1u);
-  const char* src = (const char*)inp.data_ptr();
-  char* dst = (char*)out.data_ptr();
 
   char* host = (char*)host_ptr;
   unsigned* flags = reinterpret_cast<unsigned*>(host);
   const int64_t h_base = (int64_t)W * MAXF * 128;
   char* h_mine = host + h_base + ((int64_t)rank * 2 + par) * cap;
 
-  cudaEventRecord(st.ev_s1, ms);
-  cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0);
-  cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0);
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_s1, ms));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(st.s_d2h, st.ev_s1, 0));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(st.s_h2d, st.ev_s1, 0));
 
   // Local VRAM copy runs concurrently on ms
-  cudaMemcpyAsync(dst + (int64_t)rank * nbytes, src, nbytes, cudaMemcpyDeviceToDevice, ms);
+  FRIEZA_CUDA_CHECK(cudaMemcpyAsync(dst + (int64_t)rank * nbytes, src, nbytes, cudaMemcpyDeviceToDevice, ms));
 
   int P = max(1, min((int)num_chunks, MAX_CHUNKS));
   int64_t cbytes = ((nbytes / P) + 15) & ~15LL;
@@ -605,22 +745,24 @@ void run_pcie_ag_ce(torch::Tensor inp, torch::Tensor out, int64_t host_ptr,
     int64_t off = c * cbytes;
     int64_t len = (c == P - 1) ? (nbytes - off) : min(cbytes, nbytes - off);
     if (len <= 0) break;
-    cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, st.s_d2h);
+    FRIEZA_CUDA_CHECK(cudaMemcpyAsync(h_mine + off, src + off, len, cudaMemcpyDeviceToHost, st.s_d2h));
     pcie_ce_set_flag_kernel<<<1, 1, 0, st.s_d2h>>>(flags + (rank * MAXF + c) * 32, my);
+    FRIEZA_CUDA_CHECK_LAST("pcie_ce_set_flag_kernel");
 
     for (int step = 1; step < W; ++step) {
       int p = (rank + step) % W;
       pcie_ce_wait_flag_kernel<<<1, 1, 0, st.s_h2d>>>(flags + (p * MAXF + c) * 32, my);
+      FRIEZA_CUDA_CHECK_LAST("pcie_ce_wait_flag_kernel");
       char* h_p = host + h_base + ((int64_t)p * 2 + par) * cap;
-      cudaMemcpyAsync(dst + (int64_t)p * nbytes + off, h_p + off, len,
-                      cudaMemcpyHostToDevice, st.s_h2d);
+      FRIEZA_CUDA_CHECK(cudaMemcpyAsync(dst + (int64_t)p * nbytes + off, h_p + off, len,
+                                        cudaMemcpyHostToDevice, st.s_h2d));
     }
   }
 
-  cudaEventRecord(st.ev_d2h, st.s_d2h);
-  cudaEventRecord(st.ev_h2d, st.s_h2d);
-  cudaStreamWaitEvent(ms, st.ev_h2d, 0);
-  cudaStreamWaitEvent(ms, st.ev_d2h, 0);
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_d2h, st.s_d2h));
+  FRIEZA_CUDA_CHECK(cudaEventRecord(st.ev_h2d, st.s_h2d));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(ms, st.ev_h2d, 0));
+  FRIEZA_CUDA_CHECK(cudaStreamWaitEvent(ms, st.ev_d2h, 0));
 }
 """
 
@@ -634,14 +776,28 @@ void run_pcie_ag_ce(torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int
 """
 
 _MOD = None
+_MOD_JITTER = None
+MAX_BLOCKS = 64
+
+
+def _clamp_blocks(raw: int, name: str, max_blocks: int = MAX_BLOCKS, rank: int = 0) -> int:
+    val = int(raw)
+    clamped = max(1, min(val, max_blocks))
+    if clamped != val and rank == 0:
+        print(f"[frieza] Clamping {name}={val} to [1, {max_blocks}] -> {clamped}", flush=True)
+    return clamped
 
 
 def _ext(clear_lock: bool = False, tag: str = ""):
-    global _MOD
-    if _MOD is None:
+    global _MOD, _MOD_JITTER
+    jitter = os.environ.get("FRIEZA_TEST_JITTER", "0") == "1"
+    cached = _MOD_JITTER if jitter else _MOD
+    if cached is None:
         maj, min_ = torch.cuda.get_device_capability()
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{maj}.{min_}"
         bdir = os.environ.get("PCIECE_BUILD_DIR", os.path.expanduser("~/.cache/frieza_pcie_ce_v2_build"))
+        if jitter:
+            bdir = f"{bdir}_jitter"
         if tag:
             bdir = f"{bdir}_{tag}"
         os.makedirs(bdir, exist_ok=True)
@@ -650,8 +806,10 @@ def _ext(clear_lock: bool = False, tag: str = ""):
                 os.remove(os.path.join(bdir, "lock"))
             except OSError:
                 pass
-        _MOD = load_inline(
-            name="pcie_ce_ext_v2",
+        ext_name = "pcie_ce_ext_v2_jitter" if jitter else "pcie_ce_ext_v2"
+        cflags = ["-O3", "-DFRIEZA_TEST_JITTER"] if jitter else ["-O3"]
+        cached = load_inline(
+            name=ext_name,
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
             functions=[
@@ -660,11 +818,15 @@ def _ext(clear_lock: bool = False, tag: str = ""):
                 "run_pcie_ar_ce",
                 "run_pcie_ag_ce",
             ],
-            extra_cuda_cflags=["-O3"],
+            extra_cuda_cflags=cflags,
             build_directory=bdir,
             verbose=False,
         )
-    return _MOD
+        if jitter:
+            _MOD_JITTER = cached
+        else:
+            _MOD = cached
+    return cached
 
 
 def _madvise_hugepages(ptr: int, size: int) -> None:
@@ -728,8 +890,20 @@ class PCIeCEComm:
         self.enable_ar_ce = _env_flag("VLLM_PCIE_AR_CE", "SGLANG_PCIE_AR_CE", "1")
         self.enable_ag = _env_flag("VLLM_PCIE_AG", "SGLANG_PCIE_AG", "1")
         self.enable_ag_ce = _env_flag("VLLM_PCIE_AG_CE", "SGLANG_PCIE_AG_CE", "1")
-        self.blocks_ar_sm = _env_int("VLLM_PCIE_BLOCKS_AR_SM", "SGLANG_PCIE_BLOCKS_AR_SM", default_blocks_ar)
-        self.blocks_ag_sm = _env_int("VLLM_PCIE_BLOCKS_AG_SM", "SGLANG_PCIE_BLOCKS_AG_SM", 8)
+        def _cfg_blocks(vk: str, sk: str, default: int) -> int:
+            raw_v = os.environ.get(vk)
+            if raw_v is not None:
+                raw, key = int(raw_v), vk
+            else:
+                raw_s = os.environ.get(sk)
+                if raw_s is not None:
+                    raw, key = int(raw_s), sk
+                else:
+                    raw, key = default, vk
+            return _clamp_blocks(raw, key, MAX_BLOCKS, rank=rank)
+
+        self.blocks_ar_sm = _cfg_blocks("VLLM_PCIE_BLOCKS_AR_SM", "SGLANG_PCIE_BLOCKS_AR_SM", default_blocks_ar)
+        self.blocks_ag_sm = _cfg_blocks("VLLM_PCIE_BLOCKS_AG_SM", "SGLANG_PCIE_BLOCKS_AG_SM", 8)
         max_conn = int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
         if max_conn < 4 and (self.enable_ar_ce or self.enable_ag_ce):
             self.enable_ar_ce = False
@@ -844,11 +1018,16 @@ class PCIeCEComm:
             rem_bytes = max_ar_bytes
         self._mm_ag_ce, self.ptr_ag_ce, self.cap_ag_ce = _setup_shm("ag_ce", 64, max_ag_ce_bytes)
 
-        self.seq_ar_sm = torch.zeros(64, dtype=torch.int32, device=device)
-        self.seq_ag_sm = torch.zeros(64, dtype=torch.int32, device=device)
+        buf_err: str | None = None
+        try:
+            self.seq_ar_sm = torch.zeros(64, dtype=torch.int32, device=device)
+            self.seq_ag_sm = torch.zeros(64, dtype=torch.int32, device=device)
+            self._rem_buf = torch.empty(rem_bytes, dtype=torch.uint8, device=device)
+        except Exception as ex:
+            buf_err = f"seq/rem_buf alloc: {type(ex).__name__}: {ex}"
+        _check_ok(buf_err)
         self._ce_ar_seq = 0
         self._ce_ag_seq = 0
-        self._rem_buf = torch.empty(rem_bytes, dtype=torch.uint8, device=device)
 
     def eligible_ar(self, x: torch.Tensor) -> bool:
         if not self.enable_ar or not x.is_cuda or not x.is_contiguous():
@@ -955,6 +1134,8 @@ class PCIeCEComm:
         return dst
 
     def close(self) -> None:
+        self.ptr_ar_sm = self.ptr_ag_sm = 0
+        self.ptr_ar_rs = self.ptr_ar_ag = self.ptr_ag_ce = 0
         maps = getattr(self, "_shm_maps", None)
         if not maps:
             return

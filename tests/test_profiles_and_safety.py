@@ -27,10 +27,17 @@ class TestProfilesAndSafety(unittest.TestCase):
         self.assertEqual(obj.clockOffsetMHz, 120)
 
     def test_p0_minus_500_mhz_guard(self):
+        from frieza.profiles import resolve_specs
+
         profs_p0 = build_profiles(p0_active=True)
         profs_p2 = build_profiles(p0_active=False)
-        self.assertEqual(profs_p0["balanced"].main.mem_mhz, 1700)
-        self.assertEqual(profs_p2["balanced"].main.mem_mhz, 2200)
+        for name in ("eco", "balanced", "max", "sprint"):
+            self.assertEqual(profs_p0[name].main.mem_mhz, 1000, name)
+            self.assertEqual(profs_p2[name].main.mem_mhz, 1500, name)
+        m_ov, w_ov = resolve_specs(profs_p0["balanced"], mem=1700)
+        self.assertEqual(m_ov.mem_mhz, 1700)
+        assert w_ov is not None
+        self.assertEqual(w_ov.mem_mhz, 1700)
         with self.assertRaises(ValueError):
             validate_spec("main", GroupSpec(310, 120, 1950, 2200), False, p0_active=True)
         warns = validate_spec("main", GroupSpec(310, 120, 1950, 2000), False, p0_active=True, force_mem=True)

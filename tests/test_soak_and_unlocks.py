@@ -107,10 +107,10 @@ class TestSoakAndUnlocks(unittest.TestCase):
         ok_sp, msg_sp = check_memory_retry_plateau(920.0, 0.5, 955.0, 6.2, 950.0, replay_delta=0)
         self.assertFalse(ok_sp)
         self.assertIn("IQR spread", msg_sp)
-        # Positive PCIe replay counter delta rejects.
+        # Positive PCIe replay counter delta warns without rejecting pure VRAM copy tuning.
         ok_rp, msg_rp = check_memory_retry_plateau(920.0, 0.5, 955.0, 0.5, 950.0, replay_delta=2)
-        self.assertFalse(ok_rp)
-        self.assertIn("replay", msg_rp)
+        self.assertTrue(ok_rp)
+        self.assertIn("PCIe link warning", msg_rp)
 
     def test_new_host_unlock_dry_runs_and_cpu_dma_guard(self):
         from frieza.unlocks import apply_p0_unlock

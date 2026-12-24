@@ -603,8 +603,36 @@ def audit_host_env(
                     warnings.append(f"GPU {g['index']} ({bdf}) IOMMU group type is '{it}' (expected 'identity' via iommu=pt).")
             cor = _read_aer_sum(dev_dir / "aer_dev_correctable")
             nf = _read_aer_sum(dev_dir / "aer_dev_nonfatal")
-            if cor is not None or nf is not None:
-                aer[bdf] = {"correctable": cor or {}, "nonfatal": nf or {}}
+            parent_bdf = ""
+            p_cor = None
+            p_nf = None
+            try:
+                resolved = dev_dir.resolve()
+                parent_dir = resolved.parent
+                if parent_dir != resolved and (parent_dir / "aer_dev_correctable").exists():
+                    parent_bdf = parent_dir.name
+                    p_cor = _read_aer_sum(parent_dir / "aer_dev_correctable")
+                    p_nf = _read_aer_sum(parent_dir / "aer_dev_nonfatal")
+            except OSError:
+                pass
+            if cor is not None or nf is not None or p_cor is not None or p_nf is not None:
+                entry: dict[str, Any] = {"correctable": cor or {}, "nonfatal": nf or {}}
+                if parent_bdf:
+                    entry["parent_bdf"] = parent_bdf
+                    entry["parent_correctable"] = p_cor or {}
+                    entry["parent_nonfatal"] = p_nf or {}
+                aer[bdf] = entry
+            p_cor_tot = sum(int(v) for v in (p_cor or {}).values())
+            p_nf_tot = sum(int(v) for v in (p_nf or {}).values())
+            if p_nf_tot > 0:
+                warnings.append(f"GPU {g['index']} upstream PCIe port {parent_bdf} logged {p_nf_tot} nonfatal AER error(s).")
+            elif p_cor_tot >= 10:
+                warnings.append(f"GPU {g['index']} upstream PCIe port {parent_bdf} logged {p_cor_tot} correctable AER error(s).")
+        replays = g.get("pcie_replay_counter")
+        if isinstance(replays, int) and replays >= 100:
+            warnings.append(
+                f"GPU {g['index']} ({bdf}) PCIe replay counter is {replays} (>= 100); inspect slot/riser seating if Xids occur."
+            )
         gen_s = str(g.get("pcie_gen", "")).split("/")[0].strip()
         wid_s = str(g.get("pcie_width", "")).split("/")[0].strip().lstrip("x")
         if gen_s.isdigit() and int(gen_s) < 4 and (g.get("util_pct") or 0) >= 50:
@@ -643,6 +671,21 @@ def audit_host_env(
         )
     if e.get("CUDA_DEVICE_MAX_CONNECTIONS", "") == "1":
         warnings.append("CUDA_DEVICE_MAX_CONNECTIONS=1 serializes Copy-Engine DMA streams; omit or set >= 4 for CE overlap.")
+
+    # Legacy pcie_aspm=off & relaxed-ordering advisories
+    cmdline_tokens = _read_text("/proc/cmdline").split()
+    if "pcie_aspm=off" in cmdline_tokens and "pcie_aspm.policy=performance" not in cmdline_tokens:
+        notes.append(
+            "Kernel cmdline uses legacy pcie_aspm=off (leaves BIOS ASPM untouched and blocks ACPI _OSC OS control); "
+            "switch to pcie_aspm.policy=performance at the next planned reboot."
+        )
+    ro_param = _read_text("/sys/module/nvidia/parameters/NVreg_EnablePCIERelaxedOrderingMode")
+    ro_conf = _read_text("/etc/modprobe.d/99-frieza-relaxed-ordering.conf")
+    if len(g3090) >= 2 and (ro_param == "1" or "NVreg_EnablePCIERelaxedOrderingMode=1" in ro_conf):
+        warnings.append(
+            "NVreg_EnablePCIERelaxedOrderingMode=1 is enabled with >= 2 RTX 3090s; "
+            "verify custom flag-polling BAR1-P2P communicators with verify_comm.py --jitter."
+        )
 
     h_info = humming_info if humming_info is not None else detect_humming_version()
     if h_info.get("needs_upgrade"):
@@ -736,12 +779,15 @@ def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
             cfg_txt = "\n".join(parts)
         else:
             cfg_txt = _read_text(bl.config_path)
-    pending_kflags = bool(cfg_txt) and ("iommu=pt" in cfg_txt) and ("pcie_aspm=off" in cfg_txt)
+    pending_kflags = bool(cfg_txt) and ("iommu=pt" in cfg_txt) and (
+        "pcie_aspm.policy=performance" in cfg_txt or "pcie_aspm=off" in cfg_txt
+    )
     pending_realloc = bool(cfg_txt) and ("pci=realloc=on" in cfg_txt)
     try:
         is_uefi = Path("/sys/firmware/efi").exists()
     except OSError:
         is_uefi = False
+    cmdline_tokens = cmdline.split()
     return {
         "kind": bl.kind,
         "config_path": bl.config_path,
@@ -749,9 +795,10 @@ def _detect_boot_info(distro_family: str, distro_id: str) -> dict[str, Any]:
         "has_btrfs_snapshots": bl.has_btrfs_snapshots,
         "declarative": bl.declarative,
         "cmdline": cmdline,
-        "has_iommu_pt": "iommu=pt" in cmdline.split(),
-        "has_pcie_aspm_off": "pcie_aspm=off" in cmdline.split(),
-        "has_pci_realloc": "pci=realloc=on" in cmdline.split(),
+        "has_iommu_pt": "iommu=pt" in cmdline_tokens,
+        "has_pcie_aspm_perf": "pcie_aspm.policy=performance" in cmdline_tokens,
+        "has_pcie_aspm_off": "pcie_aspm=off" in cmdline_tokens,
+        "has_pci_realloc": "pci=realloc=on" in cmdline_tokens,
         "pending_kflags": pending_kflags,
         "pending_realloc": pending_realloc,
         "uefi": is_uefi,
@@ -864,21 +911,27 @@ def build_eligibility_matrix(
             }
         )
 
-    kflags_ok = boot.get("has_iommu_pt") and boot.get("has_pcie_aspm_off")
+    has_aspm_perf = bool(boot.get("has_pcie_aspm_perf"))
+    has_aspm_off = bool(boot.get("has_pcie_aspm_off"))
+    kflags_ok = bool(boot.get("has_iommu_pt")) and (has_aspm_perf or has_aspm_off)
     need_realloc = count >= 4 and not boot.get("has_pci_realloc")
     if kflags_ok and not need_realloc:
         k_status = "ALREADY_ACTIVE"
-        k_summary = "iommu=pt and pcie_aspm=off active."
+        k_summary = (
+            "iommu=pt and pcie_aspm.policy=performance active."
+            if has_aspm_perf
+            else "iommu=pt and legacy pcie_aspm=off active (recommend switching to pcie_aspm.policy=performance on next reboot to keep ACPI _OSC OS control)."
+        )
     elif (not kflags_ok and boot.get("pending_kflags")) or (kflags_ok and need_realloc and boot.get("pending_realloc")):
         k_status = "PENDING_REBOOT"
         k_summary = (
             "Written to bootloader config; reboot to activate pci=realloc=on."
             if (kflags_ok and need_realloc)
-            else "Written to bootloader config; reboot to activate iommu=pt and pcie_aspm=off."
+            else "Written to bootloader config; reboot to activate iommu=pt and pcie_aspm.policy=performance."
         )
     else:
         k_status = "ELIGIBLE_REBOOT_REQUIRED"
-        k_summary = "Adds iommu=pt and pcie_aspm=off" + (" (recommends pci=realloc=on for 4+ GPUs)." if need_realloc else ".")
+        k_summary = "Adds iommu=pt and pcie_aspm.policy=performance" + (" (recommends pci=realloc=on for 4+ GPUs)." if need_realloc else ".")
     items.append(
         {
             "id": "kernel_flags",

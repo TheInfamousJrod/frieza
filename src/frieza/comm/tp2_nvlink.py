@@ -25,6 +25,53 @@ CUDA_SRC = r"""
 
 constexpr int MAXB = 128;
 
+#define FRIEZA_CUDA_CHECK(expr)                                                 \
+  do {                                                                          \
+    cudaError_t _frz_err = (expr);                                              \
+    TORCH_CHECK(_frz_err == cudaSuccess, #expr " failed: ",                     \
+                cudaGetErrorString(_frz_err));                                  \
+  } while (0)
+
+#define FRIEZA_CUDA_CHECK_LAST(label)                                           \
+  do {                                                                          \
+    cudaError_t _frz_err = cudaGetLastError();                                  \
+    TORCH_CHECK(_frz_err == cudaSuccess, label " launch failed: ",              \
+                cudaGetErrorString(_frz_err));                                  \
+  } while (0)
+
+#ifdef FRIEZA_TEST_JITTER
+__device__ __forceinline__ unsigned frieza_jitter_hash(
+    int rank, int blk, unsigned seq, int site) {
+  unsigned h = (unsigned)rank * 0x9e3779b9u
+             ^ (unsigned)blk * 0x85ebca6bu
+             ^ (unsigned)(threadIdx.x >> 5) * 0xc2b2ae35u
+             ^ seq * 0x27d4eb2fu
+             ^ (unsigned)site * 0x165667b1u;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  h *= 0x846ca68bu;
+  h ^= h >> 16;
+  return h;
+}
+
+__device__ __forceinline__ void frieza_jitter_spin(
+    int rank, int blk, unsigned seq, int site) {
+  unsigned h = frieza_jitter_hash(rank, blk, seq, site);
+  unsigned ns = (h & 31u) == 0u ? (1024u + (h & 4095u)) : (h & 1023u);
+  if (ns == 0u) return;
+#if __CUDA_ARCH__ >= 700
+  __nanosleep(ns);
+#else
+  long long target = clock64() + (long long)ns;
+  while (clock64() < target) {}
+#endif
+}
+#define FRIEZA_JITTER_SPIN(rank, blk, seq, site) frieza_jitter_spin((rank), (blk), (seq), (site))
+#else
+#define FRIEZA_JITTER_SPIN(rank, blk, seq, site) ((void)0)
+#endif
+
 __device__ __forceinline__ void st_rel_sys_u32(unsigned* p, unsigned v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 }
@@ -105,18 +152,23 @@ __global__ void tp2_ar_push_kernel(
   const uint4* d = reinterpret_cast<const uint4*>(inp);
   uint4* o = reinterpret_cast<uint4*>(outp);
 
+  FRIEZA_JITTER_SPIN(rank, b, my, 1);
   for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) pr_slot[i] = d[i];
+  FRIEZA_JITTER_SPIN(rank, b, my, 2);
   __syncthreads();
   if (threadIdx.x == 0) {
+    FRIEZA_JITTER_SPIN(rank, b, my, 2);
     st_rel_sys_u32(pr_f, my);
     while (ld_acq_sys_u32(my_f) - my > 0x7fffffffu) {}
   }
   __syncthreads();
+  FRIEZA_JITTER_SPIN(rank, b, my, 3);
   for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     uint4 a = d[i];
     uint4 pv = ld_vol_v4(my_slot + i);
     o[i] = (rank == 0) ? add_v4<T>(a, pv) : add_v4<T>(pv, a);
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 4);
 }
 
 template <typename T>
@@ -142,26 +194,47 @@ __global__ void tp2_ag_push_kernel(
   uint4* o_self = reinterpret_cast<uint4*>(outp) + rank * nvec;
   uint4* o_peer = reinterpret_cast<uint4*>(outp) + (rank ^ 1) * nvec;
 
+  FRIEZA_JITTER_SPIN(rank, b, my, 1);
   for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     uint4 v = d[i];
     o_self[i] = v;
     pr_slot[i] = v;
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 2);
   __syncthreads();
   if (threadIdx.x == 0) {
+    FRIEZA_JITTER_SPIN(rank, b, my, 2);
     st_rel_sys_u32(pr_f, my);
     while (ld_acq_sys_u32(my_f) - my > 0x7fffffffu) {}
   }
   __syncthreads();
+  FRIEZA_JITTER_SPIN(rank, b, my, 3);
   for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     o_peer[i] = ld_vol_v4(my_slot + i);
   }
+  FRIEZA_JITTER_SPIN(rank, b, my, 4);
+}
+
+static inline void check_tp2_dtype(const torch::Tensor& inp, const torch::Tensor& out) {
+  auto dt = inp.scalar_type();
+  TORCH_CHECK(dt == torch::kBFloat16 || dt == torch::kFloat16 || dt == torch::kFloat32,
+              "tp2 unsupported dtype");
+  TORCH_CHECK(out.scalar_type() == dt && inp.is_cuda() && out.is_cuda() &&
+              inp.is_contiguous() && out.is_contiguous(),
+              "tp2 expects contiguous CUDA tensors with matching dtypes");
 }
 
 void run_tp2_ar(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
                 int64_t cap, int64_t rank, torch::Tensor seq, int64_t blocks) {
   int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  check_tp2_dtype(inp, out);
+  TORCH_CHECK(blocks >= 1 && blocks <= MAXB, "tp2_ar blocks out of range [1, ", MAXB, "]: ", blocks);
+  TORCH_CHECK(seq.is_cuda() && seq.scalar_type() == torch::kInt32 && seq.numel() >= blocks,
+              "tp2_ar seq tensor too small for blocks=", blocks);
+  TORCH_CHECK(rank == 0 || rank == 1, "tp2_ar rank out of range: ", rank);
   TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "tp2_ar buffer overflow prevented: ", nbytes);
+  TORCH_CHECK(out.numel() * (int64_t)out.element_size() >= nbytes, "tp2_ar out buffer too small");
+  TORCH_CHECK(my_ipc != 0 && pr_ipc != 0, "tp2_ar IPC pointer is null (communicator closed?)");
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -177,12 +250,20 @@ void run_tp2_ar(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr
     tp2_ar_push_kernel<float><<<blocks, 256, 0, s>>>(
         inp.data_ptr<float>(), out.data_ptr<float>(), inp.numel(),
         (char*)my_ipc, (char*)pr_ipc, cap, (int)rank, sp);
+  FRIEZA_CUDA_CHECK_LAST("tp2_ar_push_kernel");
 }
 
 void run_tp2_ag(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr_ipc,
                 int64_t cap, int64_t rank, torch::Tensor seq, int64_t blocks) {
   int64_t nbytes = inp.numel() * (int64_t)inp.element_size();
+  check_tp2_dtype(inp, out);
+  TORCH_CHECK(blocks >= 1 && blocks <= MAXB, "tp2_ag blocks out of range [1, ", MAXB, "]: ", blocks);
+  TORCH_CHECK(seq.is_cuda() && seq.scalar_type() == torch::kInt32 && seq.numel() >= blocks,
+              "tp2_ag seq tensor too small for blocks=", blocks);
+  TORCH_CHECK(rank == 0 || rank == 1, "tp2_ag rank out of range: ", rank);
   TORCH_CHECK(nbytes > 0 && nbytes <= cap && (nbytes % 16 == 0), "tp2_ag buffer overflow prevented: ", nbytes);
+  TORCH_CHECK(out.numel() * (int64_t)out.element_size() >= 2 * nbytes, "tp2_ag out buffer too small");
+  TORCH_CHECK(my_ipc != 0 && pr_ipc != 0, "tp2_ag IPC pointer is null (communicator closed?)");
   c10::cuda::CUDAGuard g(inp.device());
   auto s = c10::cuda::getCurrentCUDAStream(inp.device().index()).stream();
   auto* sp = reinterpret_cast<unsigned*>(seq.data_ptr<int32_t>());
@@ -198,20 +279,33 @@ void run_tp2_ag(torch::Tensor inp, torch::Tensor out, int64_t my_ipc, int64_t pr
     tp2_ag_push_kernel<float><<<blocks, 256, 0, s>>>(
         inp.data_ptr<float>(), out.data_ptr<float>(), inp.numel(),
         (char*)my_ipc, (char*)pr_ipc, cap, (int)rank, sp);
+  FRIEZA_CUDA_CHECK_LAST("tp2_ag_push_kernel");
 }
 
 int64_t alloc_ipc_raw(int64_t nbytes, int64_t dev) {
   c10::cuda::CUDAGuard g(dev);
   void* p = nullptr;
-  TORCH_CHECK(cudaMalloc(&p, (size_t)nbytes) == cudaSuccess, "cudaMalloc failed");
-  TORCH_CHECK(cudaMemset(p, 0, (size_t)nbytes) == cudaSuccess, "cudaMemset failed");
-  cudaDeviceSynchronize();
+  FRIEZA_CUDA_CHECK(cudaMalloc(&p, (size_t)nbytes));
+  cudaError_t ms_err = cudaMemset(p, 0, (size_t)nbytes);
+  if (ms_err != cudaSuccess) {
+    cudaFree(p);
+    TORCH_CHECK(false, "cudaMemset failed: ", cudaGetErrorString(ms_err));
+  }
+  FRIEZA_CUDA_CHECK(cudaDeviceSynchronize());
   return reinterpret_cast<int64_t>(p);
+}
+
+int64_t free_ipc_raw(int64_t ptr, int64_t dev) {
+  if (ptr == 0) return (int64_t)cudaSuccess;
+  c10::cuda::CUDAGuard g(dev);
+  cudaError_t e = cudaFree(reinterpret_cast<void*>(ptr));
+  if (e != cudaSuccess) (void)cudaGetLastError();
+  return (int64_t)e;
 }
 
 std::vector<uint8_t> get_ipc_handle(int64_t ptr) {
   cudaIpcMemHandle_t h;
-  TORCH_CHECK(cudaIpcGetMemHandle(&h, reinterpret_cast<void*>(ptr)) == cudaSuccess);
+  FRIEZA_CUDA_CHECK(cudaIpcGetMemHandle(&h, reinterpret_cast<void*>(ptr)));
   std::vector<uint8_t> o(sizeof(h));
   memcpy(o.data(), &h, sizeof(h));
   return o;
@@ -219,20 +313,33 @@ std::vector<uint8_t> get_ipc_handle(int64_t ptr) {
 
 int64_t open_ipc_handle(std::vector<uint8_t> b, int64_t dev) {
   c10::cuda::CUDAGuard g(dev);
+  TORCH_CHECK(b.size() == sizeof(cudaIpcMemHandle_t), "invalid IPC handle size");
   cudaIpcMemHandle_t h;
   memcpy(&h, b.data(), sizeof(h));
   void* p = nullptr;
-  TORCH_CHECK(cudaIpcOpenMemHandle(&p, h, cudaIpcMemLazyEnablePeerAccess) == cudaSuccess);
+  FRIEZA_CUDA_CHECK(cudaIpcOpenMemHandle(&p, h, cudaIpcMemLazyEnablePeerAccess));
   return reinterpret_cast<int64_t>(p);
+}
+
+int64_t close_ipc_handle(int64_t ptr, int64_t dev) {
+  if (ptr == 0) return (int64_t)cudaSuccess;
+  c10::cuda::CUDAGuard g(dev);
+  cudaError_t e = cudaIpcCloseMemHandle(reinterpret_cast<void*>(ptr));
+  if (e != cudaSuccess) (void)cudaGetLastError();
+  return (int64_t)e;
 }
 
 void enable_p2p(int64_t d, int64_t p) {
   c10::cuda::CUDAGuard g(d);
   int c = 0;
-  cudaDeviceCanAccessPeer(&c, (int)d, (int)p);
+  FRIEZA_CUDA_CHECK(cudaDeviceCanAccessPeer(&c, (int)d, (int)p));
   if (c) {
-    auto e = cudaDeviceEnablePeerAccess((int)p, 0);
-    if (e != cudaSuccess) cudaGetLastError();
+    cudaError_t e = cudaDeviceEnablePeerAccess((int)p, 0);
+    if (e == cudaErrorPeerAccessAlreadyEnabled) {
+      (void)cudaGetLastError();
+    } else {
+      FRIEZA_CUDA_CHECK(e);
+    }
   }
 }
 """
@@ -244,20 +351,36 @@ CPP_SRC = r"""
 void run_tp2_ar(torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int64_t, torch::Tensor, int64_t);
 void run_tp2_ag(torch::Tensor, torch::Tensor, int64_t, int64_t, int64_t, int64_t, torch::Tensor, int64_t);
 int64_t alloc_ipc_raw(int64_t, int64_t);
+int64_t free_ipc_raw(int64_t, int64_t);
 std::vector<uint8_t> get_ipc_handle(int64_t);
 int64_t open_ipc_handle(std::vector<uint8_t>, int64_t);
+int64_t close_ipc_handle(int64_t, int64_t);
 void enable_p2p(int64_t, int64_t);
 """
 
 _MOD = None
+_MOD_JITTER = None
+MAX_BLOCKS = 128
+
+
+def _clamp_blocks(raw: int, name: str, max_blocks: int = MAX_BLOCKS, rank: int = 0) -> int:
+    val = int(raw)
+    clamped = max(1, min(val, max_blocks))
+    if clamped != val and rank == 0:
+        print(f"[frieza] Clamping {name}={val} to [1, {max_blocks}] -> {clamped}", flush=True)
+    return clamped
 
 
 def _ext(clear_lock: bool = False, tag: str = ""):
-    global _MOD
-    if _MOD is None:
+    global _MOD, _MOD_JITTER
+    jitter = os.environ.get("FRIEZA_TEST_JITTER", "0") == "1"
+    cached = _MOD_JITTER if jitter else _MOD
+    if cached is None:
         maj, min_ = torch.cuda.get_device_capability()
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{maj}.{min_}"
         bdir = os.environ.get("TP2NVL_BUILD_DIR", os.path.expanduser("~/.cache/frieza_tp2_nvlink_v2_build"))
+        if jitter:
+            bdir = f"{bdir}_jitter"
         if tag:
             bdir = f"{bdir}_{tag}"
         os.makedirs(bdir, exist_ok=True)
@@ -266,16 +389,31 @@ def _ext(clear_lock: bool = False, tag: str = ""):
                 os.remove(os.path.join(bdir, "lock"))
             except OSError:
                 pass
-        _MOD = load_inline(
-            name="tp2_nvlink_ext_v2",
+        ext_name = "tp2_nvlink_ext_v2_jitter" if jitter else "tp2_nvlink_ext_v2"
+        cflags = ["-O3", "-DFRIEZA_TEST_JITTER"] if jitter else ["-O3"]
+        cached = load_inline(
+            name=ext_name,
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
-            functions=["run_tp2_ar", "run_tp2_ag", "alloc_ipc_raw", "get_ipc_handle", "open_ipc_handle", "enable_p2p"],
-            extra_cuda_cflags=["-O3"],
+            functions=[
+                "run_tp2_ar",
+                "run_tp2_ag",
+                "alloc_ipc_raw",
+                "free_ipc_raw",
+                "get_ipc_handle",
+                "open_ipc_handle",
+                "close_ipc_handle",
+                "enable_p2p",
+            ],
+            extra_cuda_cflags=cflags,
             build_directory=bdir,
             verbose=False,
         )
-    return _MOD
+        if jitter:
+            _MOD_JITTER = cached
+        else:
+            _MOD = cached
+    return cached
 
 
 class TP2NVLinkComm:
@@ -297,20 +435,55 @@ class TP2NVLinkComm:
                 raw = os.environ.get(sglang_key, default)
             return raw == "1"
 
+        def _env_int(vllm_key: str, sglang_key: str, default: int) -> tuple[int, str, bool]:
+            raw = os.environ.get(vllm_key)
+            if raw is not None:
+                return int(raw), vllm_key, True
+            raw = os.environ.get(sglang_key)
+            if raw is not None:
+                return int(raw), sglang_key, True
+            return default, vllm_key, False
+
         self.enable_ar = _env_flag("VLLM_TP2_NVL_AR", "SGLANG_TP2_NVL_AR", "1")
         self.enable_ag = _env_flag("VLLM_TP2_NVL_AG", "SGLANG_TP2_NVL_AG", "1")
 
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        self._dev_idx = dev_idx
+        self._ipc_base = 0
+        self._opened_ipc_ptrs: list[int] = []
         devs = [None, None]
         dist.all_gather_object(devs, dev_idx, group=group)
         peer_dev_idx = devs[self.peer]
         stage_tag = f"g{min(devs)}_{max(devs)}"
+        local_sms = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+        sm_counts = [local_sms, local_sms]
+        dist.all_gather_object(sm_counts, local_sms, group=group)
+        self.min_sm_count = max(1, min(int(c) for c in sm_counts if c))
+        self.safe_blocks_cap = max(1, min(MAX_BLOCKS, self.min_sm_count // 2))
+
+        def _cfg_blocks(vk: str, sk: str, default: int) -> int:
+            safe_default = max(1, min(default, self.safe_blocks_cap))
+            raw, key, explicit = _env_int(vk, sk, safe_default)
+            val = _clamp_blocks(raw, key, MAX_BLOCKS, rank=rank)
+            if explicit and val > self.min_sm_count and rank == 0:
+                print(
+                    f"[frieza] Warning: {key}={val} exceeds min SM count ({self.min_sm_count}); "
+                    "multi-stream contention may stall.",
+                    flush=True,
+                )
+            return val
+
+        self.blocks_ar_sm = _cfg_blocks("VLLM_TP2_BLOCKS_AR_SM", "SGLANG_TP2_BLOCKS_AR_SM", 8)
+        self.blocks_ar_lg = _cfg_blocks("VLLM_TP2_BLOCKS_AR_LG", "SGLANG_TP2_BLOCKS_AR_LG", 64)
+        self.blocks_ag_sm = _cfg_blocks("VLLM_TP2_BLOCKS_AG_SM", "SGLANG_TP2_BLOCKS_AG_SM", 32)
+        self.blocks_ag_lg = _cfg_blocks("VLLM_TP2_BLOCKS_AG_LG", "SGLANG_TP2_BLOCKS_AG_LG", 64)
 
         def _check_ok(local_err: str | None) -> None:
             errs = [None, None]
             dist.all_gather_object(errs, local_err, group=group)
             bad = [f"rank {i}: {e}" for i, e in enumerate(errs) if e]
             if bad:
+                self.close()
                 raise RuntimeError("TP2NVLinkComm init failed: " + "; ".join(bad))
 
         ext = None
@@ -374,6 +547,7 @@ class TP2NVLinkComm:
                 o_err = f"open_ipc_handle: {type(ex).__name__}: {ex}"
             _check_ok(o_err)
             self._ipc_base = my_base
+            self._opened_ipc_ptrs = [pr_base] if pr_base else []
             self.my_ar_sm, self.pr_ar_sm = my_base, pr_base
             self.my_ar_lg, self.pr_ar_lg = my_base + sz_ar_sm, pr_base + sz_ar_sm
             self.my_ag_sm, self.pr_ag_sm = my_base + sz_ar_sm + sz_ar_lg, pr_base + sz_ar_sm + sz_ar_lg
@@ -392,11 +566,11 @@ class TP2NVLinkComm:
         nbytes = x.numel() * x.element_size()
         out = torch.empty_like(x)
         if nbytes <= self.small_ar_cap:
-            # Fixed b=8 on small_ar buffer so seq_ar_sm[0..7] is always incremented in lockstep!
-            ext.run_tp2_ar(x, out, self.my_ar_sm, self.pr_ar_sm, self.small_ar_cap, self.rank, self.seq_ar_sm, 8)
+            # Fixed block count on small_ar buffer so seq_ar_sm is always incremented in lockstep.
+            ext.run_tp2_ar(x, out, self.my_ar_sm, self.pr_ar_sm, self.small_ar_cap, self.rank, self.seq_ar_sm, self.blocks_ar_sm)
         else:
-            # Fixed b=64 on large_ar buffer!
-            ext.run_tp2_ar(x, out, self.my_ar_lg, self.pr_ar_lg, self.max_ar_bytes, self.rank, self.seq_ar_lg, 64)
+            # Fixed block count on large_ar buffer (capped by safe SM occupancy default unless overridden).
+            ext.run_tp2_ar(x, out, self.my_ar_lg, self.pr_ar_lg, self.max_ar_bytes, self.rank, self.seq_ar_lg, self.blocks_ar_lg)
         return out
 
     def eligible_ag(self, x: torch.Tensor) -> bool:
@@ -417,9 +591,39 @@ class TP2NVLinkComm:
                 raise ValueError("Invalid pre-allocated out tensor for TP2 all_gather")
             dst = out
         if nbytes <= self.small_ag_cap:
-            # Fixed b=32 on small_ag buffer!
-            ext.run_tp2_ag(x, dst, self.my_ag_sm, self.pr_ag_sm, self.small_ag_cap, self.rank, self.seq_ag_sm, 32)
+            ext.run_tp2_ag(x, dst, self.my_ag_sm, self.pr_ag_sm, self.small_ag_cap, self.rank, self.seq_ag_sm, self.blocks_ag_sm)
         else:
-            # Fixed b=64 on large_ag buffer!
-            ext.run_tp2_ag(x, dst, self.my_ag_lg, self.pr_ag_lg, self.max_ag_bytes, self.rank, self.seq_ag_lg, 64)
+            ext.run_tp2_ag(x, dst, self.my_ag_lg, self.pr_ag_lg, self.max_ag_bytes, self.rank, self.seq_ag_lg, self.blocks_ag_lg)
         return dst
+
+    def close(self) -> None:
+        ext = _MOD_JITTER if os.environ.get("FRIEZA_TEST_JITTER", "0") == "1" else _MOD
+        if ext is None:
+            ext = _MOD or _MOD_JITTER
+        dev = getattr(self, "_dev_idx", 0)
+        opened = getattr(self, "_opened_ipc_ptrs", None) or []
+        self._opened_ipc_ptrs = []
+        base = getattr(self, "_ipc_base", 0)
+        self._ipc_base = 0
+        self.my_ar_sm = self.pr_ar_sm = 0
+        self.my_ar_lg = self.pr_ar_lg = 0
+        self.my_ag_sm = self.pr_ag_sm = 0
+        self.my_ag_lg = self.pr_ag_lg = 0
+        if ext is not None:
+            for ptr in opened:
+                if ptr:
+                    try:
+                        ext.close_ipc_handle(ptr, dev)
+                    except Exception:
+                        pass
+            if base:
+                try:
+                    ext.free_ipc_raw(base, dev)
+                except Exception:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

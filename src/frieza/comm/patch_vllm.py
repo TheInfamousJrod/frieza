@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 MODULES = ("tp4_hierar.py", "tp2_nvlink.py", "pcie_comm.py", "tp_pair_hier.py")
 MARKER_BEGIN = "# >>> frieza-comm"
 MARKER_END = "# <<< frieza-comm"
+LEGACY_MARKER = "# >>> vllm-nvlink-pair-comm"
 
 
 def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> dict[str, object]:
@@ -26,6 +27,7 @@ def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> d
 
     cur_txt = cc_path.read_text(encoding="utf-8")
     was_patched = MARKER_BEGIN in cur_txt
+    has_legacy = LEGACY_MARKER in cur_txt
 
     if revert:
         if was_patched and not bak_path.exists():
@@ -34,15 +36,41 @@ def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> d
                 "refusing destructive revert that would break imports."
             )
         if dry_run:
-            return {"status": "would_revert", "target": str(cc_path), "backup": str(bak_path), "dry_run": True}
-        if bak_path.exists():
+            return {
+                "status": "would_revert",
+                "target": str(cc_path),
+                "backup": str(bak_path),
+                "was_patched": was_patched,
+                "dry_run": True,
+            }
+        removed_bak = False
+        if was_patched:
             shutil.copy2(bak_path, cc_path)
             bak_path.unlink()
+            removed_bak = True
+        elif bak_path.exists():
+            # Target no longer contains Frieza markers (e.g. upgraded via pip); clean stale backup only.
+            bak_path.unlink()
+            removed_bak = True
+        removed_mods = False
         for f in MODULES:
             p = comm_dir / f
             if p.exists():
                 p.unlink()
-        return {"status": "reverted", "target": str(cc_path)}
+                removed_mods = True
+        if was_patched:
+            status = "reverted"
+        elif removed_bak or removed_mods:
+            status = "cleaned_stale_backup"
+        else:
+            status = "not_patched"
+        return {"status": status, "target": str(cc_path), "removed_backup": removed_bak}
+
+    if has_legacy:
+        raise RuntimeError(
+            f"{cc_path} contains legacy `{LEGACY_MARKER}` markers; "
+            "revert or remove the legacy patch before installing Frieza communicators."
+        )
 
     if was_patched:
         if not bak_path.exists():
@@ -64,7 +92,7 @@ def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> d
         self.tp_pair = None
         self.pcie_ce = None
         import os as _os_frz
-        if (self.unique_name or "").startswith("tp"):
+        if (self.unique_name or "").startswith(("tp", "ep", "etp")):
             _frz_rank = getattr(self, "rank_in_group", self.rank)
             try:
                 if _os_frz.environ.get("VLLM_PCIE_COMM", "0") == "1" and 2 <= self.world_size <= 8:
@@ -78,8 +106,23 @@ def patch_vllm(vllm_dir: Path, revert: bool = False, dry_run: bool = False) -> d
                         self.tp_pair = _hp
                         enabled_ar_backends.insert(0, f"TP{{self.world_size}}_PAIR_HIER")
                 elif self.world_size == 4 and _os_frz.environ.get("VLLM_TP4_HIERAR", "0") == "1":
-                    from .tp4_hierar import TP4HierAllReduce
-                    _h4 = TP4HierAllReduce(self.cpu_group, _frz_rank, self.device)
+                    from . import tp4_hierar as _frz_tp4_mod
+                    _frz_cache = getattr(_frz_tp4_mod, "_FRIEZA_TP4_CACHE", None)
+                    if _frz_cache is None:
+                        _frz_cache = {{}}
+                        _frz_tp4_mod._FRIEZA_TP4_CACHE = _frz_cache
+                    _frz_dev_idx = self.device.index if getattr(self.device, "index", None) is not None else 0
+                    try:
+                        import torch.distributed as _dist_frz
+                        _frz_grp_ranks = tuple(_dist_frz.get_process_group_ranks(self.cpu_group))
+                    except Exception:
+                        _frz_grp_ranks = None
+                    _frz_key = (_frz_dev_idx, self.world_size, _frz_rank, _frz_grp_ranks)
+                    _h4 = _frz_cache.get(_frz_key) if _frz_grp_ranks is not None else None
+                    if _h4 is None:
+                        _h4 = _frz_tp4_mod.TP4HierAllReduce(self.cpu_group, _frz_rank, self.device)
+                        if _frz_grp_ranks is not None and _h4.has_pair_p2p:
+                            _frz_cache[_frz_key] = _h4
                     if _h4.has_pair_p2p:
                         self.tp4_hier = _h4
                         enabled_ar_backends.insert(0, "TP4_HIERAR")

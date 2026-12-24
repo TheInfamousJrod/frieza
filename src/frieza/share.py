@@ -26,7 +26,7 @@ OPT_LABELS = {
     "p0_unlock": "CUDA P0 Memory Lock",
     "p2p_driver": "BAR1 PCIe P2P + NVLink4",
     "cpu_governor": "CPU Performance Governor",
-    "kernel_flags": "iommu=pt / pcie_aspm=off",
+    "kernel_flags": "iommu=pt / pcie_aspm.policy=performance",
     "vf_profile": "V/F Undervolt + Clamp",
     "soak_certified": "30-Min Thermal Soak",
     "comm_patch": "Multi-GPU Comm Patch",
