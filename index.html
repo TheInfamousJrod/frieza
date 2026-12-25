@@ -12,7 +12,7 @@
 </head>
 <body>
   <h1>Frieza APT Repository</h1>
-  <p>Install Frieza on Ubuntu or Debian and receive automatic updates via <code>sudo apt update &amp;&amp; sudo apt upgrade</code>:</p>
+  <p>Install Frieza on Ubuntu or Debian and update cleanly without touching system kernels via <code>sudo apt update &amp;&amp; sudo apt install --only-upgrade frieza</code>:</p>
   <pre><code>curl -fsSL https://theinfamousjrod.github.io/frieza/frieza.gpg | sudo tee /usr/share/keyrings/frieza.gpg &gt;/dev/null
 echo "deb [signed-by=/usr/share/keyrings/frieza.gpg] https://theinfamousjrod.github.io/frieza stable main" | sudo tee /etc/apt/sources.list.d/frieza.list &gt;/dev/null
 sudo apt update &amp;&amp; sudo apt install frieza</code></pre>
