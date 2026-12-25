@@ -1,4 +1,4 @@
-.TH FRIEZA 1 "December 2026" "frieza 0.1.5" "User Commands"
+.TH FRIEZA 1 "December 2026" "frieza 0.2.0" "User Commands"
 .SH NAME
 frieza \- Linux RTX 3090 (SM86) LLM optimization suite
 .SH SYNOPSIS
@@ -44,7 +44,13 @@ actionable and active items without prompts).
 .TP
 .B doctor
 Scan hardware, BAR1 sizes, NVLink/P2P matrix, rootless NvAPI VRAM temps,
-driver P0 eligibility, host advisories, and optimization status.
+driver P0 eligibility, host advisories, next-boot kernel module safety, and
+optimization status.
+.TP
+.B guard [\fI\-\-kernel VER\fR]
+Read-only audit comparing the running kernel against the next-boot kernel
+(GRUB2, systemd-boot, Limine, or \fI/boot/vmlinuz\fR), flagging any pending
+loss of patched \fBnvidia\fR/\fBnvidia-uvm\fR P2P or \fBgpu_unlock\fR modules.
 .TP
 .B plan
 Show the ordered action plan grouped by privilege tier.
@@ -61,10 +67,12 @@ limit profiles (supports \fB\-\-gpus\fR, \fB\-\-main\-gpus\fR,
 \fB\-\-worker\-gpus\fR, \fB\-\-keep\-pl\fR, \fB\-\-factory\-pl\fR, and
 \fB\-\-from\-binning\fR).
 .TP
-.B bench / tune / soak
+.B bench / tune / tune\-nccl / soak
 Run GPU compute/bandwidth/PCIe/P2P benchmarks (\fBbench\fR), per-card V/F and
-memory binning sweeps with retry-plateau checks (\fBtune\fR), and 30-minute
-thermal/Xid soak certification (\fBsoak\fR, optional \fB\-\-fan\-guard\fR).
+memory binning sweeps with retry-plateau checks (\fBtune\fR), non-root
+Ring-vs-Tree NCCL AllReduce graph auto-tuning with \fBint8\fR AllGather
+validation (\fBtune\-nccl\fR), and 30-minute thermal/Xid soak certification
+(\fBsoak\fR, optional \fB\-\-fan\-guard\fR).
 .TP
 .B comm \fIinstall|revert\fR \-\-engine \fIvllm|sglang\fR \-\-target\-dir \fIPATH\fR
 Install or cleanly revert fail-closed custom multi-GPU communicators for

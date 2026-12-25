@@ -23,7 +23,7 @@ sudo apt update && sudo apt install frieza
 ```
 
 - **GPG key fingerprint:** `A8373E56576D0EE301DD41522BC7166DCB168D15`
-- Future releases update automatically whenever you run `sudo apt update && sudo apt upgrade`.
+- Future releases update cleanly without touching kernels via `sudo apt update && sudo apt install --only-upgrade frieza`.
 - **Uninstall:** `sudo apt remove frieza && sudo rm -f /etc/apt/sources.list.d/frieza.list /usr/share/keyrings/frieza.gpg`
 
 ### Universal Python (`uvx` / `pipx` / `pip`)
@@ -72,6 +72,7 @@ Read-only commands (no root required):
 frieza --version              # Print version and exit
 frieza --check-update         # Opt-in check against GitHub Releases (never phones home automatically)
 frieza doctor                 # Full hardware, BAR1, NVLink/P2P, VRAM temp, and eligibility scan
+frieza guard                  # Read-only next-boot kernel, P2P module, and DKMS safety audit
 frieza plan                   # Ordered action plan grouped by privilege tier
 frieza profile status         # Live power, clocks, offsets, and rootless NvAPI VRAM temps
 frieza env --engine sglang    # Recommended env vars (strips expandable_segments on TP >= 2)
@@ -87,13 +88,14 @@ frieza apply p0-unlock --dry-run                 # Preview zero-sudo user CUDA P
 frieza apply p0-unlock --yes                     # Write ~/.nv/nvidia-application-profiles-rc
 sudo frieza profile balanced --gpus 0,1          # Apply P0-safe V/F undervolt (+1000 MHz unbinned default) + power cap
 frieza bench --gpus 0,1                          # Compute, D2D, PCIe DMA, and P2P benchmark
+frieza tune-nccl --gpus 0,1,2,3 --dry-run        # Preview non-root Ring-vs-Tree NCCL graph auto-tuner
 sudo frieza tune --gpus 0,1 --dry-run            # Preview per-card V/F + memory binning sweep
 sudo frieza soak --gpus 0,1 --standalone         # 30-min thermal + Xid soak certification
 ```
 
 ### Upgrading
 
-- **Ubuntu / Debian (`apt`):** `sudo apt update && sudo apt upgrade`
+- **Ubuntu / Debian (`apt`):** `sudo apt update && sudo apt install --only-upgrade frieza` (never use bare `apt upgrade`, which upgrades unrelated system packages and kernels)
 - **Source clone:** `git pull` inside the cloned directory
 - **Python (`pipx` / `pip`):** `pipx upgrade frieza` or `pip install --no-deps --upgrade git+https://github.com/TheInfamousJrod/frieza`
 - **Re-check patched engines:** After upgrading `vLLM` or `SGLang`, re-run `frieza comm install --engine <vllm|sglang> --target-dir <path>` so the communicator patch matches the updated package and refreshes its `.frieza_comm_orig` backup.
@@ -117,6 +119,7 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for Docker P0 bind mounts
 | --- | --- | --- |
 | CUDA P0 memory lock (`0x166c5e=0`) | No sudo (`~/.nv`) or sudo (`/etc/nvidia`) | Lifts CUDA memory base clock from P2 (`9,501 MHz`) to P0 (`9,751 MHz`) |
 | Multi-GPU communicator (`vLLM` & `SGLang`) | No sudo (reversible) | Biggest gains on NVLink4 pairs (`TP2_NVLINK`, `TP4_HIERAR` BAR1-P2P, `TP6/TP8_PAIR_HIER`); also accelerates bridgeless PCIe-only rigs (`PCIE_COMM`) |
+| NCCL Tree AllReduce graph tuner (`tune-nccl`) | No sudo (reversible) | Benchmarks default/Ring vs Tree large-message AllReduce (`4-33 MB`), rewrites only Ring `speedintra`/`speedinter` (keeping Ring legal for `int8` AllGather/Broadcast), and fails closed if Tree does not win |
 | CPU performance governor + EPP | Runtime sudo | Reduces host dispatch jitter during small-batch decode |
 | Persistence mode & `/dev/shm` hugepages | Runtime sudo | Prevents clock/fan resets between runs (`persistence-mode`) and cuts IPC TLB misses (`shm-hugepages`) |
 | SM86 V/F undervolt + power cap + clamp | Runtime sudo | Lowers power and VRAM junction heat (`--from-binning`, `--pl`, `--fan-guard` on `soak`) |
@@ -135,6 +138,13 @@ Frieza includes reversible, fail-closed communicator hooks for both **vLLM** and
 - **NVLink4 rigs get the biggest speedup:** `TP2_NVLINK` (single pair), `TP4_HIERAR` v4 (two NVLink4 pairs with direct BAR1-P2P cross-pair push), and `TP6/TP8_PAIR_HIER` (3 or 4 NVLink4 pairs with BAR1-P2P) cut small- and medium-message AllReduce latency versus `NCCL_P2P_LEVEL=SYS`. In `v0.1.5`, when full BAR1-P2P is active on `TP4`, Frieza skips all 6 `/dev/shm` host-pinned mappings and legacy CE buffers (`0 B` `/dev/shm`), uses size-adaptive `hier2_bar1` small-message block counts (`1/2/4/8` blocks for `<= 16 / 48 / 96 / 256-512 KiB`, overridable via `VLLM_TP4_BLOCKS_B1_SM` / `SGLANG_TP4_BLOCKS_B1_SM`), lowers the default `bar1_max_bytes` crossover to `12 MiB` (`VLLM_TP4_BAR1_MAX_MB` / `SGLANG_TP4_BAR1_MAX_MB`), and enables hierarchical BAR1-P2P AllGather (`ag4_hier_bar1_kernel`, `1.20x-1.41x` faster than NCCL across `995 KB - 7.96 MB/rk`, disable via `VLLM_TP4_AG_BAR1=0`).
 - **Bridgeless PCIe-only rigs benefit too:** `PCIE_COMM` requires zero NVLink bridges and zero PCIe P2P. It uses 2 MiB-aligned pinned `/dev/shm` (`MADV_HUGEPAGE`) plus pipelined Copy-Engine DMA with zero-copy `out=` AllGather to accelerate small-message decode over stock NCCL on PCIe-only multi-GPU boxes.
 
+### Highlights in `v0.2.0`
+
+- **NCCL Tree AllReduce tuner (`frieza tune-nccl`):** Non-root benchmark and XML graph generator for `TP=2/4/6/8` large-message collectives (`4-33 MB`). Rewrites only Ring `speedintra`/`speedinter` so Ring stays legal for `int8` AllGather/Broadcast, validates BF16/FP16 parity and live `ncclAllGather(ncclInt8)` / `ncclBroadcast`, fails closed if Tree does not beat default NCCL by `--min-gain-pct` (default `5%`), and wires `NCCL_GRAPH_FILE` automatically into `frieza env` and `frieza docker-args`.
+- **Next-boot kernel/P2P/DKMS guard (`frieza guard`):** Read-only check (also surfaced in `frieza doctor`) that resolves GRUB's next-boot kernel and verifies patched BAR1-P2P `nvidia.ko` and `gpu-unlock` DKMS modules exist before you reboot, failing closed with exact rebuild steps on regression.
+- **UUID-keyed persistence & strict RTX 3090 protection:** Boot profile units, `binning.json`, `soak_pass.json`, and `nccl_graph.xml.meta.json` now store and validate NVML `GPU-...` UUIDs so card reorder or GPU removal cannot misapply offsets, and strict PCI ID `10de:2204` matching prevents RTX 3090 Ti (`10de:2203`) cards from receiving 3090-only offsets.
+- **Safer APT upgrades & reasoning-aware soak telemetry:** Replaces `apt upgrade` prompts/docs with `sudo apt update && sudo apt install --only-upgrade frieza` so package updates never pull an unpatched kernel, and fixes `frieza soak` to parse vLLM `DeltaMessage.reasoning` tokens for accurate streaming TTFT/ITL.
+
 ### Highlights in `v0.1.5`
 
 - **Size-adaptive `hier2_bar1` blocks:** `1` block (`<= 16 KiB`, `-20.4%` @ `4 KB`), `2` blocks (`<= 48 KiB`, `-9.2%` @ `32 KB`), `4` blocks (`<= 96 KiB`, `-6.6%` @ `64 KB`), and `8` blocks (`<= 512 KiB`), each in its own isolated IPC slice and sequence buffer.
@@ -148,6 +158,7 @@ Prerequisites & environment notes:
 - Avoid `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on SGLang `TP >= 2` (or PyTorch-allocator custom IPC), and do not set `CUDA_DEVICE_MAX_CONNECTIONS=1` when using Copy-Engine DMA overlap. On vLLM long-context runs with Frieza's raw `cudaMalloc` communicators, `expandable_segments:True` is safe and helps prevent KV-cache fragmentation.
 - First run compiles the CUDA extension inline; ensure `nvcc` and `ninja` are available on `PATH`.
 - Inside Docker containers, run `./frieza docker-args --tp <N>` for the matching `--ipc=host`, `--ulimit memlock=-1:-1`, `NCCL_P2P_LEVEL=SYS`, and read-only P0 profile bind-mount flags.
+- For large prefill chunks (`16-33 MB`) routed to NCCL, run `./frieza tune-nccl` (non-root, supports `TP=2/4/6/8`, `--dry-run`, `--gpus`, `--out`, `--sizes`, `--min-gain-pct`, `--json`, `--revert`). It verifies BF16/FP16 parity, live-tests `ncclAllGather(ncclInt8)` and `ncclBroadcast`, and writes `~/.config/frieza/nccl_graph.xml` only when Tree strictly beats default NCCL by `--min-gain-pct` (default `5%`). Once enabled, `frieza env` and `frieza docker-args` export `NCCL_GRAPH_FILE` (and `:ro` bind-mount) automatically while keeping `NCCL_ALGO` unset.
 
 ```bash
 # Install (reversible, saves .frieza_comm_orig backup and verifies py_compile)

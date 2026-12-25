@@ -43,6 +43,17 @@ def make_prompt(target_words: int) -> str:
     )
 
 
+def extract_sse_delta_text(delta: dict[str, Any] | None) -> str:
+    """Extract streamed text from OpenAI/vLLM SSE delta across content, reasoning, and reasoning_content."""
+    if not isinstance(delta, dict):
+        return ""
+    return (
+        str(delta.get("content") or "")
+        + str(delta.get("reasoning") or "")
+        + str(delta.get("reasoning_content") or "")
+    )
+
+
 def parse_endpoint(spec: str) -> dict[str, Any]:
     parts = spec.split("=", 2)
     if len(parts) != 3:
@@ -335,7 +346,7 @@ def run_soak(
                             choices = obj.get("choices") or []
                             if choices:
                                 delta = choices[0].get("delta") or {}
-                                piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                                piece = extract_sse_delta_text(delta)
                                 if piece:
                                     now = time.perf_counter()
                                     if t_first is None:
@@ -641,35 +652,53 @@ def run_soak(
             "ttft_med_ms": round(ttfts[len(ttfts) // 2], 1) if ttfts else None,
             "itl_med_ms": round(itls[len(itls) // 2], 2) if itls else None,
             "itl_p99_ms": round(itls[min(len(itls) - 1, int(0.99 * len(itls)))], 2) if itls else None,
+            "itl_metric": "sse_chunk_gap_ms",
             "tok_s_drift_pct": drift_pct,
         }
 
     p0_active = detect_p0_active()
     read_pstate = NVML_PSTATE_0 if p0_active else NVML_PSTATE_2
     target_list = sorted(gpu_ids) if gpu_ids else sorted(samples.keys())
-    applied_offsets: dict[str, dict[str, int | None]] = {}
+    idx_to_uuid: dict[int, str] = {}
+    for idx in target_list:
+        arr = samples.get(idx) or []
+        for _, row in arr:
+            u = str(row.get("uuid") or "").strip()
+            if u:
+                idx_to_uuid[idx] = u
+                break
+    target_gpu_uuids = [idx_to_uuid[idx] for idx in target_list if idx in idx_to_uuid]
+    applied_offsets: dict[str, dict[str, Any]] = {}
+    applied_offsets_by_uuid: dict[str, dict[str, Any]] = {}
     if target_list:
         try:
             with NVMLClient(tuple(target_list)) as nvml_off:
                 for idx in target_list:
                     og, om, opl = nvml_off.read_offsets(idx, pstate=read_pstate)
                     cap_val = int(applied_caps[idx]) if (applied_caps and idx in applied_caps) else _read_locked_cap_mhz(idx)
-                    applied_offsets[str(idx)] = {
+                    entry_off: dict[str, Any] = {
                         "gpc_mhz": og,
                         "mem_mhz": om,
                         "pl_w": opl,
                         "cap_mhz": cap_val,
                     }
+                    if idx in idx_to_uuid:
+                        entry_off["uuid"] = idx_to_uuid[idx]
+                        applied_offsets_by_uuid[idx_to_uuid[idx]] = dict(entry_off, index=idx)
+                    applied_offsets[str(idx)] = entry_off
         except Exception:
             pass
     group_clock_skew = _compute_group_clock_skew(gpu_summary)
     summary = {
+        "schema_version": 2,
         "timestamp_utc": ts,
         "duration_s": round(actual_s, 1),
         "standalone": standalone,
         "target_gpus": target_list,
+        "target_gpu_uuids": target_gpu_uuids,
         "p0_active": p0_active,
         "applied_offsets": applied_offsets,
+        "applied_offsets_by_uuid": applied_offsets_by_uuid,
         "aborted": aborted,
         "abort_reason": abort_reason,
         "fail_reasons": fail_reasons,

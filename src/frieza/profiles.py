@@ -15,7 +15,7 @@ import threading
 from typing import Any, Callable
 
 from frieza.nvml import NVML_PSTATE_0, NVML_PSTATE_2, NVMLClient
-from frieza.thermals import is_root, query_gpus, resolve_user_home
+from frieza.thermals import RTX_3090_PCI_ID, RTX_3090_TI_PCI_ID, is_root, is_rtx_3090, query_gpus, read_sysfs_pci_id, resolve_user_home
 
 MAIN_SIMUL_MAX_W = 350
 MAIN_SPRINT_MAX_W = 350
@@ -220,32 +220,164 @@ def detect_p0_active(driver_version: str = "") -> bool:
     return any(file_enables_p0(p) for p in candidates)
 
 
-def load_binning_specs(path: Path | None = None) -> dict[int, tuple[int, int]]:
-    """Load per-GPU (best_gpc_mhz, best_mem_mhz) overrides from binning.json."""
+def is_gpu_uuid(token: str) -> bool:
+    """Return True for NVML GPU UUID tokens (e.g. GPU-xxxxxxxx-... or MIG-GPU-...)."""
+    low = (token or "").strip().lower()
+    return low.startswith("gpu-") or low.startswith("mig-gpu-")
+
+
+def resolve_gpu_selector(
+    spec: str,
+    rows: list[dict[str, Any]] | None = None,
+) -> tuple[tuple[int, ...], dict[int, str]]:
+    """Parse comma-separated GPU indices or NVML UUIDs into physical indices + UUID map.
+
+    Fails closed if a requested GPU UUID is not present on the live host.
+    """
+    tokens = [x.strip() for x in (spec or "").split(",") if x.strip()]
+    if not tokens:
+        return (), {}
+    needs_live = any(is_gpu_uuid(t) for t in tokens)
+    live_rows = rows
+    if live_rows is None and needs_live:
+        live_rows, _ = query_gpus()
+    uuid_to_idx: dict[str, int] = {}
+    idx_to_uuid: dict[int, str] = {}
+    for r in live_rows or []:
+        idx = r.get("index")
+        u = str(r.get("uuid") or "").strip()
+        if isinstance(idx, int) and u:
+            uuid_to_idx[u.lower()] = idx
+            idx_to_uuid[idx] = u
+
+    out: list[int] = []
+    for tok in tokens:
+        if is_gpu_uuid(tok):
+            key = tok.lower()
+            if key not in uuid_to_idx:
+                raise ValueError(
+                    f"GPU UUID '{tok}' not found on this host (GPU may have been removed, replaced, or hidden); "
+                    "refusing mismatched GPU selection."
+                )
+            out.append(uuid_to_idx[key])
+        else:
+            try:
+                out.append(int(tok))
+            except ValueError as exc:
+                raise ValueError(f"Invalid GPU selector '{tok}': expected integer index or NVML UUID (GPU-...).") from exc
+    return tuple(out), idx_to_uuid
+
+
+def load_binning_specs_checked(
+    path: Path | None = None,
+    live_gpus: list[dict[str, Any]] | None = None,
+) -> tuple[dict[int, tuple[int, int]], list[str]]:
+    """Load per-GPU (best_gpc_mhz, best_mem_mhz) overrides from binning.json with UUID validation.
+
+    Matches by NVML GPU UUID whenever UUID metadata exists, fails closed on UUID
+    mismatch so silicon bins are never applied to the wrong card, and cleanly
+    migrates legacy index-only files with a warning.
+    """
     target = path or (resolve_user_home() / ".config/frieza/binning.json")
     if not target.exists():
         raise FileNotFoundError(f"Binning file not found: {target} (run `frieza tune` first).")
     data = json.loads(target.read_text(encoding="utf-8"))
-    gpus = data.get("gpus") if isinstance(data, dict) else None
-    if not isinstance(gpus, dict):
+    if not isinstance(data, dict):
         raise ValueError(f"Invalid binning JSON structure in {target}.")
-    out: dict[int, tuple[int, int]] = {}
-    for k, v in gpus.items():
-        if not isinstance(v, dict):
-            continue
-        out[int(k)] = (int(v.get("best_gpc_mhz", 0)), int(v.get("best_mem_mhz", 0)))
-    return out
+    gpus = data.get("gpus")
+    by_uuid_raw = data.get("gpus_by_uuid")
+    if not isinstance(gpus, dict) and not isinstance(by_uuid_raw, dict):
+        raise ValueError(f"Invalid binning JSON structure in {target}.")
+
+    warnings: list[str] = []
+    uuid_entries: dict[str, tuple[int, int]] = {}
+    idx_recorded_uuid: dict[int, str] = {}
+    idx_entries: dict[int, tuple[int, int]] = {}
+
+    if isinstance(by_uuid_raw, dict):
+        for u, v in by_uuid_raw.items():
+            if isinstance(v, dict) and str(u).strip():
+                uuid_entries[str(u).strip().lower()] = (
+                    int(v.get("best_gpc_mhz", 0)),
+                    int(v.get("best_mem_mhz", 0)),
+                )
+    if isinstance(gpus, dict):
+        for k, v in gpus.items():
+            if not isinstance(v, dict):
+                continue
+            pair = (int(v.get("best_gpc_mhz", 0)), int(v.get("best_mem_mhz", 0)))
+            u = str(v.get("uuid") or "").strip()
+            if is_gpu_uuid(str(k)):
+                uuid_entries[str(k).strip().lower()] = pair
+                continue
+            idx = int(k)
+            idx_entries[idx] = pair
+            if u:
+                idx_recorded_uuid[idx] = u
+                uuid_entries.setdefault(u.lower(), pair)
+
+    if live_gpus is None:
+        return idx_entries, warnings
+
+    live_idx_to_uuid = {
+        int(r["index"]): str(r.get("uuid") or "").strip()
+        for r in live_gpus
+        if isinstance(r.get("index"), int)
+    }
+    if uuid_entries:
+        out: dict[int, tuple[int, int]] = {}
+        for idx, live_u in live_idx_to_uuid.items():
+            if live_u:
+                if live_u.lower() in uuid_entries:
+                    out[idx] = uuid_entries[live_u.lower()]
+                elif idx in idx_recorded_uuid and idx_recorded_uuid[idx].lower() != live_u.lower():
+                    raise ValueError(
+                        f"Binning UUID mismatch on GPU {idx}: {target} recorded {idx_recorded_uuid[idx]}, "
+                        f"but live GPU {idx} is {live_u}. Re-run `frieza tune` so silicon bins are not applied to the wrong card."
+                    )
+                elif idx in idx_entries:
+                    raise ValueError(
+                        f"Binning UUID mismatch on GPU {idx}: live card {live_u} is not present in {target}. "
+                        "Re-run `frieza tune` to bin this card."
+                    )
+            elif idx in idx_entries:
+                out[idx] = idx_entries[idx]
+        return out, warnings
+
+    if idx_entries:
+        warnings.append(
+            f"Legacy index-only binning file ({target}) lacks GPU UUID bindings; re-run `frieza tune` to bind silicon bins by GPU UUID."
+        )
+    return idx_entries, warnings
+
+
+def load_binning_specs(
+    path: Path | None = None,
+    live_gpus: list[dict[str, Any]] | None = None,
+) -> dict[int, tuple[int, int]]:
+    """Load per-GPU (best_gpc_mhz, best_mem_mhz) overrides from binning.json."""
+    specs, _ = load_binning_specs_checked(path=path, live_gpus=live_gpus)
+    return specs
 
 
 def parse_gpu_list(spec: str) -> tuple[int, ...]:
-    if not spec.strip():
+    if not (spec or "").strip():
         return ()
-    return tuple(int(x.strip()) for x in spec.split(",") if x.strip())
+    resolved, _ = resolve_gpu_selector(spec)
+    return resolved
 
 
 def auto_detect_3090_indices() -> tuple[int, ...]:
     rows, _ = query_gpus()
-    return tuple(r["index"] for r in rows if "3090" in r["name"])
+    return tuple(
+        r["index"]
+        for r in rows
+        if is_rtx_3090(
+            name=str(r.get("name", "")),
+            pci_id=str(r.get("pci_id", "")),
+            bdf=str(r.get("pci_bus_id", "")),
+        )
+    )
 
 
 def validate_spec(
@@ -313,11 +445,45 @@ def check_preapply_safety(
 
     relevant = [by_idx[i] for i in sorted(target_set)]
     if not allow_non_3090:
-        non_3090 = [g["index"] for g in relevant if "3090" not in str(g.get("name", ""))]
+        sysfs_available = Path("/sys/bus/pci/devices").is_dir()
+        non_3090: list[int] = []
+        ti_gpus: list[int] = []
+        unknown_pci: list[int] = []
+        for g in relevant:
+            name = str(g.get("name", ""))
+            bdf = str(g.get("pci_bus_id") or "")
+            raw_pid = str(g.get("pci_id") or "").strip().lower()
+            pid = raw_pid or (read_sysfs_pci_id(bdf) if (bdf and bdf != "n/a") else "")
+            if pid == RTX_3090_TI_PCI_ID or ("3090" in name.lower() and "ti" in name.lower()):
+                ti_gpus.append(g["index"])
+                continue
+            if raw_pid and raw_pid != RTX_3090_PCI_ID:
+                if raw_pid in ("unknown", "n/a"):
+                    unknown_pci.append(g["index"])
+                else:
+                    non_3090.append(g["index"])
+                continue
+            if prof.is_oc and sysfs_available and bdf and bdf != "n/a" and not pid:
+                unknown_pci.append(g["index"])
+                continue
+            if not is_rtx_3090(name=name, pci_id=pid, bdf=bdf):
+                non_3090.append(g["index"])
+        if ti_gpus:
+            return (
+                False,
+                f"GPU(s) {ti_gpus} are RTX 3090 Ti (10de:2203, 21 Gbps stock GDDR6X / 450W TDP); "
+                "refusing RTX 3090 (10de:2204) profile (pass --allow-non-3090 only if manually verified).",
+            )
+        if unknown_pci:
+            return (
+                False,
+                f"GPU(s) {unknown_pci} have unknown PCI ID (expected RTX 3090 10de:2204); "
+                "refusing OC preset (pass --allow-non-3090 to override).",
+            )
         if non_3090:
             return (
                 False,
-                f"GPU(s) {non_3090} are not RTX 3090 cards; refusing SM86 3090 profile (pass --allow-non-3090 to override).",
+                f"GPU(s) {non_3090} are not RTX 3090 (10de:2204) cards; refusing SM86 3090 profile (pass --allow-non-3090 to override).",
             )
 
     bad_reset = [g["index"] for g in relevant if g.get("needs_reset")]
@@ -667,12 +833,24 @@ def generate_systemd_unit(
     allow_low_power: bool = False,
     force_unlocked_vf: bool = False,
     allow_non_3090: bool = False,
+    main_uuids: tuple[str, ...] = (),
+    worker_uuids: tuple[str, ...] = (),
 ) -> str:
     if profile_name == "sprint":
         raise ValueError("Refusing to persist 'sprint' profile in a systemd boot unit.")
-    args = [frieza_bin, "profile", profile_name, "--main-gpus", ",".join(str(g) for g in main_gpus)]
+    main_sel = (
+        ",".join(main_uuids)
+        if (main_uuids and len(main_uuids) == len(main_gpus) and all(is_gpu_uuid(u) for u in main_uuids))
+        else ",".join(str(g) for g in main_gpus)
+    )
+    args = [frieza_bin, "profile", profile_name, "--main-gpus", main_sel]
     if worker_gpus:
-        args += ["--worker-gpus", ",".join(str(g) for g in worker_gpus)]
+        worker_sel = (
+            ",".join(worker_uuids)
+            if (worker_uuids and len(worker_uuids) == len(worker_gpus) and all(is_gpu_uuid(u) for u in worker_uuids))
+            else ",".join(str(g) for g in worker_gpus)
+        )
+        args += ["--worker-gpus", worker_sel]
     if keep_pl:
         args.append("--keep-pl")
     elif factory_pl:
@@ -756,11 +934,13 @@ def has_valid_soak_receipt(
     expected_offsets: dict[int, tuple[int, int]] | None = None,
     expected_pls: dict[int, int] | None = None,
     expected_caps: dict[int, int] | None = None,
+    target_uuids: dict[int, str] | None = None,
 ) -> tuple[bool, str]:
-    """Validate a 30-min soak receipt against requested GPUs, P0 state, offsets, power limits, and clock caps.
+    """Validate a 30-min soak receipt against requested GPUs, UUIDs, P0 state, offsets, power limits, and clock caps.
 
     Backwards compatibility: older receipts lacking `cap_mhz` are treated as certified up to 1950 MHz
-    and rejected for higher or unlocked (0) caps until re-soaked.
+    and rejected for higher or unlocked (0) caps until re-soaked. Legacy receipts lacking GPU UUIDs
+    remain usable by numeric index with a migration note.
     """
     candidates = [path] if path is not None else soak_receipt_paths()
     found_path = next((p for p in candidates if p.exists()), None)
@@ -772,19 +952,74 @@ def has_valid_soak_receipt(
         xid_ok = (new_xids == 0) and not isinstance(new_xids, bool) and data.get("xid_verified", True) is not False
         if data.get("passed") is not True or float(data.get("duration_s", 0)) < 1800 or not xid_ok:
             return False, "Latest soak receipt did not meet the >= 1800s, verified 0-Xid pass bar."
+
+        applied = data.get("applied_offsets")
+        applied_by_uuid_raw = data.get("applied_offsets_by_uuid")
+        applied_by_uuid: dict[str, dict[str, Any]] = {}
+        if isinstance(applied_by_uuid_raw, dict):
+            for u, ent in applied_by_uuid_raw.items():
+                if isinstance(ent, dict) and str(u).strip():
+                    applied_by_uuid[str(u).strip().lower()] = ent
+        if isinstance(applied, dict):
+            for ent in applied.values():
+                if isinstance(ent, dict) and str(ent.get("uuid") or "").strip():
+                    applied_by_uuid.setdefault(str(ent["uuid"]).strip().lower(), ent)
+
+        rec_uuids_raw = data.get("target_gpu_uuids")
+        rec_uuid_set = (
+            {str(u).strip().lower() for u in rec_uuids_raw if str(u).strip()}
+            if isinstance(rec_uuids_raw, list)
+            else set()
+        )
+        if not rec_uuid_set and applied_by_uuid:
+            rec_uuid_set = set(applied_by_uuid.keys())
+
+        legacy_no_uuid = False
         if target_gpus is not None:
-            rec_gpus = data.get("target_gpus")
-            if not isinstance(rec_gpus, list) or not set(target_gpus).issubset({int(g) for g in rec_gpus}):
-                return False, f"Soak receipt GPUs {rec_gpus} do not cover target GPUs {sorted(target_gpus)}."
+            live_uuids = {g: str(u).strip() for g, u in (target_uuids or {}).items() if g in target_gpus and str(u).strip()}
+            if rec_uuid_set and live_uuids:
+                missing_u = [f"GPU {g} ({u})" for g, u in sorted(live_uuids.items()) if u.lower() not in rec_uuid_set]
+                if missing_u:
+                    return (
+                        False,
+                        f"Soak receipt GPU UUIDs do not cover target {', '.join(missing_u)} "
+                        "(cards changed or reordered); re-run a 30-min soak before persisting.",
+                    )
+                # Still verify any target GPU lacking a live UUID by index.
+                unmapped = {g for g in target_gpus if g not in live_uuids}
+                if unmapped:
+                    rec_gpus = data.get("target_gpus")
+                    if not isinstance(rec_gpus, list) or not unmapped.issubset({int(g) for g in rec_gpus}):
+                        return False, f"Soak receipt GPUs {rec_gpus} do not cover target GPUs {sorted(target_gpus)}."
+            else:
+                if live_uuids and not rec_uuid_set:
+                    legacy_no_uuid = True
+                rec_gpus = data.get("target_gpus")
+                if not isinstance(rec_gpus, list) or not set(target_gpus).issubset({int(g) for g in rec_gpus}):
+                    return False, f"Soak receipt GPUs {rec_gpus} do not cover target GPUs {sorted(target_gpus)}."
+
         if p0_active is not None:
             if data.get("p0_active") != p0_active:
                 return False, f"Soak receipt P0 state ({data.get('p0_active')}) does not match current P0 state ({p0_active})."
-        applied = data.get("applied_offsets")
-        if expected_offsets and isinstance(applied, dict):
+
+        def _lookup_entry(g: int) -> dict[str, Any] | None:
+            live_u = str((target_uuids or {}).get(g) or "").strip().lower()
+            if live_u and applied_by_uuid:
+                return applied_by_uuid.get(live_u)
+            if isinstance(applied, dict):
+                ent = applied.get(str(g))
+                if isinstance(ent, dict):
+                    rec_u = str(ent.get("uuid") or "").strip().lower()
+                    if live_u and rec_u and rec_u != live_u:
+                        return None
+                    return ent
+            return None
+
+        if expected_offsets and (isinstance(applied, dict) or applied_by_uuid):
             for g, (exp_gpc, exp_mem) in expected_offsets.items():
-                entry = applied.get(str(g))
+                entry = _lookup_entry(g)
                 if not isinstance(entry, dict):
-                    return False, f"Soak receipt lacks applied offset record for GPU {g}."
+                    return False, f"Soak receipt lacks matching applied offset record for GPU {g}."
                 got_gpc = int(entry.get("gpc_mhz") or 0)
                 got_mem = int(entry.get("mem_mhz") or 0)
                 if got_gpc < exp_gpc or got_mem < exp_mem:
@@ -794,10 +1029,10 @@ def has_valid_soak_receipt(
                         "Re-run a 30-min soak at the target profile before persisting.",
                     )
         if expected_pls:
-            if not isinstance(applied, dict):
+            if not isinstance(applied, dict) and not applied_by_uuid:
                 return False, "Soak receipt lacks applied_offsets power-limit records for requested persistence."
             for g, exp_pl in expected_pls.items():
-                entry = applied.get(str(g))
+                entry = _lookup_entry(g)
                 if not isinstance(entry, dict) or entry.get("pl_w") is None:
                     return False, f"Soak receipt lacks recorded power limit (pl_w) for GPU {g}."
                 got_pl = int(entry["pl_w"])
@@ -808,10 +1043,10 @@ def has_valid_soak_receipt(
                         "Re-run a 30-min soak at the target power limit before persisting.",
                     )
         if expected_caps:
-            if not isinstance(applied, dict):
+            if not isinstance(applied, dict) and not applied_by_uuid:
                 return False, "Soak receipt lacks applied_offsets clock-cap records for requested persistence."
             for g, exp_cap in expected_caps.items():
-                entry = applied.get(str(g))
+                entry = _lookup_entry(g)
                 if not isinstance(entry, dict):
                     return False, f"Soak receipt lacks applied record for GPU {g}."
                 exp_c = int(exp_cap)
@@ -835,6 +1070,7 @@ def has_valid_soak_receipt(
                         f"Soak receipt GPU {g} soaked at cap {got_lbl}, below requested cap {exp_lbl}. "
                         "Re-run a 30-min soak at the target clock cap before persisting.",
                     )
-        return True, f"Verified soak receipt from {data.get('timestamp_utc', 'unknown')} ({data.get('duration_s')}s, 0 Xids)."
+        legacy_note = " (legacy index-only receipt; re-run soak to bind by GPU UUID)" if legacy_no_uuid else ""
+        return True, f"Verified soak receipt from {data.get('timestamp_utc', 'unknown')} ({data.get('duration_s')}s, 0 Xids){legacy_note}."
     except Exception as ex:
         return False, f"Unreadable soak receipt: {ex}"

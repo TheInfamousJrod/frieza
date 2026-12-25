@@ -673,7 +673,7 @@ class TestV015Integration(unittest.TestCase):
             check=False,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("0.1.5", r.stdout)
+        self.assertIn("0.2.0", r.stdout)
 
     def test_cli_safe_unbinned_default_and_explicit_mem_override(self):
         import io
@@ -722,14 +722,14 @@ class TestV015Integration(unittest.TestCase):
             self.assertTrue(any("MEM=+1500 MHz" in n for n in p_p2["notes"]))
             self.assertTrue(any("safe unbinned memory offset +1500 MHz" in n for n in p_p2["notes"]))
 
-    def test_version_015_consistency(self):
+    def test_version_020_consistency(self):
         from frieza import __version__
 
-        self.assertEqual(__version__, "0.1.5")
-        self.assertIn('version = "0.1.5"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('"frieza 0.1.5"', (REPO_ROOT / "packaging/frieza.1").read_text(encoding="utf-8"))
-        self.assertIn('version = "0.1.5"', (REPO_ROOT / "flake.nix").read_text(encoding="utf-8"))
-        self.assertIn("pkgver=0.1.5", (REPO_ROOT / "packaging/aur/PKGBUILD").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.2.0")
+        self.assertIn('version = "0.2.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('"frieza 0.2.0"', (REPO_ROOT / "packaging/frieza.1").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.2.0"', (REPO_ROOT / "flake.nix").read_text(encoding="utf-8"))
+        self.assertIn("pkgver=0.2.0", (REPO_ROOT / "packaging/aur/PKGBUILD").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

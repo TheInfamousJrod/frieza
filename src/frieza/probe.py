@@ -13,9 +13,8 @@ from frieza.bootloaders import detect_bootloader
 from frieza.distros import detect_distro
 from frieza.nvml import NVMLClient
 from frieza.profiles import file_enables_p0
-from frieza.thermals import is_root, normalize_bdf, query_gpus, read_xid_count, resolve_user_home
+from frieza.thermals import RTX_3090_PCI_ID, is_root, is_rtx_3090, normalize_bdf, query_gpus, read_xid_count, resolve_user_home
 
-RTX_3090_PCI_ID = "10de:2204"
 P0_PROFILE_TOKEN = "0x166c5e"
 
 
@@ -813,6 +812,8 @@ def build_eligibility_matrix(
     gpu_unlock: dict[str, Any],
     cpu: dict[str, Any],
     boot: dict[str, Any],
+    nccl_graph: dict[str, Any] | None = None,
+    boot_guard: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Classify every RTX 3090 optimization into clear sudo/reboot/manual tiers."""
     g3090 = [g for g in gpus if g.get("is_3090")]
@@ -824,6 +825,17 @@ def build_eligibility_matrix(
     nvl_pairs = topology.get("nvlink_pairs_count", 0)
 
     items: list[dict[str, Any]] = []
+
+    if boot_guard and boot_guard.get("status") == "DANGER_NEXT_BOOT_REGRESSION":
+        items.append(
+            {
+                "id": "boot_guard",
+                "title": "Next-Boot Kernel / Module Safety",
+                "status": "WARNING_NEXT_BOOT_REGRESSION",
+                "summary": str(boot_guard.get("headline") or "Next-boot kernel drops active GPU override/DKMS modules."),
+                "command": "./frieza guard",
+            }
+        )
 
     if p0.get("driver_supported") is False:
         p0_status = "UNSUPPORTED_DRIVER"
@@ -859,6 +871,34 @@ def build_eligibility_matrix(
                 "command": "./frieza comm install --engine vllm --target-dir <path>",
             }
         )
+        if nccl_graph:
+            dev_csv = ",".join(str(d) for d in nccl_graph.get("devs") or [])
+            items.append(
+                {
+                    "id": "nccl_tune",
+                    "title": "NCCL Tree AllReduce Graph",
+                    "status": "ALREADY_ACTIVE",
+                    "summary": (
+                        f"Tuned NCCL graph active for TP={nccl_graph.get('world_size')} (GPUs {dev_csv}; "
+                        f"Ring speed {nccl_graph.get('ring_speedintra'):g}/{nccl_graph.get('ring_speedinter'):g}, "
+                        "Ring kept legal for int8 AllGather/Broadcast)."
+                    ),
+                    "command": "./frieza tune-nccl --revert",
+                }
+            )
+        else:
+            items.append(
+                {
+                    "id": "nccl_tune",
+                    "title": "NCCL Tree AllReduce Graph",
+                    "status": "OPTIONAL_ENGINE",
+                    "summary": (
+                        "Non-root PyTorch probe testing Ring vs Tree large-message AllReduce "
+                        "(writes ~/.config/frieza/nccl_graph.xml only if Tree wins and int8 AllGather passes)."
+                    ),
+                    "command": "./frieza tune-nccl",
+                }
+            )
 
     gov_ok = cpu.get("governor") == "performance"
     items.append(
@@ -1076,10 +1116,10 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
             bdf = g["pci_bus_id"]
             sys_info = _read_sysfs_pci(bdf) if bdf != "n/a" else {}
             qd = q_details.get(bdf, {})
-            pci_id = sys_info.get("pci_id", "")
-            is_3090 = ("3090" in g["name"]) or (pci_id == RTX_3090_PCI_ID)
+            pci_id = sys_info.get("pci_id") or qd.get("devid_raw", "")
+            is_3090 = is_rtx_3090(name=g["name"], pci_id=pci_id)
             g["is_3090"] = is_3090
-            g["pci_id"] = pci_id or qd.get("devid_raw", "")
+            g["pci_id"] = pci_id
             g["subsystem_id"] = sys_info.get("subsystem_id") or qd.get("subsys_raw", "")
             g["bar1_mib"] = qd.get("bar1_mib") or sys_info.get("bar1_mib")
             g["vbios"] = qd.get("vbios", "unknown")
@@ -1143,7 +1183,17 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
         "p2p_total_3090_pairs": p2p_tot,
     }
 
-    opts = build_eligibility_matrix(rows, topology, driver, p0, gpu_unlock, cpu, boot)
+    from frieza.guard import run_guard
+    from frieza.nccl_tune import default_nccl_graph_path, inspect_nccl_graph_xml
+
+    nccl_graph = inspect_nccl_graph_xml(default_nccl_graph_path())
+    boot_guard = run_guard()
+    if boot_guard.get("status") == "DANGER_NEXT_BOOT_REGRESSION":
+        for reg in boot_guard.get("regressions") or []:
+            host_audit.setdefault("warnings", []).append(f"[BOOT GUARD] {reg}")
+    opts = build_eligibility_matrix(
+        rows, topology, driver, p0, gpu_unlock, cpu, boot, nccl_graph=nccl_graph, boot_guard=boot_guard
+    )
     return {
         "distro": {
             "id": distro.id,
@@ -1155,11 +1205,13 @@ def run_probe(gddr6x_bin: str = "") -> dict[str, Any]:
             "pkg_manager": distro.pkg_manager,
         },
         "boot": boot,
+        "boot_guard": boot_guard,
         "secure_boot": secure_boot,
         "cpu": cpu,
         "driver": driver,
         "p0_profile": p0,
         "gpu_unlock": gpu_unlock,
+        "nccl_graph": nccl_graph,
         "host_audit": host_audit,
         "xid_count": xids,
         "gpus": rows,

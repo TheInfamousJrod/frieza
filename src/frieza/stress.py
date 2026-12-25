@@ -719,9 +719,11 @@ def run_tune(
 
     nvml = NVMLClient(gpu_ids)
     report: dict[str, Any] = {
+        "schema_version": 2,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "p0_active": p0_active,
         "gpus": {},
+        "gpus_by_uuid": {},
     }
     orig_offsets: dict[int, tuple[int, int]] = {}
     try:
@@ -829,9 +831,12 @@ def run_tune(
                 if og == 0:
                     subprocess.run(["nvidia-smi", "-i", str(g), "-rgc"], check=False, stdout=subprocess.DEVNULL)
             rmeta = meta_by_idx.get(g) or {}
+            gpu_uuid = str(rmeta.get("uuid") or "").strip()
             rec_gpc = _step_backoff(gpc_passed)
             rec_mem = _step_backoff(mem_passed)
-            report["gpus"][str(g)] = {
+            gpu_entry = {
+                "index": g,
+                "uuid": gpu_uuid,
                 "name": rmeta.get("name", ""),
                 "pci_bus_id": rmeta.get("pci_bus_id", ""),
                 "max_passed_gpc_mhz": best_gpc,
@@ -842,6 +847,9 @@ def run_tune(
                 "best_mem_mhz": rec_mem,
                 "history": history,
             }
+            report["gpus"][str(g)] = gpu_entry
+            if gpu_uuid:
+                report["gpus_by_uuid"][gpu_uuid] = dict(gpu_entry)
     finally:
         nvml.close()
 

@@ -77,5 +77,5 @@ frieza --check-update
 Or press `u` from the interactive main menu. On Ubuntu/Debian systems installed from the signed APT repository, update Frieza automatically with:
 
 ```bash
-sudo apt update && sudo apt upgrade frieza
+sudo apt update && sudo apt install --only-upgrade frieza
 ```

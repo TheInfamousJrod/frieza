@@ -20,6 +20,9 @@ try:
 except ImportError:  # Windows
     pwd = None  # type: ignore[assignment]
 
+RTX_3090_PCI_ID = "10de:2204"
+RTX_3090_TI_PCI_ID = "10de:2203"
+
 U32, Handle = c.c_uint32, c.c_void_p
 CHANNELS = 32
 HOTSPOT, MEMORY = 1, 3
@@ -112,6 +115,37 @@ def normalize_bdf(raw: str) -> str:
     if len(parts) == 3 and len(parts[0]) == 8:
         parts[0] = parts[0][-4:]
     return ":".join(parts)
+
+
+def read_sysfs_pci_id(bdf: str) -> str:
+    """Read normalized 'vvvv:dddd' PCI vendor:device ID from sysfs (empty string if unavailable)."""
+    if not bdf or bdf == "n/a":
+        return ""
+    base = Path("/sys/bus/pci/devices") / normalize_bdf(bdf)
+    try:
+        v = (base / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower().replace("0x", "")
+        d = (base / "device").read_text(encoding="utf-8", errors="replace").strip().lower().replace("0x", "")
+    except OSError:
+        return ""
+    return f"{v}:{d}" if (v and d) else ""
+
+
+def is_rtx_3090(name: str = "", pci_id: str = "", bdf: str = "", *, strict_pci: bool = False) -> bool:
+    """Return True strictly for RTX 3090 (10de:2204); excludes RTX 3090 Ti (10de:2203).
+
+    Uses PCI ID (or sysfs lookup via BDF) whenever present; falls back to name
+    matching ('3090' in name and 'ti' not in name.lower()) only when PCI ID is
+    absent and strict_pci is False.
+    """
+    pid = (pci_id or "").strip().lower()
+    if not pid and bdf and bdf != "n/a":
+        pid = read_sysfs_pci_id(bdf)
+    if pid:
+        return pid == RTX_3090_PCI_ID
+    if strict_pci:
+        return False
+    low = (name or "").lower()
+    return ("3090" in low) and ("ti" not in low)
 
 
 def safe_float(raw: str) -> float | None:
@@ -385,6 +419,11 @@ def query_gpus(
         return [], {}
 
     rows, bdf_to_idx = parse_nvidia_smi_rows(p.stdout, gpu_filter=gpu_filter)
+    for r in rows:
+        if not r.get("pci_id") and r.get("pci_bus_id") and r["pci_bus_id"] != "n/a":
+            pid = read_sysfs_pci_id(r["pci_bus_id"])
+            if pid:
+                r["pci_id"] = pid
 
     owned = False
     if channels is None:
@@ -402,6 +441,7 @@ def query_gpus(
             if owned:
                 channels.close()
 
+    # GA102 BAR0 GDDR6X fallback intentionally supports both RTX 3090 and RTX 3090 Ti.
     if any(r["junc_c"] is None and not r["needs_reset"] and "3090" in r["name"] for r in rows) and gddr6x_bin:
         missing = {
             r["pci_bus_id"]: r["index"]

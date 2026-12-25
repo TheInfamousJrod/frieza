@@ -388,11 +388,11 @@ class TestProfilesAndSafety(unittest.TestCase):
             finally:
                 fg2.__exit__(None, None, None)
 
-        # validate_systemd_binary rejects non-executable cli.py
+        # validate_systemd_binary rejects non-executable cli.py (when no system frieza binary on PATH)
         with tempfile.TemporaryDirectory() as td:
             cli_py = Path(td) / "cli.py"
             cli_py.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
+            with patch("frieza.profiles.shutil.which", return_value=None), self.assertRaises(ValueError):
                 validate_systemd_binary(str(cli_py))
 
         # stock preset uses pl_w=350 and multi-GPU >330W emits warning

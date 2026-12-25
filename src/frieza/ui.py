@@ -360,6 +360,8 @@ class UI:
             return self.pill("- N/A", "muted")
         if category == "WARNING_SMALL_BAR1_HANG_RISK":
             return self.pill("! WARNING", "amber")
+        if category == "WARNING_NEXT_BOOT_REGRESSION":
+            return self.pill("! BOOT RISK", "red")
         if category == "WARNING":
             return self.pill("! WARNING", "amber")
         if category == "FAIL":

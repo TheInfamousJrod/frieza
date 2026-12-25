@@ -10,7 +10,7 @@ import subprocess
 from typing import Any
 
 from frieza import __version__
-from frieza.thermals import chown_to_invoking_user, is_root, resolve_user_home
+from frieza.thermals import chown_to_invoking_user, is_root, is_rtx_3090, resolve_user_home
 
 REPO_URL = "https://github.com/TheInfamousJrod/frieza"
 REPO_DISPLAY = "github.com/TheInfamousJrod/frieza"
@@ -30,6 +30,7 @@ OPT_LABELS = {
     "vf_profile": "V/F Undervolt + Clamp",
     "soak_certified": "30-Min Thermal Soak",
     "comm_patch": "Multi-GPU Comm Patch",
+    "nccl_tune": "NCCL Tree AllReduce Graph",
 }
 
 
@@ -158,7 +159,7 @@ def stock_reference_baseline(after: dict[str, Any]) -> dict[str, Any]:
     n = max(1, int(after.get("gpu_count", 1)))
     p2p_total = int(after.get("p2p_total_pairs") or (n * (n - 1)))
     nvlink_pairs = int(after.get("nvlink_pairs", 0))
-    is_3090 = "3090" in str(after.get("gpu_model", "RTX 3090"))
+    is_3090 = is_rtx_3090(name=str(after.get("gpu_model", "RTX 3090")))
     return {
         "schema_version": 1,
         "label": "Stock 3090 Reference" if is_3090 else "Reference Baseline",

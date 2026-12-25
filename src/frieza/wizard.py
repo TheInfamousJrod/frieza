@@ -15,6 +15,7 @@ from typing import Any, Callable
 from frieza import __version__
 from frieza.comm.patch_sglang import patch_sglang
 from frieza.comm.patch_vllm import patch_vllm
+from frieza.nccl_tune import DEFAULT_MIN_GAIN_PCT, default_nccl_graph_path, inspect_nccl_graph_xml, run_tune_nccl
 from frieza.nvml import NVMLClient
 from frieza.probe import detect_humming_version, detect_inference_engines, run_probe
 from frieza.profiles import (
@@ -29,6 +30,7 @@ from frieza.profiles import (
     collect_profile_status,
     detect_p0_active,
     load_binning_specs,
+    load_binning_specs_checked,
     parse_gpu_list,
     resolve_specs,
     validate_spec,
@@ -237,6 +239,11 @@ def _describe_item(opt_id: str, status: str, summary: str, acs_count: int = 0, g
             f"Installs reversible custom AllReduce/AllGather communicators into your vLLM or SGLang package (requires nvcc + ninja for first-run JIT; {s_clean}).",
             "~1.1x-3.3x lower small/medium AllReduce micro-latency vs stock NCCL (typically ~0-5% end-to-end decode gain; on 2x NVLink stock CustomAR can match or beat it).",
         )
+    if opt_id == "nccl_tune":
+        return (
+            f"Non-root PyTorch probe benchmarking default/Ring vs Tree large-message AllReduce and rewriting only Ring speedintra/speedinter ({s_clean}).",
+            "Can accelerate large-message prefill AllReduce (up to ~1.4x on 4x RTX 3090 topologies) while keeping Ring legal for int8 AllGather/Broadcast; fails closed if Tree does not win.",
+        )
     return (summary, "Improves RTX 3090 inference performance or stability.")
 
 
@@ -252,6 +259,7 @@ def _detailed_explain(item: WizardItem) -> list[str]:
         "shm_hugepages": "sudo ./frieza apply shm-hugepages --revert --yes",
         "pcie_acs": "sudo ./frieza apply pcie-acs --revert --yes  (or reboot)",
         "comm_patch": "./frieza comm revert --engine <vllm|sglang> --target-dir <path>",
+        "nccl_tune": "./frieza tune-nccl --revert",
     }
     caveat_map = {
         "p0_unlock": "Takes effect on newly launched CUDA processes (restart running vLLM/SGLang engines). Requires driver >= 595.45.4.",
@@ -262,6 +270,7 @@ def _detailed_explain(item: WizardItem) -> list[str]:
         "tensor_unlock": "External out-of-tree DKMS module; requires MOK enrollment if Secure Boot is enabled.",
         "p2p_driver": "External patched open-gpu-kernel-modules build; requires 24+ GiB BAR1 and MOK enrollment if Secure Boot is enabled.",
         "comm_patch": "Applies to bare-metal Python packages (not running Docker images). First run JIT-compiles CUDA kernels.",
+        "nccl_tune": "Non-root PyTorch probe on idle multi-GPU rigs (TP=2/4/6/8). Never sets raw NCCL_ALGO=Tree; writes ~/.config/frieza/nccl_graph.xml only after int8 AllGather, Broadcast, BF16/FP16 parity, and gain threshold pass.",
     }
     lines = [
         f"What   : {item.what}",
@@ -412,8 +421,9 @@ def build_wizard_items(probe: dict[str, Any]) -> tuple[list[WizardItem], list[di
         _add_opt("rebar", "manual", "upstream_manual")
     _add_opt("bios_checklist", "manual", "upstream_manual")
 
-    # 5. Optional zero-sudo engine communicator
+    # 5. Optional zero-sudo engine communicator & NCCL graph tuner
     _add_opt("comm_patch", "optional_comm", "optional")
+    _add_opt("nccl_tune", "optional_nccl", "optional")
 
     # Guarantee 1..N numbering always matches _GROUP_HEADERS display order.
     grp_order = {k: idx for idx, (k, _) in enumerate(_GROUP_HEADERS)}
@@ -798,14 +808,15 @@ class WizardSession:
         m_spec, w_spec = resolve_specs(prof, mem=mem_override)
         per_gpu_main: dict[int, Any] | None = None
         per_gpu_worker: dict[int, Any] | None = None
+        bin_warns: list[str] = []
         if use_bin and prof.is_oc:
-            bin_map = load_binning_specs(bin_file)
+            bin_map, bin_warns = load_binning_specs_checked(bin_file, live_gpus=st["gpus"])
             per_gpu_main = {g: replace(m_spec, gpc_mhz=bin_map[g][0], mem_mhz=bin_map[g][1]) for g in main_gpus if g in bin_map}
             if w_spec and worker_gpus:
                 per_gpu_worker = {g: replace(w_spec, gpc_mhz=bin_map[g][0], mem_mhz=bin_map[g][1]) for g in worker_gpus if g in bin_map}
 
         is_single = len(main_gpus) == 1 and not worker_gpus
-        warns = validate_spec("main", m_spec, prof.name == "sprint", p0, single_gpu=is_single)
+        warns = list(bin_warns) + validate_spec("main", m_spec, prof.name == "sprint", p0, single_gpu=is_single)
         if per_gpu_main:
             for g, gs in per_gpu_main.items():
                 warns += validate_spec(f"main(G{g})", gs, prof.name == "sprint", p0, single_gpu=is_single)
@@ -995,6 +1006,58 @@ class WizardSession:
             return self._manual_comm_prompt(action)
         return False
 
+    def _interactive_tune_nccl_flow(self) -> bool:
+        from frieza.cli import _render_tune_nccl_result
+
+        existing = inspect_nccl_graph_xml(default_nccl_graph_path())
+        if existing is not None:
+            dev_csv = ",".join(str(d) for d in existing.get("devs") or [])
+            print(
+                self.ui.card(
+                    "NCCL GRAPH STATUS",
+                    [
+                        f"Active file : {existing['path']}",
+                        f"Topology    : TP={existing['world_size']} (GPUs {dev_csv})",
+                        f"Ring speeds : speedintra={existing['ring_speedintra']:g}, speedinter={existing['ring_speedinter']:g} (Tree {existing['tree_speedintra']:g}/{existing['tree_speedinter']:g})",
+                    ],
+                    accent="green",
+                )
+            )
+            act = self._ask_choice("\nAction: [t] Re-run tune-nccl probe  [r] Revert to stock NCCL  [s] Skip [s]: ", {"t", "r", "s"}, default="s")
+            if act is None or act == "s":
+                return False
+            if act == "r":
+                res_rev = run_tune_nccl(revert=True)
+                print(_render_tune_nccl_result(self.ui, res_rev))
+                return res_rev.get("status") == "reverted"
+
+        if not _has_torch():
+            self._print_error(
+                "PyTorch with CUDA is required for `frieza tune-nccl` (not installed in this Python). "
+                "Activate your vLLM/SGLang virtualenv (or install via `pip install -e .[gpu]`)."
+            )
+            return False
+
+        g_raw = self._ask("GPUs to probe (2/4/6/8 comma-separated, blank for auto): ", default="")
+        if g_raw is None:
+            return False
+        min_gain = self._ask_number(
+            f"Minimum % speedup at gate size to enable graph [{DEFAULT_MIN_GAIN_PCT:g}]: ",
+            default=f"{DEFAULT_MIN_GAIN_PCT:g}",
+            kind=float,
+            min_val=0.0,
+        )
+        if min_gain is None:
+            return False
+        prev = run_tune_nccl(gpus_raw=g_raw, min_gain_pct=min_gain, dry_run=True)
+        print(_render_tune_nccl_result(self.ui, prev))
+        confirm = self._ask("\nRun non-root NCCL Ring-vs-Tree probe now? [y/N]: ", default="n")
+        if not _is_yes(confirm):
+            return False
+        res = run_tune_nccl(gpus_raw=g_raw, min_gain_pct=min_gain, dry_run=False)
+        print(_render_tune_nccl_result(self.ui, res))
+        return bool(res.get("enabled"))
+
     def _run_item(self, item: WizardItem, probe: dict[str, Any], manual_commands: list[str]) -> bool:
         from frieza.cli import _render_apply_result, _render_upstream_guide, _render_vbios
 
@@ -1134,6 +1197,9 @@ class WizardSession:
 
             if iid == "comm_patch":
                 return self._interactive_comm_flow(action="install")
+
+            if iid == "nccl_tune":
+                return self._interactive_tune_nccl_flow()
 
             self._print_error(f"Unknown wizard item '{iid}'.")
             return False
@@ -1670,10 +1736,11 @@ class WizardSession:
                 "1  Bench (~30s, PyTorch, no sudo): BF16/FP16 TFLOPS, GDDR6X BW, P2P (saves latest_bench.json)",
                 "2  Tune (sudo + PyTorch + idle GPUs): per-card V/F & GDDR6X OC binning",
                 "3  Soak (30-min default): thermal stability certifier (live API or standalone PyTorch)",
+                "4  Tune NCCL (no sudo + PyTorch, 2+ GPUs): Ring vs Tree AllReduce graph auto-tuner",
                 "b  Back",
             ]
             print(self.ui.card("BENCHMARK, TUNE & SOAK", lines, accent="cyan"))
-            ans = self._ask("\nSelect [1-3, b] [b]: ", default="b")
+            ans = self._ask("\nSelect [1-4, b] [b]: ", default="b")
             if ans is None:
                 return
             low = ans.lower()
@@ -1705,6 +1772,9 @@ class WizardSession:
                     if manual_commands:
                         print()
                         self._print_manual_commands(manual_commands)
+                    self._pause()
+                elif low == "4":
+                    self._interactive_tune_nccl_flow()
                     self._pause()
                 else:
                     print(self.ui.c("amber", "Unrecognized selection."))

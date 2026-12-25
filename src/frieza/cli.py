@@ -14,6 +14,14 @@ import urllib.request
 from frieza import __version__
 from frieza.comm.patch_sglang import patch_sglang
 from frieza.comm.patch_vllm import patch_vllm
+from frieza.guard import run_guard
+from frieza.nccl_tune import (
+    CONTAINER_NCCL_GRAPH_PATH,
+    DEFAULT_MIN_GAIN_PCT,
+    default_nccl_graph_path,
+    inspect_nccl_graph_xml,
+    run_tune_nccl,
+)
 from frieza.nvml import NVMLClient
 from frieza.probe import detect_humming_version, run_probe
 from frieza.profiles import (
@@ -30,6 +38,7 @@ from frieza.profiles import (
     has_valid_soak_receipt,
     install_systemd_unit,
     load_binning_specs,
+    load_binning_specs_checked,
     parse_gpu_list,
     remove_systemd_unit,
     resolve_specs,
@@ -116,14 +125,14 @@ def _check_update(as_json: bool = False) -> int:
                     "latest": latest,
                     "update_available": newer,
                     "release_url": url,
-                    "apt_command": "sudo apt update && sudo apt upgrade frieza",
+                    "apt_command": "sudo apt update && sudo apt install --only-upgrade frieza",
                 },
                 indent=2,
             )
         )
     elif newer:
         print(f"Update available: v{__version__} -> v{latest}")
-        print("Ubuntu/Debian APT: sudo apt update && sudo apt upgrade frieza")
+        print("Ubuntu/Debian APT: sudo apt update && sudo apt install --only-upgrade frieza")
         print(f"Release page: {url}")
     else:
         print(f"frieza v{__version__} is up to date (latest: v{latest}).")
@@ -205,6 +214,17 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
         overview.append(f"{ui.c('muted', 'Snapshots')}   Snapper/Btrfs detected")
     if sb_s == "enabled":
         overview.append(f"{ui.c('muted', 'SecureBoot')}  Enabled (out-of-tree DKMS/P2P modules require MOK enrollment)")
+    bg = data.get("boot_guard")
+    if isinstance(bg, dict) and bg.get("status"):
+        bg_st = str(bg["status"])
+        bg_pill = (
+            ui.pill("! BOOT RISK", "red")
+            if bg_st == "DANGER_NEXT_BOOT_REGRESSION"
+            else (ui.pill("OK", "green") if bg_st == "OK" else ui.pill(bg_st, "amber"))
+        )
+        overview.append(
+            f"{ui.c('muted', 'Boot Guard')}  {bg_pill}  running {bg.get('running_kernel', '?')} -> next {bg.get('next_kernel', 'unknown')}"
+        )
     overview.append(f"{ui.c('muted', 'Notes')}       VRAM = backside GDDR6X junction (98 C ceiling)  {ui.g.dot}  Xid = kernel GPU fault log (0 = clean)")
     out.append(ui.card("SYSTEM OVERVIEW", overview, accent="green" if done == total_scored else "border"))
     out.append("")
@@ -295,6 +315,7 @@ def _render_doctor(ui: UI, data: dict[str, Any]) -> str:
 
 def _render_plan(ui: UI, data: dict[str, Any]) -> str:
     groups = [
+        ("WARNING_NEXT_BOOT_REGRESSION", "WARNING: ACTION REQUIRED", "red"),
         ("WARNING_SMALL_BAR1_HANG_RISK", "WARNING: ACTION REQUIRED", "amber"),
         ("ELIGIBLE_NO_SUDO", "STEP 1: NO SUDO REQUIRED", "cyan"),
         ("OPTIONAL_ENGINE", "OPTIONAL: ENGINE COMMUNICATORS", "cyan"),
@@ -482,6 +503,124 @@ def _render_tune_result(ui: UI, res: dict[str, Any]) -> str:
     return ui.banner_unlocked("Per-Card Binning Complete", lines, badge="TUNED", raw_lines=True)
 
 
+def _render_tune_nccl_result(ui: UI, res: dict[str, Any]) -> str:
+    status = res.get("status")
+    if status == "dry-run":
+        sz_s = ", ".join(s["size_name"] for s in (res.get("sizes") or []))
+        lines = [
+            f"GPUs          : {res.get('gpus')} (TP={res.get('tp')})",
+            f"Dtype         : {res.get('dtype')}",
+            f"Payload sizes : {sz_s}",
+            f"Gate size     : {res.get('gate_size')} (min gain +{res.get('min_gain_pct')}%)",
+            f"Output path   : {res.get('out_path')}",
+            "",
+            *(res.get("phases") or []),
+        ]
+        return ui.card("TUNE-NCCL DRY-RUN", lines, accent="cyan")
+
+    if status in ("reverted", "not_found"):
+        return ui.card("TUNE-NCCL REVERT", [str(res.get("message") or "")], accent="cyan")
+
+    rows: list[list[str]] = []
+    for r in res.get("rows") or []:
+        def_s = f"{r['default_us']:.1f} us" if r.get("default_us") is not None else "n/a"
+        tr_s = f"{r['tree_us']:.1f} us" if r.get("tree_us") is not None else "n/a"
+        gr_s = f"{r['graph_us']:.1f} us" if r.get("graph_us") is not None else "n/a"
+        gain_s = f"{r['graph_gain_pct']:+.1f}%" if r.get("graph_gain_pct") is not None else (
+            f"{r['tree_gain_pct']:+.1f}% (tree)" if r.get("tree_gain_pct") is not None else "n/a"
+        )
+        bw_val = r.get("graph_busbw_gbs") if r.get("graph_busbw_gbs") is not None else r.get("default_busbw_gbs")
+        bw_s = f"{bw_val:.1f} GB/s" if bw_val is not None else "n/a"
+        rows.append([str(r.get("size_name", "")), def_s, tr_s, gr_s, gain_s, bw_s])
+
+    lines: list[str] = []
+    if rows:
+        lines.extend(
+            ui.table(
+                ["SIZE", "DEFAULT", "FORCED TREE", "GRAPH FILE", "GAIN", "BUSBW"],
+                rows,
+                aligns=["l", "r", "r", "r", "r", "r"],
+            )
+        )
+        lines.append("")
+
+    gs = res.get("graph_summary") or {}
+    if gs:
+        lines.append(
+            f"Ring rewrite  : speedintra {gs.get('ring_speedintra_before'):g} -> {gs.get('ring_speedintra_after'):g}, "
+            f"speedinter {gs.get('ring_speedinter_before'):g} -> {gs.get('ring_speedinter_after'):g} "
+            f"(Tree {gs.get('tree_speedintra'):g}/{gs.get('tree_speedinter'):g} untouched)"
+        )
+    if res.get("default_us") is not None and res.get("graph_us") is not None and res.get("gain_pct") is not None:
+        lines.append(
+            f"Gate ({res.get('gate_size')}) : {res['default_us']:.1f} -> {res['graph_us']:.1f} us "
+            f"({res['gain_pct']:+.2f}%, {res.get('speedup_x', 1.0):.2f}x, threshold +{res.get('min_gain_pct')}%)"
+        )
+    xid_s = "n/a" if res.get("new_xids") is None else str(res.get("new_xids"))
+    ag_s = "PASS" if res.get("int8_allgather_ok") else "FAIL"
+    bc_s = "PASS" if res.get("broadcast_ok") else "FAIL"
+    pr_s = "PASS" if res.get("parity_ok") else "FAIL"
+    lines.append(f"Validation    : int8 AllGather {ag_s}  {ui.g.dot}  Broadcast {bc_s}  {ui.g.dot}  BF16/FP16 Parity {pr_s}  {ui.g.dot}  New Xids: {xid_s}")
+
+    for reason in res.get("reasons") or []:
+        lines.append(ui.c("amber", f"Reason: {reason}"))
+    for note in res.get("notes") or []:
+        lines.append(ui.c("muted", str(note)))
+
+    if res.get("enabled"):
+        return ui.banner_unlocked("NCCL Tree AllReduce Graph Enabled", lines, badge="TUNED", raw_lines=True)
+    new_xids = res.get("new_xids")
+    accent = "red" if (new_xids is not None and new_xids > 0) else "amber"
+    return ui.card("TUNE-NCCL: STOCK NCCL REMAINS ACTIVE", lines, accent=accent)
+
+
+def _render_guard_result(ui: UI, res: dict[str, Any]) -> str:
+    st = str(res.get("status") or "UNKNOWN")
+    lines = [
+        f"Bootloader     : {res.get('bootloader', 'unknown')}",
+        f"Running kernel : {res.get('running_kernel', 'unknown')}",
+        f"Next kernel    : {res.get('next_kernel', 'unknown')} ({res.get('next_kernel_source', '')})",
+        f"Reboot pending : {'yes' if res.get('reboot_required') else 'no'}"
+        + (f" ({', '.join(res.get('reboot_required_pkgs') or [])})" if res.get("reboot_required_pkgs") else ""),
+        f"APT holds      : {', '.join(res.get('apt_holds') or []) or 'none'}",
+        "",
+    ]
+    rmods = res.get("running_modules") or {}
+    nmods = res.get("next_modules") or {}
+    rows = []
+    for mod in ("nvidia", "nvidia-uvm", "gpu_unlock"):
+        rk = (rmods.get(mod) or {}).get("kind", "missing")
+        nk = (nmods.get(mod) or {}).get("kind", "unknown")
+        rp = (rmods.get(mod) or {}).get("path") or "-"
+        np = (nmods.get(mod) or {}).get("path") or "-"
+        rows.append([mod, rk, nk, Path(rp).parent.name if rp != "-" else "-", Path(np).parent.name if np != "-" else "-"])
+    lines.extend(ui.table(["MODULE", "RUNNING", "NEXT BOOT", "RUN DIR", "NEXT DIR"], rows, aligns=["l", "l", "l", "l", "l"]))
+
+    if res.get("dkms"):
+        lines.append("")
+        d_str = ", ".join(f"{d['module']}/{d['version']}@{d['kernel']}({d['state']})" for d in res["dkms"][:6])
+        lines.append(f"DKMS           : {d_str}")
+
+    if res.get("regressions"):
+        lines.append("")
+        for reg in res["regressions"]:
+            lines.append(ui.c("red", f"! {reg}"))
+    if res.get("warnings"):
+        lines.append("")
+        for w in res["warnings"]:
+            lines.append(ui.c("amber", f"! {w}"))
+    if res.get("remediations"):
+        lines.append("")
+        for rem in res["remediations"]:
+            lines.append(ui.c("cyan", f"{ui.g.arrow} {rem}"))
+
+    if st == "DANGER_NEXT_BOOT_REGRESSION":
+        return ui.card("BOOT GUARD: NEXT-BOOT REGRESSION DETECTED", lines, accent="red")
+    if st == "OK":
+        return ui.banner_unlocked("Next-Boot Kernel & GPU Modules Verified", lines, badge="GUARD", raw_lines=True)
+    return ui.card(f"BOOT GUARD ({st})", lines, accent="amber")
+
+
 def _render_soak_result(ui: UI, res: dict[str, Any]) -> str:
     xid_s = "n/a" if res.get("new_xids") is None else str(res["new_xids"])
     lines = [f"Duration: {res['duration_s']}s  {ui.g.dot}  Avg/Peak: {res['combined_power_w']['avg']:.0f}/{res['combined_power_w']['peak']:.0f}W  {ui.g.dot}  New Xids: {xid_s}"]
@@ -493,7 +632,7 @@ def _render_soak_result(ui: UI, res: dict[str, Any]) -> str:
         if es.get("ttft_med_ms") is not None:
             lines.append(
                 f"EP {ep_n}: ok={es['reqs_ok']} err={es['reqs_err']}  {ui.g.dot}  TTFT {es['ttft_med_ms']}ms  "
-                f"{ui.g.dot}  ITL {es['itl_med_ms']}/{es['itl_p99_ms']}ms (med/p99)  {ui.g.dot}  drift {es['tok_s_drift_pct']}%"
+                f"{ui.g.dot}  SSE chunk gap {es['itl_med_ms']}/{es['itl_p99_ms']}ms (med/p99)  {ui.g.dot}  drift {es['tok_s_drift_pct']}%"
             )
     if res.get("summary_path"):
         lines.append(f"Summary JSON: {res['summary_path']}")
@@ -567,6 +706,7 @@ def build_env_profile(
     probe: dict[str, Any],
     tp: int | None = None,
     gpus: tuple[int, ...] = (),
+    nccl_graph_path: Path | None = None,
 ) -> dict[str, Any]:
     """Generate zero-sudo recommended environment variables for an inference engine."""
     g3090 = [g for g in probe.get("gpus", []) if g.get("is_3090")]
@@ -622,6 +762,51 @@ def build_env_profile(
             notes.append("Avoid expandable_segments:True when an engine relies on PyTorch-allocator CUDA IPC.")
         if has_full_p2p:
             env["NCCL_P2P_LEVEL"] = "SYS"
+        graph_file = nccl_graph_path if nccl_graph_path is not None else default_nccl_graph_path()
+        if graph_file.is_file():
+            g_info = inspect_nccl_graph_xml(graph_file)
+            if g_info is None:
+                notes.append(
+                    f"Ignored invalid NCCL graph file at {graph_file} (re-run `frieza tune-nccl` or `frieza tune-nccl --revert`)."
+                )
+            else:
+                graph_devs = set(g_info["devs"])
+                graph_uuids = [u.lower() for u in (g_info.get("gpu_uuids") or []) if u]
+                probe_uuid_by_idx = {
+                    int(g["index"]): str(g.get("uuid") or "").strip().lower()
+                    for g in (probe.get("gpus") or [])
+                    if isinstance(g.get("index"), int) and str(g.get("uuid") or "").strip()
+                }
+                sel_uuids = [probe_uuid_by_idx[i] for i in selected[:world] if i in probe_uuid_by_idx]
+                uuid_mismatch = (
+                    bool(graph_uuids)
+                    and len(sel_uuids) == len(selected[:world])
+                    and len(sel_uuids) > 0
+                    and set(graph_uuids) != set(sel_uuids)
+                )
+                if uuid_mismatch:
+                    notes.append(
+                        f"Tuned NCCL graph ({graph_file}) GPU UUIDs do not match selected GPUs "
+                        f"({','.join(str(i) for i in selected[:world])}); skipping (re-run `frieza tune-nccl`)."
+                    )
+                elif g_info["world_size"] == world and (not active_sel or graph_devs == active_sel):
+                    env["NCCL_GRAPH_FILE"] = str(graph_file)
+                    if "NCCL_ALGO" not in unset:
+                        unset.append("NCCL_ALGO")
+                    notes.append(
+                        f"Tuned NCCL Tree-AR graph active ({graph_file}; Ring kept legal for int8 AllGather/Broadcast; keep NCCL_ALGO unset)."
+                    )
+                    if g_info.get("legacy_no_uuid"):
+                        notes.append(
+                            f"Legacy NCCL graph ({graph_file}) lacks GPU UUID metadata; re-run `frieza tune-nccl` to bind by GPU UUID."
+                        )
+                else:
+                    g_csv = ",".join(str(d) for d in g_info["devs"])
+                    s_csv = ",".join(str(i) for i in selected[:world])
+                    notes.append(
+                        f"Tuned NCCL graph ({graph_file}) is for TP={g_info['world_size']} (GPUs {g_csv}); "
+                        f"skipping for TP={world}" + (f" (GPUs {s_csv})" if s_csv else "") + "."
+                    )
         if engine == "vllm":
             if world == 2 and nvl_pairs >= 1:
                 env["VLLM_TP2_NVLINK"] = "1"
@@ -670,9 +855,10 @@ def build_docker_args(
     tp: int | None = None,
     gpus: tuple[int, ...] = (),
     engine: str = "vllm",
+    nccl_graph_path: Path | None = None,
 ) -> dict[str, Any]:
     """Generate zero-sudo recommended docker run flags for Frieza-tuned RTX 3090 containers."""
-    env_info = build_env_profile(engine, probe, tp=tp, gpus=gpus)
+    env_info = build_env_profile(engine, probe, tp=tp, gpus=gpus, nccl_graph_path=nccl_graph_path)
     args: list[str] = [
         "--ipc=host",
         "--ulimit memlock=-1:-1",
@@ -682,6 +868,10 @@ def build_docker_args(
         args.append(f"-e NCCL_P2P_LEVEL={env_info['env']['NCCL_P2P_LEVEL']}")
     if "NCCL_IB_DISABLE" in env_info["env"]:
         args.append("-e NCCL_IB_DISABLE=1")
+    if "NCCL_GRAPH_FILE" in env_info["env"]:
+        host_graph = env_info["env"]["NCCL_GRAPH_FILE"]
+        args.append(f"-v {host_graph}:{CONTAINER_NCCL_GRAPH_PATH}:ro")
+        args.append(f"-e NCCL_GRAPH_FILE={CONTAINER_NCCL_GRAPH_PATH}")
     for k, v in env_info["env"].items():
         if k.startswith(("VLLM_", "SGLANG_")):
             args.append(f"-e {k}={v}")
@@ -689,6 +879,11 @@ def build_docker_args(
         args.append("-v /etc/nvidia/nvidia-application-profiles-rc:/etc/nvidia/nvidia-application-profiles-rc:ro")
     dev_csv = env_info["env"].get("CUDA_VISIBLE_DEVICES", "0")
     notes: list[str] = []
+    if "NCCL_GRAPH_FILE" in env_info["env"]:
+        notes.append(
+            f"Mounted tuned NCCL graph read-only at {CONTAINER_NCCL_GRAPH_PATH} (keep NCCL_ALGO unset; "
+            "if --gpus remaps container GPU indices, re-run `frieza tune-nccl` inside the container)."
+        )
     if env_info["tp"] >= 2:
         if engine == "sglang":
             notes.append("SGLang TP >= 2: omit PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True so PyTorch-allocator IPC stays intact.")
@@ -747,6 +942,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("doctor", parents=[common], help="Read-only system, GPU, topology, and eligibility scan.")
+    p_guard = sub.add_parser("guard", parents=[common], help="Read-only next-boot kernel, P2P module, and DKMS safety audit.")
+    p_guard.add_argument("--kernel", default="", help="Optional installed kernel version to audit instead of auto-detecting next boot.")
     sub.add_parser("wizard", parents=[common], help="Launch the interactive guided optimization wizard.")
     sub.add_parser("plan", parents=[common], help="Show prioritized optimization plan by privilege tier.")
     p_sudo = sub.add_parser("sudo-policy", parents=[common], help="Explain prompt / none sudo modes (interactive wizard).")
@@ -806,6 +1003,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--duration-per-step", type=float, default=8.0, help="Stress duration in seconds per offset step (default 8).")
     p_tune.add_argument("--allow-non-3090", action="store_true", help="Allow sweeping non-RTX-3090 GPUs.")
     p_tune.add_argument("--allow-busy", action="store_true", help="Allow sweeping GPUs with active compute processes (not recommended).")
+
+    p_nccl = sub.add_parser(
+        "tune-nccl",
+        parents=[common],
+        help="Non-root Ring-vs-Tree AllReduce tuner generating a safe NCCL_GRAPH_FILE (requires PyTorch).",
+    )
+    p_nccl.add_argument("--gpus", default="", help="Comma-separated GPU indices supporting TP=2, 4, 6, or 8 (blank = auto).")
+    p_nccl.add_argument("--out", default="", help="Output path for tuned NCCL graph XML (default: ~/.config/frieza/nccl_graph.xml).")
+    p_nccl.add_argument("--sizes", default="", help="Comma-separated payload sizes in MB (default: 4,8,12,16,24,33).")
+    p_nccl.add_argument(
+        "--min-gain-pct",
+        type=float,
+        default=DEFAULT_MIN_GAIN_PCT,
+        help=f"Minimum %% speedup at gate size to enable NCCL_GRAPH_FILE (default: {DEFAULT_MIN_GAIN_PCT}).",
+    )
+    p_nccl.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16", help="Timed sweep dtype (parity checks both bf16 and fp16).")
+    p_nccl.add_argument("--iters", type=int, default=25, help="Timed AllReduce iterations per size (default: 25).")
+    p_nccl.add_argument("--warmup", type=int, default=8, help="Warmup AllReduce iterations per size (default: 8).")
+    p_nccl.add_argument("--revert", action="store_true", help="Remove tuned NCCL graph file and return to stock NCCL.")
+    p_nccl.add_argument("--allow-busy", action="store_true", help="Allow probing GPUs with active compute processes.")
 
     p_soak = sub.add_parser("soak", parents=[common], help="Thermal equilibrium soak certifier (endpoints or --standalone).")
     p_soak.add_argument("--endpoint", action="append", default=[], help="Live OpenAI API target: name=http://host:port=model_id[:workers[:prefill_words]].")
@@ -920,6 +1137,11 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         data = run_probe(gddr6x_bin=gddr6x_bin)
         print(json.dumps(data, indent=2) if args.json else _render_doctor(ui, data))
         return 0
+
+    if args.cmd == "guard":
+        res = run_guard(target_kernel=args.kernel)
+        print(json.dumps(res, indent=2) if args.json else _render_guard_result(ui, res))
+        return 1 if res.get("status") == "DANGER_NEXT_BOOT_REGRESSION" else 0
 
     if args.cmd == "plan":
         data = run_probe(gddr6x_bin=gddr6x_bin)
@@ -1058,10 +1280,11 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
         per_gpu_main: dict[int, Any] | None = None
         per_gpu_worker: dict[int, Any] | None = None
         bin_path_used = ""
+        bin_warns: list[str] = []
         if args.from_binning:
             bp = Path(args.binning_path).expanduser() if args.binning_path else (resolve_user_home() / ".config/frieza/binning.json")
             bin_path_used = str(bp)
-            bin_map = load_binning_specs(bp)
+            bin_map, bin_warns = load_binning_specs_checked(bp, live_gpus=st["gpus"])
             if prof.is_oc:
                 per_gpu_main = {
                     g: replace(m_spec, gpc_mhz=bin_map[g][0], mem_mhz=bin_map[g][1])
@@ -1075,7 +1298,7 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                         if g in bin_map
                     }
         is_single = len(main_gpus) == 1 and not worker_gpus
-        warns = validate_spec(
+        warns = list(bin_warns) + validate_spec(
             "main", m_spec, prof.name == "sprint", p0,
             args.allow_low_power, args.force_mem, args.force_unlocked_vf, single_gpu=is_single,
         )
@@ -1120,6 +1343,11 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                     expected_caps[g] = gs.cap_mhz
         systemd_res: dict[str, Any] | None = None
         eff_factory_pl = bool(args.factory_pl or (not prof.is_oc and not args.keep_pl and args.pl is None))
+        live_uuid_map = {
+            int(r["index"]): str(r.get("uuid") or "").strip()
+            for r in (st.get("gpus") or [])
+            if isinstance(r.get("index"), int) and str(r.get("uuid") or "").strip()
+        }
         if args.install_systemd:
             s_ok, s_msg = has_valid_soak_receipt(
                 target_gpus=all_g,
@@ -1127,10 +1355,13 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 expected_offsets=expected_offsets or None,
                 expected_pls=expected_pls or None,
                 expected_caps=expected_caps or None,
+                target_uuids=live_uuid_map or None,
             )
             if not s_ok and not args.force_without_soak:
                 return _emit_error(ui, s_msg, args.json, code=2)
             bin_path = str(validate_systemd_binary(sys.argv[0]))
+            main_uuids = tuple(live_uuid_map[g] for g in main_gpus if g in live_uuid_map)
+            worker_uuids = tuple(live_uuid_map[g] for g in worker_gpus if g in live_uuid_map)
             unit = generate_systemd_unit(
                 bin_path,
                 prof.name,
@@ -1149,6 +1380,8 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
                 allow_low_power=args.allow_low_power,
                 force_unlocked_vf=args.force_unlocked_vf,
                 allow_non_3090=args.allow_non_3090,
+                main_uuids=main_uuids if len(main_uuids) == len(main_gpus) else (),
+                worker_uuids=worker_uuids if len(worker_uuids) == len(worker_gpus) else (),
             )
             systemd_res = install_systemd_unit(unit, dry_run=args.dry_run)
             if args.dry_run:
@@ -1240,6 +1473,27 @@ def _dispatch(args: argparse.Namespace, ap: argparse.ArgumentParser, ui: UI) -> 
             allow_busy=args.allow_busy,
         )
         print(json.dumps(res, indent=2) if args.json else _render_tune_result(ui, res))
+        return 0
+
+    if args.cmd == "tune-nccl":
+        res = run_tune_nccl(
+            gpus_raw=args.gpus,
+            out_path=args.out or None,
+            sizes_raw=args.sizes,
+            min_gain_pct=args.min_gain_pct,
+            dtype=args.dtype,
+            iters=args.iters,
+            warmup=args.warmup,
+            dry_run=args.dry_run,
+            revert=args.revert,
+            allow_busy=args.allow_busy,
+        )
+        print(json.dumps(res, indent=2) if args.json else _render_tune_nccl_result(ui, res))
+        new_xids = res.get("new_xids")
+        if new_xids is not None and new_xids > 0:
+            return 1
+        if res.get("status") == "fallback_stock" and res.get("default_us") is None:
+            return 1
         return 0
 
     if args.cmd == "soak":

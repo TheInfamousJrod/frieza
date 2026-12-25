@@ -323,7 +323,7 @@ class TestCLI(unittest.TestCase):
             rc_n, out_n, _ = self._run(["--check-update"])
         self.assertEqual(rc_n, 0)
         self.assertIn("v9.9.9", out_n)
-        self.assertIn("sudo apt update && sudo apt upgrade frieza", out_n)
+        self.assertIn("sudo apt update && sudo apt install --only-upgrade frieza", out_n)
 
         # Network error
         with patch("frieza.cli.urllib.request.urlopen", side_effect=OSError("offline")):
