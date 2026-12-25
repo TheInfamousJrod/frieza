@@ -420,7 +420,7 @@ class TestAudit29Fixes(unittest.TestCase):
             fake_nvml.cur_mem = moff
 
         fake_nvml.set_offsets.side_effect = fake_set
-        idle_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "needs_reset": False, "core_c": 40, "junc_c": 50.0, "compute_apps": []}]
+        idle_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "pci_id": "10de:2204", "needs_reset": False, "core_c": 40, "junc_c": 50.0, "compute_apps": []}]
         with tempfile.TemporaryDirectory() as td:
             with (
                 patch("frieza.stress.is_root", return_value=True),

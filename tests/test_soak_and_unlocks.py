@@ -190,7 +190,7 @@ class TestSoakAndUnlocks(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_tune((0,), p0_active=True, duration_per_step=0.0, dry_run=True)
 
-        fake_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "needs_reset": False, "core_c": 40, "junc_c": 50.0}]
+        fake_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "pci_id": "10de:2204", "needs_reset": False, "core_c": 40, "junc_c": 50.0}]
         fake_stress = {"ok": True, "gpus": {"0": {"median_gb_s": 940.0, "iqr_pct": 0.4}}}
         fake_torch = MagicMock()
 
@@ -248,7 +248,7 @@ class TestSoakAndUnlocks(unittest.TestCase):
                 run_soak(gpu_ids=(0,), duration_s=10, endpoints=[], standalone=True, fan_guard=True)
 
         # run_tune fails fast on busy GPUs and skips GPC sweep when baseline memory fails
-        busy_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "needs_reset": False, "core_c": 40, "junc_c": 50.0, "compute_apps": [{"pid": 99}]}]
+        busy_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "pci_id": "10de:2204", "needs_reset": False, "core_c": 40, "junc_c": 50.0, "compute_apps": [{"pid": 99}]}]
         with (
             patch("frieza.stress.is_root", return_value=True),
             patch("frieza.stress._require_torch", return_value=MagicMock()),
@@ -259,7 +259,7 @@ class TestSoakAndUnlocks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run_tune((0,), p0_active=True, duration_per_step=1.0, dry_run=False)
 
-        idle_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "needs_reset": False, "core_c": 40, "junc_c": 50.0, "compute_apps": []}]
+        idle_rows = [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:01:00.0", "pci_id": "10de:2204", "needs_reset": False, "core_c": 40, "junc_c": 50.0, "compute_apps": []}]
         fake_nvml = MagicMock()
         fake_nvml.read_offsets.return_value = (0, 0, 310)
         with tempfile.TemporaryDirectory() as td:
